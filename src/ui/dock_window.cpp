@@ -1,0 +1,1204 @@
+#include "ui/dock_window.h"
+
+#include <d2d1helper.h>
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+#include "app/logger.h"
+
+namespace dg {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr float kShelfRadius = 22.0f;
+constexpr float kShelfPadV = 8.0f;
+constexpr float kDotReserve = 6.0f;
+constexpr float kShadowBottom = 22.0f;
+constexpr float kShadowSide = 28.0f;
+constexpr float kTooltipReserve = 58.0f;
+constexpr double kMinWindowWidthDip = 420.0;
+
+bool ReadSystemPrefersDark() {
+    DWORD value = 1; // default light
+    DWORD size = sizeof(value);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &value,
+            &size) == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return false;
+}
+
+D2D1_COLOR_F ColorFromRgba(uint8_t r, uint8_t g, uint8_t b, float a) {
+    return D2D1::ColorF(
+        static_cast<float>(r) / 255.0f,
+        static_cast<float>(g) / 255.0f,
+        static_cast<float>(b) / 255.0f,
+        a);
+}
+
+D2D1_COLOR_F HashAccentColor(const std::wstring& s) {
+    uint32_t h = 2166136261u;
+    for (wchar_t ch : s) {
+        h ^= static_cast<uint32_t>(ch);
+        h *= 16777619u;
+    }
+    static const D2D1_COLOR_F kPalette[] = {
+        ColorFromRgba(59, 130, 246, 1.0f),
+        ColorFromRgba(16, 185, 129, 1.0f),
+        ColorFromRgba(99, 102, 241, 1.0f),
+        ColorFromRgba(244, 63, 94, 1.0f),
+        ColorFromRgba(245, 158, 11, 1.0f),
+        ColorFromRgba(14, 165, 233, 1.0f),
+        ColorFromRgba(168, 85, 247, 1.0f),
+    };
+    return kPalette[h % std::size(kPalette)];
+}
+
+} // namespace
+
+DockWindow::DockWindow(D2DContext& ctx)
+    : ctx_(ctx) {}
+
+DockWindow::~DockWindow() {
+    Destroy();
+}
+
+LRESULT CALLBACK DockWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    DockWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<DockWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<DockWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) {
+        return self->HandleMessage(hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool showWindow, bool addTrayIcon) {
+    Destroy();
+    hInstance_ = hInstance;
+    config_ = config;
+
+    ApplyConfig(config_);
+    DetectTheme();
+
+    HRESULT hr = surface_.Create(
+        ctx_,
+        hInstance_,
+        L"DeskGridNativeV2_DockWindow",
+        L"DeskGrid Dock Native",
+        -32000,
+        -32000,
+        800,
+        220,
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        &DockWindow::WndProc,
+        this);
+    if (FAILED(hr)) {
+        Logger::Instance().Error("DockWindow surface Create failed");
+        return false;
+    }
+
+    EnsureResources();
+    RecomputeWindowBounds();
+    UploadIcons();
+
+    trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+    runningMap_ = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+
+    // Snap initial sizes straight to resting layout (zero jump on first frame).
+    const double centerX = (static_cast<double>(surface_.Width()) / surface_.Scale()) * 0.5;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto restSizes = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        std::nullopt,
+        centerX,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+    for (size_t i = 0; i < slots_.size() && i < restSizes.size(); ++i) {
+        slots_[i].currentSize = restSizes[i];
+        slots_[i].targetSize = restSizes[i];
+    }
+
+    if (addTrayIcon) {
+        AddSystemTrayIcon();
+    }
+
+    RenderFrame(showWindow);
+
+    if (showWindow) {
+        surface_.Show(SW_SHOWNOACTIVATE);
+        SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
+    }
+
+    return true;
+}
+
+void DockWindow::Destroy() {
+    StopAnimTimer();
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerPoll);
+    }
+    RemoveSystemTrayIcon();
+    ReleaseResources();
+    for (auto& s : slots_) {
+        s.bitmap.Reset();
+        s.hasBitmap = false;
+    }
+    surface_.Destroy();
+}
+
+void DockWindow::EnsureResources() {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    if (!rt) return;
+
+    if (!solidBrush_) {
+        rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &solidBrush_);
+    }
+    if (!tooltipFont_ && ctx_.DWriteFactory()) {
+        ctx_.DWriteFactory()->CreateTextFormat(
+            L"Segoe UI",
+            nullptr,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.5f,
+            L"zh-CN",
+            &tooltipFont_);
+        if (tooltipFont_) {
+            tooltipFont_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            tooltipFont_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            tooltipFont_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+    if (!fallbackFont_ && ctx_.DWriteFactory()) {
+        ctx_.DWriteFactory()->CreateTextFormat(
+            L"Segoe UI",
+            nullptr,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            20.0f,
+            L"zh-CN",
+            &fallbackFont_);
+        if (fallbackFont_) {
+            fallbackFont_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            fallbackFont_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+}
+
+void DockWindow::ReleaseResources() {
+    solidBrush_.Reset();
+    tooltipFont_.Reset();
+    fallbackFont_.Reset();
+}
+
+void DockWindow::ApplyConfig(const AppConfig& config) {
+    slots_.clear();
+    items_.clear();
+    loadedIconCount_ = 0;
+
+    preferredIconSize_ = std::clamp(static_cast<double>(config.settings.iconSize), magnify::MIN_ICON_SIZE, 96.0);
+    preferredMaxScale_ = std::clamp(config.settings.magnifyScale, 1.0, 2.2);
+    dockBottomOffset_ = std::clamp(static_cast<double>(config.settings.dockBottomOffset), 0.0, 96.0);
+
+    for (const auto& it : config.items) {
+        SlotState slot;
+        slot.id = it.id;
+        slot.displayName = AppLauncher::Utf8ToWide(it.name);
+        slot.target.id = it.id;
+        slot.target.launchPath = AppLauncher::Utf8ToWide(it.path);
+        if (it.id != "explorer") {
+            slot.target.launchPath = IconLoader::ResolveExistingOrFallbackPath(slot.target.launchPath);
+            const std::wstring resolved = IconLoader::ResolveShortcutTarget(slot.target.launchPath);
+            if (!resolved.empty()) {
+                slot.target.resolvedExePath = resolved;
+                slot.target.exeBaseNameLower = AppLauncher::LowerBaseName(resolved);
+            } else {
+                slot.target.exeBaseNameLower = AppLauncher::LowerBaseName(slot.target.launchPath);
+            }
+        }
+        items_.push_back(slot.target);
+        slots_.push_back(std::move(slot));
+    }
+
+    dividerBeforeIndex_ = static_cast<int>(slots_.size());
+
+    SlotState trash;
+    trash.id = "__trash__";
+    trash.displayName = L"回收站";
+    trash.isTrash = true;
+    trash.target.id = "__trash__";
+    slots_.push_back(std::move(trash));
+}
+
+void DockWindow::DetectTheme() {
+    if (themeOverrideSet_) {
+        isDark_ = themeOverrideDark_;
+        return;
+    }
+    if (config_.settings.theme == "dark") {
+        isDark_ = true;
+    } else if (config_.settings.theme == "light") {
+        isDark_ = false;
+    } else {
+        isDark_ = ReadSystemPrefersDark();
+    }
+}
+
+void DockWindow::RecomputeWindowBounds() {
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        mi.rcWork = mi.rcMonitor;
+    }
+
+    const UINT dpi = surface_.Handle() ? GetDpiForWindow(surface_.Handle()) : 96;
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+
+    const double monDipW = static_cast<double>(mi.rcMonitor.right - mi.rcMonitor.left) / scale;
+    const double monDipH = static_cast<double>(mi.rcMonitor.bottom - mi.rcMonitor.top) / scale;
+    maxOuterSpan_ = monDipW * magnify::DOCK_MAX_SPAN_RATIO;
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+
+    const auto fitted = magnify::FitDockMetrics(
+        static_cast<int>(slots_.size()),
+        preferredIconSize_,
+        preferredMaxScale_,
+        maxOuterSpan_,
+        divs);
+    fittedBaseSize_ = fitted.baseSize;
+    fittedMaxScale_ = fitted.maxScale;
+
+    const double maxIconH = fittedBaseSize_ * fittedMaxScale_;
+    const double winDipW = (std::max)(kMinWindowWidthDip, maxOuterSpan_ + kShadowSide * 2.0);
+    const double winDipH = kTooltipReserve + maxIconH + kShelfPadV * 2.0 + kDotReserve + dockBottomOffset_ + kShadowBottom;
+
+    const int winPxW = static_cast<int>(std::ceil(winDipW * scale));
+    const int winPxH = static_cast<int>(std::ceil(winDipH * scale));
+    const int winPxX = mi.rcMonitor.left + static_cast<int>(std::round(((monDipW - winDipW) * 0.5) * scale));
+    const int winPxY = mi.rcMonitor.bottom - winPxH;
+
+    // Ensure window never exceeds monitor height.
+    const int clampedH = (std::min)(winPxH, static_cast<int>(std::round(monDipH * scale)));
+    surface_.SetBounds(winPxX, winPxY, winPxW, clampedH);
+}
+
+void DockWindow::UploadBitmapForSlot(SlotState& slot, const IconPixels& pixels) {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    if (!rt || !pixels.HasVisiblePixels()) return;
+
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+
+    ComPtr<ID2D1Bitmap> bmp;
+    const HRESULT hr = rt->CreateBitmap(
+        D2D1::SizeU(static_cast<UINT32>(pixels.width), static_cast<UINT32>(pixels.height)),
+        pixels.bgra.data(),
+        static_cast<UINT32>(pixels.width * 4),
+        &props,
+        &bmp);
+    if (SUCCEEDED(hr) && bmp) {
+        slot.bitmap = std::move(bmp);
+        slot.hasBitmap = true;
+    }
+}
+
+void DockWindow::UploadIcons() {
+    loadedIconCount_ = 0;
+    for (auto& slot : slots_) {
+        slot.bitmap.Reset();
+        slot.hasBitmap = false;
+        if (slot.isTrash) continue; // vector-rendered macOS Sonoma trash
+
+        const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, IconLoader::kDefaultIconSize);
+        UploadBitmapForSlot(slot, px);
+        if (slot.hasBitmap) {
+            ++loadedIconCount_;
+        }
+    }
+}
+
+void DockWindow::ReloadConfig(const AppConfig& config) {
+    config_ = config;
+    ApplyConfig(config_);
+    DetectTheme();
+    RecomputeWindowBounds();
+    UploadIcons();
+    trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+    runningMap_ = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+    mouseDipX_.reset();
+    hoveredIndex_ = -1;
+
+    const double centerX = (static_cast<double>(surface_.Width()) / surface_.Scale()) * 0.5;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto restSizes = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        std::nullopt,
+        centerX,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+    for (size_t i = 0; i < slots_.size() && i < restSizes.size(); ++i) {
+        slots_[i].currentSize = restSizes[i];
+        slots_[i].targetSize = restSizes[i];
+    }
+    RenderFrame(true);
+}
+
+void DockWindow::ShowAndRaise() {
+    if (!surface_.Handle()) return;
+    hiddenByFullscreen_ = false;
+    surface_.Show(SW_SHOWNOACTIVATE);
+    SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RenderFrame(true);
+}
+
+void DockWindow::SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex) {
+    runningMap_.clear();
+    if (activeIndex >= 0 && activeIndex < static_cast<int>(slots_.size()) && !slots_[activeIndex].isTrash) {
+        runningMap_[slots_[activeIndex].id] = RunningEntry{RunningStatus::Running, nullptr, true};
+    }
+    if (minimizedIndex >= 0 && minimizedIndex < static_cast<int>(slots_.size()) && !slots_[minimizedIndex].isTrash) {
+        runningMap_[slots_[minimizedIndex].id] = RunningEntry{RunningStatus::Minimized, nullptr, false};
+    }
+}
+
+bool DockWindow::RenderWithHoverIndex(int hoverSlotIndex, bool updateWindow) {
+    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+    const double centerX = winDipW * 0.5;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+
+    if (hoverSlotIndex >= 0 && hoverSlotIndex < static_cast<int>(slots_.size())) {
+        const auto rest = magnify::LayoutSizes(
+            static_cast<int>(slots_.size()),
+            std::nullopt,
+            centerX,
+            divs,
+            fittedBaseSize_,
+            fittedMaxScale_,
+            maxOuterSpan_);
+        const auto centers = magnify::CentersFromSizes(rest, centerX, divs);
+        mouseDipX_ = centers[static_cast<size_t>(hoverSlotIndex)];
+        hoveredIndex_ = hoverSlotIndex;
+    } else {
+        mouseDipX_.reset();
+        hoveredIndex_ = -1;
+    }
+
+    const auto targets = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        mouseDipX_,
+        centerX,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+    for (size_t i = 0; i < slots_.size() && i < targets.size(); ++i) {
+        slots_[i].currentSize = targets[i];
+        slots_[i].targetSize = targets[i];
+    }
+    return RenderFrame(updateWindow);
+}
+
+void DockWindow::UpdateTargetsAndStartAnim() {
+    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+    const double centerX = winDipW * 0.5;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+
+    const auto targets = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        mouseDipX_,
+        centerX,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+
+    for (size_t i = 0; i < slots_.size() && i < targets.size(); ++i) {
+        slots_[i].targetSize = targets[i];
+    }
+
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+
+    if (mouseDipX_.has_value()) {
+        hoveredIndex_ = magnify::NearestIndex(curSizes, *mouseDipX_, centerX, divs);
+    } else {
+        hoveredIndex_ = -1;
+    }
+
+    StartAnimTimer();
+}
+
+void DockWindow::StartAnimTimer() {
+    if (!animRunning_ && surface_.Handle()) {
+        animRunning_ = (SetTimer(surface_.Handle(), kTimerAnim, 16, nullptr) != 0);
+    }
+}
+
+void DockWindow::StopAnimTimer() {
+    if (animRunning_ && surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerAnim);
+    }
+    animRunning_ = false;
+}
+
+void DockWindow::OnAnimTick() {
+    bool moving = false;
+    for (auto& s : slots_) {
+        const double diff = s.targetSize - s.currentSize;
+        if (std::abs(diff) < 0.15) {
+            s.currentSize = s.targetSize;
+        } else {
+            s.currentSize += diff * 0.34;
+            moving = true;
+        }
+
+        // Light spring bounce on click/launch.
+        if (std::abs(s.bounceOffset) > 0.15 || std::abs(s.bounceVel) > 0.15) {
+            const double springF = -s.bounceOffset * 0.32;
+            s.bounceVel = (s.bounceVel + springF) * 0.72;
+            s.bounceOffset += s.bounceVel;
+            moving = true;
+        } else {
+            s.bounceOffset = 0.0;
+            s.bounceVel = 0.0;
+        }
+    }
+
+    if (mouseDipX_.has_value()) {
+        const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+        std::vector<int> divs;
+        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+        std::vector<double> curSizes;
+        curSizes.reserve(slots_.size());
+        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+        hoveredIndex_ = magnify::NearestIndex(curSizes, *mouseDipX_, winDipW * 0.5, divs);
+    }
+
+    RenderFrame(!hiddenByFullscreen_);
+
+    if (!moving) {
+        StopAnimTimer();
+    }
+}
+
+void DockWindow::OnPollTick() {
+    const bool newTrashEmpty = IconLoader::IsRecycleBinEmpty();
+    const bool fsNow = AppLauncher::IsForegroundFullscreen(surface_.Handle());
+    auto nextMap = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+
+    bool dirty = (newTrashEmpty != trashEmpty_);
+    trashEmpty_ = newTrashEmpty;
+
+    if (!dirty && nextMap.size() != runningMap_.size()) {
+        dirty = true;
+    } else if (!dirty) {
+        for (const auto& [id, entry] : nextMap) {
+            auto it = runningMap_.find(id);
+            if (it == runningMap_.end() ||
+                it->second.status != entry.status ||
+                it->second.isForeground != entry.isForeground) {
+                dirty = true;
+                break;
+            }
+        }
+    }
+    runningMap_ = std::move(nextMap);
+
+    if (fsNow != hiddenByFullscreen_) {
+        hiddenByFullscreen_ = fsNow;
+        if (hiddenByFullscreen_) {
+            surface_.Hide();
+        } else {
+            surface_.Show(SW_SHOWNOACTIVATE);
+            SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            dirty = true;
+        }
+    }
+
+    if (dirty && !hiddenByFullscreen_) {
+        RenderFrame(true);
+    }
+}
+
+int DockWindow::HitTestSlot(double dipX, double dipY) const {
+    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+    const double winDipH = static_cast<double>(surface_.Height()) / surface_.Scale();
+    const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
+    const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
+
+    const double maxIconTop = shelfBottom - kDotReserve - kShelfPadV - fittedBaseSize_ * fittedMaxScale_ - 8.0;
+    if (dipY < maxIconTop || dipY > shelfBottom + 4.0) {
+        return -1;
+    }
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+
+    const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
+    const double left = winDipW * 0.5 - outerSpan * 0.5;
+    const double right = winDipW * 0.5 + outerSpan * 0.5;
+    if (dipX < left - 6.0 || dipX > right + 6.0) {
+        return -1;
+    }
+    (void)shelfTop;
+    return magnify::NearestIndex(curSizes, dipX, winDipW * 0.5, divs);
+}
+
+void DockWindow::OnMouseMove(int px, int py) {
+    if (!trackingLeave_ && surface_.Handle()) {
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = surface_.Handle();
+        TrackMouseEvent(&tme);
+        trackingLeave_ = true;
+    }
+
+    const double dipX = static_cast<double>(px) / surface_.Scale();
+    const double dipY = static_cast<double>(py) / surface_.Scale();
+    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+    const double winDipH = static_cast<double>(surface_.Height()) / surface_.Scale();
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+    const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
+
+    const double shelfLeft = winDipW * 0.5 - outerSpan * 0.5 - 12.0;
+    const double shelfRight = winDipW * 0.5 + outerSpan * 0.5 + 12.0;
+    const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
+    const double activeTop = shelfBottom - kDotReserve - kShelfPadV - fittedBaseSize_ * fittedMaxScale_ - 12.0;
+
+    if (dipX >= shelfLeft && dipX <= shelfRight && dipY >= activeTop && dipY <= shelfBottom + 6.0) {
+        mouseDipX_ = dipX;
+    } else {
+        mouseDipX_.reset();
+    }
+    UpdateTargetsAndStartAnim();
+}
+
+void DockWindow::OnMouseLeave() {
+    trackingLeave_ = false;
+    mouseDipX_.reset();
+    hoveredIndex_ = -1;
+    UpdateTargetsAndStartAnim();
+}
+
+void DockWindow::OnLeftButtonUp(int px, int py) {
+    const double dipX = static_cast<double>(px) / surface_.Scale();
+    const double dipY = static_cast<double>(py) / surface_.Scale();
+    const int idx = HitTestSlot(dipX, dipY);
+    if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
+
+    auto& slot = slots_[static_cast<size_t>(idx)];
+    // Subtle launch bounce feedback.
+    slot.bounceVel = -7.5;
+    StartAnimTimer();
+
+    if (slot.isTrash) {
+        AppLauncher::OpenRecycleBin();
+        return;
+    }
+
+    const RunningEntry* running = nullptr;
+    auto it = runningMap_.find(slot.id);
+    if (it != runningMap_.end()) {
+        running = &it->second;
+    }
+    AppLauncher::ActivateOrLaunchItem(slot.target, running);
+}
+
+void DockWindow::OnRightButtonUp(int px, int py) {
+    const double dipX = static_cast<double>(px) / surface_.Scale();
+    const double dipY = static_cast<double>(py) / surface_.Scale();
+    const int idx = HitTestSlot(dipX, dipY);
+
+    POINT screenPt{px, py};
+    ClientToScreen(surface_.Handle(), &screenPt);
+    ShowSlotContextMenu(idx, screenPt);
+}
+
+void DockWindow::ShowSlotContextMenu(int slotIndex, POINT screenPt) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    const bool validSlot = (slotIndex >= 0 && slotIndex < static_cast<int>(slots_.size()));
+    const bool isTrash = validSlot && slots_[static_cast<size_t>(slotIndex)].isTrash;
+
+    if (validSlot && !isTrash) {
+        const auto& s = slots_[static_cast<size_t>(slotIndex)];
+        const bool isRunning = (runningMap_.find(s.id) != runningMap_.end());
+        AppendMenuW(menu, MF_STRING, kCmdOpen, isRunning ? L"切换 / 打开应用" : L"打开应用");
+        if (s.id != "explorer") {
+            AppendMenuW(menu, MF_STRING, kCmdOpenLocation, L"打开文件所在位置");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else if (isTrash) {
+        AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开回收站");
+        AppendMenuW(menu, MF_STRING | (trashEmpty_ ? MF_GRAYED : 0), kCmdEmptyTrash, L"清空回收站");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+
+    AppendMenuW(menu, MF_STRING, kCmdToggleTheme, isDark_ ? L"切换为浅色毛玻璃" : L"切换为深色毛玻璃");
+    AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"重新加载配置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
+
+    // Ensure menu dismisses reliably when clicking outside.
+    SetForegroundWindow(surface_.Handle());
+    const UINT cmd = TrackPopupMenuEx(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        screenPt.x,
+        screenPt.y,
+        surface_.Handle(),
+        nullptr);
+    PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case kCmdOpen:
+            if (isTrash) {
+                AppLauncher::OpenRecycleBin();
+            } else if (validSlot) {
+                const auto& s = slots_[static_cast<size_t>(slotIndex)];
+                auto it = runningMap_.find(s.id);
+                AppLauncher::ActivateOrLaunchItem(s.target, it != runningMap_.end() ? &it->second : nullptr);
+            }
+            break;
+        case kCmdOpenLocation:
+            if (validSlot && !isTrash) {
+                AppLauncher::OpenFileLocation(slots_[static_cast<size_t>(slotIndex)].target);
+            }
+            break;
+        case kCmdEmptyTrash:
+            AppLauncher::EmptyRecycleBin(surface_.Handle());
+            trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+            RenderFrame(true);
+            break;
+        case kCmdToggleTheme:
+            themeOverrideSet_ = true;
+            themeOverrideDark_ = !isDark_;
+            DetectTheme();
+            RenderFrame(true);
+            break;
+        case kCmdReloadConfig: {
+            AppConfig cfg;
+            if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
+                themeOverrideSet_ = false;
+                ReloadConfig(cfg);
+            }
+            break;
+        }
+        case kCmdQuit:
+            PostQuitMessage(0);
+            break;
+        default:
+            break;
+    }
+}
+
+void DockWindow::ShowTrayContextMenu() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    AppendMenuW(menu, MF_STRING, kCmdShowRaise, L"显示 / 置顶 Dock");
+    AppendMenuW(menu, MF_STRING, kCmdToggleTheme, isDark_ ? L"切换为浅色毛玻璃" : L"切换为深色毛玻璃");
+    AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"重新加载配置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(surface_.Handle());
+    const UINT cmd = TrackPopupMenuEx(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        surface_.Handle(),
+        nullptr);
+    PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case kCmdShowRaise:
+            ShowAndRaise();
+            break;
+        case kCmdToggleTheme:
+            themeOverrideSet_ = true;
+            themeOverrideDark_ = !isDark_;
+            DetectTheme();
+            RenderFrame(true);
+            break;
+        case kCmdReloadConfig: {
+            AppConfig cfg;
+            if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
+                themeOverrideSet_ = false;
+                ReloadConfig(cfg);
+            }
+            break;
+        }
+        case kCmdQuit:
+            PostQuitMessage(0);
+            break;
+        default:
+            break;
+    }
+}
+
+void DockWindow::AddSystemTrayIcon() {
+    if (trayAdded_ || !surface_.Handle()) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = surface_.Handle();
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = kTrayCallbackMsg;
+    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"DeskGrid Native Dock v2");
+    trayAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+}
+
+void DockWindow::RemoveSystemTrayIcon() {
+    if (!trayAdded_ || !surface_.Handle()) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = surface_.Handle();
+    nid.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    trayAdded_ = false;
+}
+
+LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_MOUSEMOVE:
+            OnMouseMove(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_MOUSELEAVE:
+            OnMouseLeave();
+            return 0;
+        case WM_LBUTTONUP:
+            OnLeftButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_RBUTTONUP:
+            OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTimerAnim) {
+                OnAnimTick();
+            } else if (wParam == kTimerPoll) {
+                OnPollTick();
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+            RecomputeWindowBounds();
+            RenderFrame(!hiddenByFullscreen_);
+            return 0;
+        case WM_SETTINGCHANGE:
+            DetectTheme();
+            RenderFrame(!hiddenByFullscreen_);
+            return 0;
+        case kTrayCallbackMsg:
+            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                ShowTrayContextMenu();
+            } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+                ShowAndRaise();
+            }
+            return 0;
+        case WM_DESTROY:
+            StopAnimTimer();
+            KillTimer(hwnd, kTimerPoll);
+            RemoveSystemTrayIcon();
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void DockWindow::DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float shelfTop, float shelfW, float shelfH) {
+    // 1. Soft multi-pass ambient drop shadow (8 silky layers, zero visible banding).
+    struct ShadowLayer { float expandX; float expandY; float offsetY; float alpha; };
+    const ShadowLayer shadows[] = {
+        {16.0f, 11.0f, 9.0f,  isDark_ ? 0.025f : 0.012f},
+        {13.0f, 9.0f,  8.0f,  isDark_ ? 0.032f : 0.016f},
+        {10.5f, 7.5f,  7.0f,  isDark_ ? 0.038f : 0.019f},
+        {8.0f,  6.0f,  6.0f,  isDark_ ? 0.045f : 0.022f},
+        {6.0f,  4.5f,  5.0f,  isDark_ ? 0.052f : 0.026f},
+        {4.0f,  3.0f,  4.0f,  isDark_ ? 0.060f : 0.030f},
+        {2.2f,  1.8f,  2.8f,  isDark_ ? 0.068f : 0.034f},
+        {0.8f,  0.8f,  1.4f,  isDark_ ? 0.075f : 0.036f},
+    };
+    for (const auto& sh : shadows) {
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(
+                shelfLeft - sh.expandX,
+                shelfTop + sh.offsetY - sh.expandY * 0.45f,
+                shelfLeft + shelfW + sh.expandX,
+                shelfTop + shelfH + sh.offsetY + sh.expandY * 0.55f),
+            kShelfRadius + sh.expandX * 0.4f,
+            kShelfRadius + sh.expandY * 0.4f);
+        solidBrush_->SetColor(D2D1::ColorF(0.04f, 0.07f, 0.14f, sh.alpha));
+        rt->FillRoundedRectangle(rr, solidBrush_.Get());
+    }
+
+    // 2. Vertical frosted glass gradient body.
+    const D2D1_ROUNDED_RECT body = D2D1::RoundedRect(
+        D2D1::RectF(shelfLeft, shelfTop, shelfLeft + shelfW, shelfTop + shelfH),
+        kShelfRadius,
+        kShelfRadius);
+
+    D2D1_GRADIENT_STOP stops[2]{};
+    if (isDark_) {
+        stops[0] = {0.0f, ColorFromRgba(52, 56, 66, 0.86f)};
+        stops[1] = {1.0f, ColorFromRgba(34, 37, 45, 0.82f)};
+    } else {
+        stops[0] = {0.0f, ColorFromRgba(255, 255, 255, 0.88f)};
+        stops[1] = {1.0f, ColorFromRgba(238, 243, 252, 0.80f)};
+    }
+    ComPtr<ID2D1GradientStopCollection> stopCol;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stopCol))) {
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(shelfLeft, shelfTop),
+                    D2D1::Point2F(shelfLeft, shelfTop + shelfH)),
+                stopCol.Get(),
+                &grad))) {
+            rt->FillRoundedRectangle(body, grad.Get());
+        }
+    }
+
+    // 3. Crisp inner top specular highlight.
+    const D2D1_ROUNDED_RECT inner = D2D1::RoundedRect(
+        D2D1::RectF(shelfLeft + 1.0f, shelfTop + 1.0f, shelfLeft + shelfW - 1.0f, shelfTop + shelfH - 1.0f),
+        kShelfRadius - 1.0f,
+        kShelfRadius - 1.0f);
+    solidBrush_->SetColor(isDark_
+        ? ColorFromRgba(255, 255, 255, 0.14f)
+        : ColorFromRgba(255, 255, 255, 0.90f));
+    rt->DrawRoundedRectangle(inner, solidBrush_.Get(), 1.0f);
+
+    // 4. Outer glass border.
+    solidBrush_->SetColor(isDark_
+        ? ColorFromRgba(255, 255, 255, 0.20f)
+        : ColorFromRgba(15, 23, 42, 0.10f));
+    rt->DrawRoundedRectangle(body, solidBrush_.Get(), 1.0f);
+}
+
+void DockWindow::DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool isEmpty) {
+    const float w = rect.right - rect.left;
+    const float h = rect.bottom - rect.top;
+    const float sx = w / 48.0f;
+    const float sy = h / 48.0f;
+    auto P = [&](float x, float y) { return D2D1::Point2F(rect.left + x * sx, rect.top + y * sy); };
+
+    // Subtle soft shadow base
+    solidBrush_->SetColor(ColorFromRgba(15, 23, 42, isDark_ ? 0.32f : 0.14f));
+    rt->FillEllipse(D2D1::Ellipse(P(24.0f, 43.0f), 14.0f * sx, 2.5f * sy), solidBrush_.Get());
+
+    // Trapezoid basket geometry
+    ComPtr<ID2D1PathGeometry> bodyGeo;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&bodyGeo))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(bodyGeo->Open(&sink))) {
+            sink->BeginFigure(P(11.0f, 12.0f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(P(37.0f, 12.0f));
+            sink->AddLine(P(34.0f, 42.0f));
+            sink->AddLine(P(14.0f, 42.0f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+
+        D2D1_GRADIENT_STOP stops[3] = {
+            {0.0f, ColorFromRgba(243, 245, 248, 0.96f)},
+            {0.55f, ColorFromRgba(207, 213, 223, 0.94f)},
+            {1.0f, ColorFromRgba(154, 163, 178, 0.96f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &sc))) {
+            ComPtr<ID2D1LinearGradientBrush> grad;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(P(10.0f, 12.0f), P(38.0f, 42.0f)),
+                    sc.Get(),
+                    &grad))) {
+                rt->FillGeometry(bodyGeo.Get(), grad.Get());
+            }
+        }
+
+        solidBrush_->SetColor(ColorFromRgba(100, 116, 139, 0.42f));
+        rt->DrawGeometry(bodyGeo.Get(), solidBrush_.Get(), (std::max)(1.0f, 1.0f * sx));
+    }
+
+    // Fine vertical Sonoma mesh ribs
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.58f));
+    const float ribs[] = {16.5f, 21.5f, 26.5f, 31.5f};
+    for (float rx : ribs) {
+        const float bottomX = 24.0f + (rx - 24.0f) * 0.78f;
+        rt->DrawLine(P(rx, 15.0f), P(bottomX, 40.0f), solidBrush_.Get(), (std::max)(1.0f, 1.15f * sx));
+    }
+
+    // Crumpled paper balls when non-empty
+    if (!isEmpty) {
+        solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.96f));
+        rt->FillEllipse(D2D1::Ellipse(P(19.0f, 10.5f), 5.2f * sx, 3.8f * sy), solidBrush_.Get());
+        rt->FillEllipse(D2D1::Ellipse(P(28.0f, 10.0f), 5.8f * sx, 4.2f * sy), solidBrush_.Get());
+        solidBrush_->SetColor(ColorFromRgba(226, 232, 240, 0.96f));
+        rt->FillEllipse(D2D1::Ellipse(P(23.5f, 11.2f), 4.6f * sx, 3.2f * sy), solidBrush_.Get());
+    }
+
+    // Top metallic rim ellipse
+    solidBrush_->SetColor(ColorFromRgba(226, 232, 240, 0.95f));
+    rt->FillEllipse(D2D1::Ellipse(P(24.0f, 12.0f), 13.5f * sx, 3.4f * sy), solidBrush_.Get());
+    solidBrush_->SetColor(ColorFromRgba(148, 163, 184, 0.55f));
+    rt->DrawEllipse(D2D1::Ellipse(P(24.0f, 12.0f), 13.5f * sx, 3.4f * sy), solidBrush_.Get(), (std::max)(0.9f, 1.0f * sx));
+    solidBrush_->SetColor(ColorFromRgba(71, 85, 105, 0.25f));
+    rt->FillEllipse(D2D1::Ellipse(P(24.0f, 12.2f), 10.2f * sx, 1.9f * sy), solidBrush_.Get());
+}
+
+void DockWindow::DrawFallbackIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& label) {
+    const float w = rect.right - rect.left;
+    const float r = w * 0.22f;
+    solidBrush_->SetColor(HashAccentColor(label));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rect, r, r), solidBrush_.Get());
+    if (fallbackFont_ && !label.empty()) {
+        solidBrush_->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+        const wchar_t ch = label[0];
+        rt->DrawTextW(&ch, 1, fallbackFont_.Get(), rect, solidBrush_.Get());
+    }
+}
+
+void DockWindow::DrawTooltip(
+    ID2D1DCRenderTarget* rt,
+    const std::wstring& text,
+    float centerX,
+    float anchorTopY,
+    float winW) {
+    if (text.empty() || !tooltipFont_) return;
+
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(ctx_.DWriteFactory()->CreateTextLayout(
+            text.c_str(),
+            static_cast<UINT32>(text.size()),
+            tooltipFont_.Get(),
+            360.0f,
+            26.0f,
+            &layout)) || !layout) {
+        return;
+    }
+
+    DWRITE_TEXT_METRICS tm{};
+    layout->GetMetrics(&tm);
+    const float pillW = (std::min)(340.0f, (std::max)(44.0f, tm.widthIncludingTrailingWhitespace + 22.0f));
+    const float pillH = 26.0f;
+    const float arrowH = 5.0f;
+    const float pillBottom = anchorTopY - 12.0f;
+    const float pillTop = (std::max)(2.0f, pillBottom - pillH);
+
+    float pillLeft = centerX - pillW * 0.5f;
+    pillLeft = std::clamp(pillLeft, 6.0f, (std::max)(6.0f, winW - pillW - 6.0f));
+    const float arrowX = std::clamp(centerX, pillLeft + 10.0f, pillLeft + pillW - 10.0f);
+
+    // Subtle shadow
+    solidBrush_->SetColor(ColorFromRgba(15, 23, 42, isDark_ ? 0.36f : 0.16f));
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(
+            D2D1::RectF(pillLeft - 1.0f, pillTop + 2.0f, pillLeft + pillW + 1.0f, pillTop + pillH + 3.0f),
+            8.5f,
+            8.5f),
+        solidBrush_.Get());
+
+    const D2D1_COLOR_F bgCol = isDark_
+        ? ColorFromRgba(248, 250, 252, 0.94f)
+        : ColorFromRgba(30, 41, 59, 0.90f);
+    const D2D1_COLOR_F fgCol = isDark_
+        ? ColorFromRgba(15, 23, 42, 0.98f)
+        : ColorFromRgba(248, 250, 252, 0.98f);
+
+    solidBrush_->SetColor(bgCol);
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH), 8.0f, 8.0f),
+        solidBrush_.Get());
+
+    // Downward triangle arrow
+    ComPtr<ID2D1PathGeometry> tri;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&tri))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(tri->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(arrowX - 5.0f, pillTop + pillH - 0.5f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(arrowX + 5.0f, pillTop + pillH - 0.5f));
+            sink->AddLine(D2D1::Point2F(arrowX, pillTop + pillH + arrowH));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+        rt->FillGeometry(tri.Get(), solidBrush_.Get());
+    }
+
+    solidBrush_->SetColor(fgCol);
+    rt->DrawTextW(
+        text.c_str(),
+        static_cast<UINT32>(text.size()),
+        tooltipFont_.Get(),
+        D2D1::RectF(pillLeft + 8.0f, pillTop, pillLeft + pillW - 8.0f, pillTop + pillH),
+        solidBrush_.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+bool DockWindow::RenderFrame(bool updateWindow) {
+    if (!surface_.RenderTarget() || slots_.empty()) return false;
+    EnsureResources();
+
+    ID2D1DCRenderTarget* rt = surface_.BeginDraw();
+    if (!rt) return false;
+
+    const float winW = static_cast<float>(surface_.Width()) / surface_.Scale();
+    const float winH = static_cast<float>(surface_.Height()) / surface_.Scale();
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> sizes;
+    sizes.reserve(slots_.size());
+    for (const auto& s : slots_) sizes.push_back(s.currentSize);
+
+    const double outerSpan = magnify::DockOuterSpan(sizes, divs);
+    const auto centers = magnify::CentersFromSizes(sizes, static_cast<double>(winW) * 0.5, divs);
+
+    const float shelfW = static_cast<float>(outerSpan);
+    const float shelfLeft = (winW - shelfW) * 0.5f;
+    const float shelfH = static_cast<float>(fittedBaseSize_) + kShelfPadV * 2.0f + kDotReserve;
+    const float shelfBottom = winH - static_cast<float>(dockBottomOffset_) - kShadowBottom;
+    const float shelfTop = shelfBottom - shelfH;
+    const float iconBaselineY = shelfBottom - kShelfPadV - kDotReserve;
+
+    DrawDockShelf(rt, shelfLeft, shelfTop, shelfW, shelfH);
+
+    // Draw subtle vertical divider before Recycle Bin.
+    if (dividerBeforeIndex_ > 0 && dividerBeforeIndex_ < static_cast<int>(slots_.size())) {
+        const size_t idx = static_cast<size_t>(dividerBeforeIndex_);
+        const double divX = (centers[idx - 1] + sizes[idx - 1] * 0.5 +
+                             centers[idx] - sizes[idx] * 0.5) * 0.5;
+        solidBrush_->SetColor(isDark_
+            ? ColorFromRgba(255, 255, 255, 0.22f)
+            : ColorFromRgba(15, 23, 42, 0.16f));
+        const float dx = static_cast<float>(std::round(divX)) + 0.5f;
+        rt->DrawLine(
+            D2D1::Point2F(dx, shelfTop + 12.0f),
+            D2D1::Point2F(dx, shelfBottom - 12.0f),
+            solidBrush_.Get(),
+            1.0f);
+    }
+
+    // Draw icons, running dots, and collect hovered tooltip anchor.
+    float tipX = 0.0f;
+    float tipAnchorTop = shelfTop;
+    std::wstring tipText;
+
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& s = slots_[i];
+        const float sz = static_cast<float>(s.currentSize);
+        const float cx = static_cast<float>(centers[i]);
+        const float lift = static_cast<float>(s.bounceOffset);
+        const float left = cx - sz * 0.5f;
+        const float bottom = iconBaselineY + lift;
+        const float top = bottom - sz;
+        const D2D1_RECT_F iconRect = D2D1::RectF(left, top, left + sz, bottom);
+
+        if (s.isTrash) {
+            DrawRecycleBinVector(rt, iconRect, trashEmpty_);
+        } else if (s.hasBitmap && s.bitmap) {
+            rt->DrawBitmap(
+                s.bitmap.Get(),
+                iconRect,
+                1.0f,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            DrawFallbackIcon(rt, iconRect, s.displayName);
+        }
+
+        // Running / foreground / minimized indicator dot.
+        if (!s.isTrash) {
+            auto it = runningMap_.find(s.id);
+            if (it != runningMap_.end()) {
+                const float dotY = shelfBottom - 6.0f;
+                const bool isFg = it->second.isForeground;
+                const bool isMin = (it->second.status == RunningStatus::Minimized);
+                const float radius = isFg ? 2.5f : 2.1f;
+                if (isFg) {
+                    solidBrush_->SetColor(isDark_
+                        ? ColorFromRgba(96, 165, 250, 1.0f)
+                        : ColorFromRgba(37, 99, 235, 1.0f));
+                } else if (isMin) {
+                    solidBrush_->SetColor(isDark_
+                        ? ColorFromRgba(248, 250, 252, 0.45f)
+                        : ColorFromRgba(15, 23, 42, 0.36f));
+                } else {
+                    solidBrush_->SetColor(isDark_
+                        ? ColorFromRgba(248, 250, 252, 0.88f)
+                        : ColorFromRgba(15, 23, 42, 0.72f));
+                }
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, dotY), radius, radius), solidBrush_.Get());
+            }
+        }
+
+        if (static_cast<int>(i) == hoveredIndex_) {
+            tipX = cx;
+            tipAnchorTop = (std::min)(top, shelfTop);
+            tipText = s.displayName;
+        }
+    }
+
+    if (!tipText.empty()) {
+        DrawTooltip(rt, tipText, tipX, tipAnchorTop, winW);
+    }
+
+    const HRESULT hr = surface_.EndDrawAndPresent(updateWindow);
+    return SUCCEEDED(hr);
+}
+
+bool DockWindow::SavePreviewPng(const std::wstring& path) const {
+    return SUCCEEDED(surface_.SavePng(path));
+}
+
+} // namespace dg

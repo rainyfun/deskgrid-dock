@@ -1,0 +1,149 @@
+#pragma once
+
+#include <Windows.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "app/config_store.h"
+#include "gfx/d2d_context.h"
+#include "gfx/layered_surface.h"
+#include "sys/app_launcher.h"
+#include "sys/icon_loader.h"
+#include "ui/dock_magnify.h"
+
+namespace dg {
+
+class DockWindow {
+public:
+    explicit DockWindow(D2DContext& ctx);
+    ~DockWindow();
+
+    DockWindow(const DockWindow&) = delete;
+    DockWindow& operator=(const DockWindow&) = delete;
+
+    bool Initialize(
+        HINSTANCE hInstance,
+        const AppConfig& config,
+        bool showWindow = true,
+        bool addTrayIcon = true);
+
+    void Destroy();
+
+    void ReloadConfig(const AppConfig& config);
+    void ShowAndRaise();
+    void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
+
+    bool RenderFrame(bool updateWindow = true);
+    bool RenderWithHoverIndex(int hoverSlotIndex, bool updateWindow = false);
+    bool SavePreviewPng(const std::wstring& path) const;
+
+    HWND Handle() const { return surface_.Handle(); }
+    size_t LoadedIconCount() const { return loadedIconCount_; }
+    size_t TotalAppCount() const { return items_.size(); }
+    bool IsDarkTheme() const { return isDark_; }
+    double LastBaseSize() const { return fittedBaseSize_; }
+    double LastMaxScale() const { return fittedMaxScale_; }
+    const LayeredSurface& Surface() const { return surface_; }
+
+private:
+    struct SlotState {
+        std::string id;
+        std::wstring displayName;
+        DockItemTarget target;
+        bool isTrash = false;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        bool hasBitmap = false;
+        double currentSize = magnify::BASE_SIZE;
+        double targetSize = magnify::BASE_SIZE;
+        double bounceOffset = 0.0;
+        double bounceVel = 0.0;
+    };
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void ApplyConfig(const AppConfig& config);
+    void DetectTheme();
+    void RecomputeWindowBounds();
+    void UploadIcons();
+    void UploadBitmapForSlot(SlotState& slot, const IconPixels& pixels);
+    void EnsureResources();
+    void ReleaseResources();
+
+    void UpdateTargetsAndStartAnim();
+    void StartAnimTimer();
+    void StopAnimTimer();
+    void OnAnimTick();
+    void OnPollTick();
+
+    void OnMouseMove(int px, int py);
+    void OnMouseLeave();
+    void OnLeftButtonUp(int px, int py);
+    void OnRightButtonUp(int px, int py);
+    int HitTestSlot(double dipX, double dipY) const;
+    void ShowSlotContextMenu(int slotIndex, POINT screenPt);
+    void ShowTrayContextMenu();
+
+    void AddSystemTrayIcon();
+    void RemoveSystemTrayIcon();
+
+    void DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float shelfTop, float shelfW, float shelfH);
+    void DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool isEmpty);
+    void DrawFallbackIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& label);
+    void DrawTooltip(ID2D1DCRenderTarget* rt, const std::wstring& text, float centerX, float anchorTopY, float winW);
+
+    D2DContext& ctx_;
+    LayeredSurface surface_;
+    HINSTANCE hInstance_ = nullptr;
+
+    AppConfig config_;
+    std::vector<SlotState> slots_;
+    std::vector<DockItemTarget> items_;
+    std::unordered_map<std::string, RunningEntry> runningMap_;
+
+    int dividerBeforeIndex_ = -1;
+    double preferredIconSize_ = magnify::BASE_SIZE;
+    double preferredMaxScale_ = magnify::MAX_SCALE;
+    double maxOuterSpan_ = 1400.0;
+    double fittedBaseSize_ = magnify::BASE_SIZE;
+    double fittedMaxScale_ = magnify::MAX_SCALE;
+    double dockBottomOffset_ = 32.0;
+
+    bool isDark_ = false;
+    bool themeOverrideSet_ = false;
+    bool themeOverrideDark_ = false;
+    bool trashEmpty_ = true;
+    bool hiddenByFullscreen_ = false;
+    bool trackingLeave_ = false;
+    bool animRunning_ = false;
+    bool trayAdded_ = false;
+
+    std::optional<double> mouseDipX_;
+    int hoveredIndex_ = -1;
+    size_t loadedIconCount_ = 0;
+
+    // Cached DirectWrite format & brushes for zero-allocation steady-state drawing.
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltipFont_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fallbackFont_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solidBrush_;
+
+    static constexpr UINT_PTR kTimerAnim = 1;
+    static constexpr UINT_PTR kTimerPoll = 2;
+    static constexpr UINT kTrayCallbackMsg = WM_APP + 42;
+    static constexpr UINT kTrayIconId = 1001;
+
+    static constexpr UINT kCmdOpen = 2001;
+    static constexpr UINT kCmdOpenLocation = 2002;
+    static constexpr UINT kCmdEmptyTrash = 2003;
+    static constexpr UINT kCmdShowRaise = 2010;
+    static constexpr UINT kCmdToggleTheme = 2011;
+    static constexpr UINT kCmdReloadConfig = 2012;
+    static constexpr UINT kCmdQuit = 2099;
+};
+
+} // namespace dg
