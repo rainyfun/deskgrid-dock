@@ -45,6 +45,17 @@ public:
     bool IsAnimating() const { return animRunning_; }
     void StepFrame(double dtSeconds);
 
+    static constexpr double kMaxTargetHz = 200.0;
+    static int ComputeBaseRefreshDivisor(double displayHz, double maxCapHz = kMaxTargetHz);
+    static double ComputeEffectiveHz(double displayHz, int divisor);
+
+    void UpdateDisplayRefreshRate();
+    void ReportRenderDurationMs(double renderMs);
+    double DisplayRefreshHz() const { return displayHz_; }
+    double TargetRefreshHz() const { return ComputeEffectiveHz(displayHz_, dynamicDivisor_); }
+    int EffectiveDivisor() const { return dynamicDivisor_; }
+    bool ShouldUseDwmFlush() const { return useDwmFlush_; }
+
     HWND Handle() const { return surface_.Handle(); }
     size_t LoadedIconCount() const { return loadedIconCount_; }
     size_t TotalAppCount() const { return items_.size(); }
@@ -139,6 +150,15 @@ private:
 
     bool forceRedraw_ = false;
     int lastRenderedHover_ = -1;
+
+    double displayHz_ = 60.0;
+    double dwmComposeHz_ = 60.0;
+    int baseDivisor_ = 1;
+    int dynamicDivisor_ = 1;
+    bool useDwmFlush_ = true;
+    double emaRenderMs_ = 0.0;
+    int overloadStreak_ = 0;
+    int recoverStreak_ = 0;
 
     static constexpr UINT_PTR kTimerPoll = 2;
     static constexpr UINT kTrayCallbackMsg = WM_APP + 42;

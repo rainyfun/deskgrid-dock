@@ -87,6 +87,10 @@ int RunSmoke(HINSTANCE hInstance) {
     nlohmann::json out = {
         {"ok", true},
         {"renderer", ctx.RendererNameUtf8()},
+        {"displayHz", std::round(dock.DisplayRefreshHz() * 10.0) / 10.0},
+        {"targetHz", std::round(dock.TargetRefreshHz() * 10.0) / 10.0},
+        {"effectiveDivisor", dock.EffectiveDivisor()},
+        {"syncMode", dock.ShouldUseDwmFlush() ? "dwm-vsync" : "high-res-timer"},
         {"coreInitMs", coreMs},
         {"iconsAndDockMs", iconsAndDockMs},
         {"startupMs", totalMs},
@@ -200,6 +204,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 2;
     }
 
+    // Optional high-resolution waitable timer for mixed-Hz monitors or DwmFlush fallback.
+    HANDLE waitTimer = CreateWaitableTimerExW(
+        nullptr,
+        nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS);
+    auto sleepRemainingSec = [&](double sec) {
+        if (sec <= 0.0002) return;
+        if (waitTimer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(sec * 10000000.0);
+            if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(waitTimer, 50);
+                return;
+            }
+        }
+        if (sec >= 0.001) {
+            Sleep(static_cast<DWORD>(sec * 1000.0));
+        }
+    };
+
     MSG msg{};
     bool running = true;
     auto lastTick = std::chrono::steady_clock::now();
@@ -226,16 +251,45 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (!running) break;
 
-        const auto now = std::chrono::steady_clock::now();
-        const double dt = std::chrono::duration<double>(now - lastTick).count();
-        lastTick = now;
+        const auto frameStart = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(frameStart - lastTick).count();
+        lastTick = frameStart;
 
         dock.StepFrame(dt);
 
         if (dock.IsAnimating()) {
-            // Lock directly to native monitor refresh rate (200 Hz / 144 Hz / 60 Hz).
-            DwmFlush();
+            const int divisor = (std::max)(1, dock.EffectiveDivisor());
+            bool synced = false;
+            if (dock.ShouldUseDwmFlush()) {
+                synced = true;
+                for (int k = 0; k < divisor && running && dock.IsAnimating(); ++k) {
+                    if (FAILED(DwmFlush())) {
+                        synced = false;
+                        break;
+                    }
+                    if (k + 1 < divisor) {
+                        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                            if (msg.message == WM_QUIT) {
+                                running = false;
+                                break;
+                            }
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+            }
+            if (!synced && running && dock.IsAnimating()) {
+                const double workSec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - frameStart).count();
+                const double budgetSec = 1.0 / (std::max)(1.0, dock.TargetRefreshHz());
+                sleepRemainingSec(budgetSec - workSec);
+            }
         }
+    }
+
+    if (waitTimer) {
+        CloseHandle(waitTimer);
     }
 
     dock.Destroy();

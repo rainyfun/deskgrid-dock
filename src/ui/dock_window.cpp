@@ -1,8 +1,10 @@
 #include "ui/dock_window.h"
 
 #include <d2d1helper.h>
+#include <dwmapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 
@@ -115,6 +117,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
 
     EnsureResources();
     RecomputeWindowBounds();
+    UpdateDisplayRefreshRate();
     UploadIcons();
 
     trashEmpty_ = IconLoader::IsRecycleBinEmpty();
@@ -522,6 +525,93 @@ void DockWindow::UpdateTargetsAndStartAnim() {
     animRunning_ = true;
 }
 
+int DockWindow::ComputeBaseRefreshDivisor(double displayHz, double maxCapHz) {
+    if (displayHz <= 0.0 || maxCapHz <= 0.0) return 1;
+    if (displayHz <= maxCapHz + 0.5) return 1;
+    return static_cast<int>(std::ceil(displayHz / maxCapHz));
+}
+
+double DockWindow::ComputeEffectiveHz(double displayHz, int divisor) {
+    if (displayHz <= 0.0) return 60.0;
+    return displayHz / static_cast<double>((std::max)(1, divisor));
+}
+
+void DockWindow::UpdateDisplayRefreshRate() {
+    double detectedHz = 0.0;
+    HMONITOR mon = MonitorFromWindow(surface_.Handle(), MONITOR_DEFAULTTOPRIMARY);
+    if (mon) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+                detectedHz = static_cast<double>(dm.dmDisplayFrequency);
+            }
+        }
+    }
+
+    double composeHz = 0.0;
+    DWM_TIMING_INFO ti{};
+    ti.cbSize = sizeof(ti);
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.rateCompose.uiDenominator > 0) {
+        composeHz = static_cast<double>(ti.rateCompose.uiNumerator) /
+                    static_cast<double>(ti.rateCompose.uiDenominator);
+        if (detectedHz <= 1.0 && ti.rateRefresh.uiDenominator > 0) {
+            detectedHz = static_cast<double>(ti.rateRefresh.uiNumerator) /
+                         static_cast<double>(ti.rateRefresh.uiDenominator);
+        }
+    }
+
+    displayHz_ = (detectedHz >= 24.0 && detectedHz <= 1000.0) ? detectedHz : 60.0;
+    dwmComposeHz_ = (composeHz >= 24.0 && composeHz <= 1000.0) ? composeHz : displayHz_;
+    baseDivisor_ = ComputeBaseRefreshDivisor(displayHz_, kMaxTargetHz);
+    dynamicDivisor_ = baseDivisor_;
+    useDwmFlush_ = (composeHz >= 24.0 && std::abs(dwmComposeHz_ - displayHz_) <= 2.0);
+    emaRenderMs_ = 0.0;
+    overloadStreak_ = 0;
+    recoverStreak_ = 0;
+}
+
+void DockWindow::ReportRenderDurationMs(double renderMs) {
+    if (renderMs <= 0.0 || renderMs > 200.0) return;
+    emaRenderMs_ = (emaRenderMs_ <= 0.0) ? renderMs : (emaRenderMs_ * 0.78 + renderMs * 0.22);
+
+    const double effectiveHz = TargetRefreshHz();
+    const double budgetMs = 1000.0 / (std::max)(1.0, effectiveHz);
+
+    // If actual render consistently takes > 72% of current frame budget, step down cleanly (never below ~60 Hz).
+    if (emaRenderMs_ > budgetMs * 0.72) {
+        recoverStreak_ = 0;
+        ++overloadStreak_;
+        if (overloadStreak_ >= 6) {
+            const double nextHz = ComputeEffectiveHz(displayHz_, dynamicDivisor_ + 1);
+            if (nextHz >= 55.0) {
+                ++dynamicDivisor_;
+            }
+            overloadStreak_ = 0;
+        }
+        return;
+    }
+
+    overloadStreak_ = 0;
+    if (dynamicDivisor_ > baseDivisor_) {
+        const double higherHz = ComputeEffectiveHz(displayHz_, dynamicDivisor_ - 1);
+        const double higherBudgetMs = 1000.0 / (std::max)(1.0, higherHz);
+        if (emaRenderMs_ < higherBudgetMs * 0.40) {
+            ++recoverStreak_;
+            if (recoverStreak_ >= 30) {
+                --dynamicDivisor_;
+                recoverStreak_ = 0;
+            }
+        } else {
+            recoverStreak_ = 0;
+        }
+    } else {
+        recoverStreak_ = 0;
+    }
+}
+
 void DockWindow::StepFrame(double dtSeconds) {
     if (!animRunning_ || slots_.empty()) return;
     const double dt = std::clamp(dtSeconds, 0.001, 0.05);
@@ -607,7 +697,11 @@ void DockWindow::StepFrame(double dtSeconds) {
     }
 
     if (visualChanged && !hiddenByFullscreen_) {
+        const auto rt0 = std::chrono::steady_clock::now();
         RenderFrame(true);
+        const auto rt1 = std::chrono::steady_clock::now();
+        const double renderMs = std::chrono::duration<double, std::milli>(rt1 - rt0).count();
+        ReportRenderDurationMs(renderMs);
         lastRenderedHover_ = hoveredIndex_;
     }
 
@@ -841,6 +935,17 @@ void DockWindow::ShowTrayContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    wchar_t hzLabel[128]{};
+    const int effHz = static_cast<int>(std::round(TargetRefreshHz()));
+    const int scrHz = static_cast<int>(std::round(displayHz_));
+    if (dynamicDivisor_ <= 1) {
+        swprintf_s(hzLabel, L"刷新率：%d Hz（跟随屏幕）", effHz);
+    } else {
+        swprintf_s(hzLabel, L"刷新率：%d Hz（屏幕 %d Hz · 自动封顶/降帧）", effHz, scrHz);
+    }
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hzLabel);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
     AppendMenuW(menu, MF_STRING, kCmdShowRaise, L"显示 / 置顶 Dock");
     AppendMenuW(menu, MF_STRING, kCmdToggleTheme, isDark_ ? L"切换为浅色毛玻璃" : L"切换为深色毛玻璃");
     AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"重新加载配置");
@@ -930,6 +1035,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_DISPLAYCHANGE:
             RecomputeWindowBounds();
+            UpdateDisplayRefreshRate();
             RenderFrame(!hiddenByFullscreen_);
             return 0;
         case WM_SETTINGCHANGE:

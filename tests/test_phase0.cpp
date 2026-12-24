@@ -15,6 +15,7 @@
 #include "sys/app_launcher.h"
 #include "sys/icon_loader.h"
 #include "ui/dock_magnify.h"
+#include "ui/dock_window.h"
 
 namespace {
 
@@ -210,6 +211,20 @@ void TestFallbackPathResolution() {
               << (resolved != fakeArchived ? "fallback-hit" : "graceful-original") << ")" << std::endl;
 }
 
+void TestRefreshRateGovernor() {
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(60.0) == 1);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(120.0) == 1);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(144.0) == 1);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(200.0) == 1);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(240.0) == 2);
+    CHECK(std::abs(dg::DockWindow::ComputeEffectiveHz(240.0, 2) - 120.0) < 0.01);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(360.0) == 2);
+    CHECK(std::abs(dg::DockWindow::ComputeEffectiveHz(360.0, 2) - 180.0) < 0.01);
+    CHECK(dg::DockWindow::ComputeBaseRefreshDivisor(480.0) == 3);
+    CHECK(std::abs(dg::DockWindow::ComputeEffectiveHz(480.0, 3) - 160.0) < 0.01);
+    std::cout << "[PASS] TestRefreshRateGovernor" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -222,6 +237,7 @@ int main() {
     TestIconLoaderRealItems();
     TestSoftwareLayeredSurface();
     TestFallbackPathResolution();
+    TestRefreshRateGovernor();
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();
