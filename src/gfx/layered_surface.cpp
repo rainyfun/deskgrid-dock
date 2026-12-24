@@ -201,8 +201,6 @@ void LayeredSurface::SetDpi(float dpi) {
 
 ID2D1DCRenderTarget* LayeredSurface::BeginDraw() {
     if (!renderTarget_ || !memDC_ || drawing_) return nullptr;
-    RECT rc{0, 0, width_, height_};
-    renderTarget_->BindDC(memDC_, &rc);
     renderTarget_->SetDpi(dpi_, dpi_);
     renderTarget_->BeginDraw();
     drawing_ = true;

@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
+#include <unordered_map>
 
 namespace dg {
 
@@ -274,46 +276,57 @@ bool LoadViaAppsFolderAumid(const std::wstring& lnkPath, int targetSize, IconPix
         }
     }
 
-    // Fallback: match the shortcut stem name directly inside shell:AppsFolder (handles Store/UWP .lnk files).
+    // Fallback: match the shortcut stem name directly inside shell:AppsFolder (cached once per process).
     std::wstring stem = std::filesystem::path(lnkPath).stem().wstring();
     if (stem.empty()) return false;
 
-    ComPtr<IShellItem> appsFolder;
-    if (FAILED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&appsFolder))) || !appsFolder) {
-        return false;
-    }
-    ComPtr<IEnumShellItems> enumerator;
-    if (FAILED(appsFolder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumerator))) || !enumerator) {
-        return false;
-    }
+    auto toLower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+        return s;
+    };
 
-    ComPtr<IShellItem> matchedItem;
-    ComPtr<IShellItem> candidate;
-    ULONG fetched = 0;
-    while (enumerator->Next(1, &candidate, &fetched) == S_OK && fetched == 1) {
-        PWSTR namePtr = nullptr;
-        if (SUCCEEDED(candidate->GetDisplayName(SIGDN_NORMALDISPLAY, &namePtr)) && namePtr) {
-            const bool eq = (_wcsicmp(namePtr, stem.c_str()) == 0);
-            CoTaskMemFree(namePtr);
-            if (eq) {
-                // Prefer UWP package entry (SIGDN_PARSINGNAME containing '!') when duplicates exist (e.g. ChatGPT).
-                PWSTR parsePtr = nullptr;
-                bool isUwp = false;
-                if (SUCCEEDED(candidate->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &parsePtr)) && parsePtr) {
-                    isUwp = (wcschr(parsePtr, L'!') != nullptr);
-                    CoTaskMemFree(parsePtr);
-                }
-                if (isUwp || !matchedItem) {
-                    matchedItem = candidate;
-                    if (isUwp) break;
+    static bool s_appsLoaded = false;
+    static std::unordered_map<std::wstring, std::wstring> s_appsMap;
+
+    if (!s_appsLoaded) {
+        s_appsLoaded = true;
+        ComPtr<IShellItem> appsFolder;
+        if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&appsFolder))) && appsFolder) {
+            ComPtr<IEnumShellItems> enumerator;
+            if (SUCCEEDED(appsFolder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumerator))) && enumerator) {
+                ComPtr<IShellItem> candidate;
+                ULONG fetched = 0;
+                while (enumerator->Next(1, &candidate, &fetched) == S_OK && fetched == 1) {
+                    PWSTR namePtr = nullptr;
+                    PWSTR parsePtr = nullptr;
+                    if (SUCCEEDED(candidate->GetDisplayName(SIGDN_NORMALDISPLAY, &namePtr)) && namePtr) {
+                        if (SUCCEEDED(candidate->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &parsePtr)) && parsePtr) {
+                            const std::wstring key = toLower(namePtr);
+                            const std::wstring val(parsePtr);
+                            const bool isUwp = (val.find(L'!') != std::wstring::npos);
+                            auto it = s_appsMap.find(key);
+                            if (it == s_appsMap.end() || (isUwp && it->second.find(L'!') == std::wstring::npos)) {
+                                s_appsMap[key] = val;
+                            }
+                            CoTaskMemFree(parsePtr);
+                        }
+                        CoTaskMemFree(namePtr);
+                    }
+                    candidate.Reset();
                 }
             }
         }
-        candidate.Reset();
     }
 
-    if (matchedItem) {
-        return LoadViaShellItemImageFactory(matchedItem.Get(), targetSize, out);
+    const auto it = s_appsMap.find(toLower(stem));
+    if (it != s_appsMap.end() && !it->second.empty()) {
+        const std::wstring appsPath = L"shell:AppsFolder\\" + it->second;
+        ComPtr<IShellItem> appItem;
+        if (SUCCEEDED(SHCreateItemFromParsingName(appsPath.c_str(), nullptr, IID_PPV_ARGS(&appItem))) && appItem) {
+            return LoadViaShellItemImageFactory(appItem.Get(), targetSize, out);
+        }
     }
     return false;
 }

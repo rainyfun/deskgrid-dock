@@ -42,6 +42,9 @@ public:
     bool RenderWithHoverIndex(int hoverSlotIndex, bool updateWindow = false);
     bool SavePreviewPng(const std::wstring& path) const;
 
+    bool IsAnimating() const { return animRunning_; }
+    void StepFrame(double dtSeconds);
+
     HWND Handle() const { return surface_.Handle(); }
     size_t LoadedIconCount() const { return loadedIconCount_; }
     size_t TotalAppCount() const { return items_.size(); }
@@ -76,10 +79,9 @@ private:
     void ReleaseResources();
 
     void UpdateTargetsAndStartAnim();
-    void StartAnimTimer();
-    void StopAnimTimer();
-    void OnAnimTick();
     void OnPollTick();
+    bool IsCursorInActiveDockRect(double& outDipX, double& outDipY) const;
+    void EnsureShelfGradients();
 
     void OnMouseMove(int px, int py);
     void OnMouseLeave();
@@ -131,8 +133,13 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltipFont_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fallbackFont_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solidBrush_;
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> shelfStopsLight_;
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> shelfStopsDark_;
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> trashStops_;
 
-    static constexpr UINT_PTR kTimerAnim = 1;
+    bool forceRedraw_ = false;
+    int lastRenderedHover_ = -1;
+
     static constexpr UINT_PTR kTimerPoll = 2;
     static constexpr UINT kTrayCallbackMsg = WM_APP + 42;
     static constexpr UINT kTrayIconId = 1001;

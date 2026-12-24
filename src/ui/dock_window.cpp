@@ -152,7 +152,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
 }
 
 void DockWindow::Destroy() {
-    StopAnimTimer();
+    animRunning_ = false;
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerPoll);
     }
@@ -205,10 +205,41 @@ void DockWindow::EnsureResources() {
     }
 }
 
+void DockWindow::EnsureShelfGradients() {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    if (!rt) return;
+
+    if (!shelfStopsLight_) {
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, ColorFromRgba(255, 255, 255, 0.88f)},
+            {1.0f, ColorFromRgba(238, 243, 252, 0.80f)},
+        };
+        rt->CreateGradientStopCollection(stops, 2, &shelfStopsLight_);
+    }
+    if (!shelfStopsDark_) {
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, ColorFromRgba(52, 56, 66, 0.86f)},
+            {1.0f, ColorFromRgba(34, 37, 45, 0.82f)},
+        };
+        rt->CreateGradientStopCollection(stops, 2, &shelfStopsDark_);
+    }
+    if (!trashStops_) {
+        D2D1_GRADIENT_STOP stops[3] = {
+            {0.0f, ColorFromRgba(243, 245, 248, 0.96f)},
+            {0.55f, ColorFromRgba(207, 213, 223, 0.94f)},
+            {1.0f, ColorFromRgba(154, 163, 178, 0.96f)},
+        };
+        rt->CreateGradientStopCollection(stops, 3, &trashStops_);
+    }
+}
+
 void DockWindow::ReleaseResources() {
     solidBrush_.Reset();
     tooltipFont_.Reset();
     fallbackFont_.Reset();
+    shelfStopsLight_.Reset();
+    shelfStopsDark_.Reset();
+    trashStops_.Reset();
 }
 
 void DockWindow::ApplyConfig(const AppConfig& config) {
@@ -430,6 +461,36 @@ bool DockWindow::RenderWithHoverIndex(int hoverSlotIndex, bool updateWindow) {
     return RenderFrame(updateWindow);
 }
 
+bool DockWindow::IsCursorInActiveDockRect(double& outDipX, double& outDipY) const {
+    if (!surface_.Handle()) return false;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return false;
+    ScreenToClient(surface_.Handle(), &pt);
+
+    const float scale = surface_.Scale();
+    const double dipX = static_cast<double>(pt.x) / scale;
+    const double dipY = static_cast<double>(pt.y) / scale;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    const double winDipH = static_cast<double>(surface_.Height()) / scale;
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+    const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
+
+    const double shelfLeft = winDipW * 0.5 - outerSpan * 0.5 - 14.0;
+    const double shelfRight = winDipW * 0.5 + outerSpan * 0.5 + 14.0;
+    const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
+    // Active hover band covers both the dock shelf and the magnified top edge (gap-proof!).
+    const double activeTop = shelfBottom - kDotReserve - kShelfPadV - fittedBaseSize_ * fittedMaxScale_ - 14.0;
+
+    outDipX = dipX;
+    outDipY = dipY;
+    return (dipX >= shelfLeft && dipX <= shelfRight && dipY >= activeTop && dipY <= shelfBottom + 8.0);
+}
+
 void DockWindow::UpdateTargetsAndStartAnim() {
     const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
     const double centerX = winDipW * 0.5;
@@ -449,69 +510,110 @@ void DockWindow::UpdateTargetsAndStartAnim() {
         slots_[i].targetSize = targets[i];
     }
 
-    std::vector<double> curSizes;
-    curSizes.reserve(slots_.size());
-    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
-
     if (mouseDipX_.has_value()) {
+        std::vector<double> curSizes;
+        curSizes.reserve(slots_.size());
+        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
         hoveredIndex_ = magnify::NearestIndex(curSizes, *mouseDipX_, centerX, divs);
     } else {
         hoveredIndex_ = -1;
     }
 
-    StartAnimTimer();
+    animRunning_ = true;
 }
 
-void DockWindow::StartAnimTimer() {
-    if (!animRunning_ && surface_.Handle()) {
-        animRunning_ = (SetTimer(surface_.Handle(), kTimerAnim, 16, nullptr) != 0);
+void DockWindow::StepFrame(double dtSeconds) {
+    if (!animRunning_ || slots_.empty()) return;
+    const double dt = std::clamp(dtSeconds, 0.001, 0.05);
+
+    // Always sample real cursor position so 1000Hz mice & gaps between magnified icons never glitch!
+    double dipX = 0.0;
+    double dipY = 0.0;
+    const bool inActive = !hiddenByFullscreen_ && IsCursorInActiveDockRect(dipX, dipY);
+
+    const std::optional<double> prevMouse = mouseDipX_;
+    const int prevHover = hoveredIndex_;
+
+    if (inActive) {
+        mouseDipX_ = dipX;
+    } else {
+        mouseDipX_.reset();
     }
-}
 
-void DockWindow::StopAnimTimer() {
-    if (animRunning_ && surface_.Handle()) {
-        KillTimer(surface_.Handle(), kTimerAnim);
-    }
-    animRunning_ = false;
-}
+    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+    const double centerX = winDipW * 0.5;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
 
-void DockWindow::OnAnimTick() {
-    bool moving = false;
-    for (auto& s : slots_) {
+    const auto targets = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        mouseDipX_,
+        centerX,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+
+    // Time-independent exponential smoothing: identical silky feel at 60/144/200 Hz!
+    const double smoothAlpha = 1.0 - std::exp(-dt * 28.0);
+    const double springStep = dt * 60.0;
+
+    bool sizesMoving = false;
+    bool bounceMoving = false;
+    bool visualChanged = forceRedraw_;
+    forceRedraw_ = false;
+
+    for (size_t i = 0; i < slots_.size() && i < targets.size(); ++i) {
+        auto& s = slots_[i];
+        s.targetSize = targets[i];
         const double diff = s.targetSize - s.currentSize;
-        if (std::abs(diff) < 0.15) {
-            s.currentSize = s.targetSize;
+        if (std::abs(diff) < 0.08) {
+            if (s.currentSize != s.targetSize) {
+                s.currentSize = s.targetSize;
+                visualChanged = true;
+            }
         } else {
-            s.currentSize += diff * 0.34;
-            moving = true;
+            s.currentSize += diff * smoothAlpha;
+            sizesMoving = true;
+            visualChanged = true;
         }
 
-        // Light spring bounce on click/launch.
-        if (std::abs(s.bounceOffset) > 0.15 || std::abs(s.bounceVel) > 0.15) {
-            const double springF = -s.bounceOffset * 0.32;
-            s.bounceVel = (s.bounceVel + springF) * 0.72;
-            s.bounceOffset += s.bounceVel;
-            moving = true;
-        } else {
+        if (std::abs(s.bounceOffset) > 0.12 || std::abs(s.bounceVel) > 0.12) {
+            const double damping = std::pow(0.72, springStep);
+            const double springF = -s.bounceOffset * 0.32 * springStep;
+            s.bounceVel = (s.bounceVel + springF) * damping;
+            s.bounceOffset += s.bounceVel * springStep;
+            bounceMoving = true;
+            visualChanged = true;
+        } else if (s.bounceOffset != 0.0 || s.bounceVel != 0.0) {
             s.bounceOffset = 0.0;
             s.bounceVel = 0.0;
+            visualChanged = true;
         }
     }
 
     if (mouseDipX_.has_value()) {
-        const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
-        std::vector<int> divs;
-        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
         std::vector<double> curSizes;
         curSizes.reserve(slots_.size());
         for (const auto& s : slots_) curSizes.push_back(s.currentSize);
-        hoveredIndex_ = magnify::NearestIndex(curSizes, *mouseDipX_, winDipW * 0.5, divs);
+        hoveredIndex_ = magnify::NearestIndex(curSizes, *mouseDipX_, centerX, divs);
+    } else {
+        hoveredIndex_ = -1;
     }
 
-    RenderFrame(!hiddenByFullscreen_);
+    if (hoveredIndex_ != prevHover || hoveredIndex_ != lastRenderedHover_ ||
+        prevMouse.has_value() != mouseDipX_.has_value()) {
+        visualChanged = true;
+    }
 
-    if (!moving) {
-        StopAnimTimer();
+    if (visualChanged && !hiddenByFullscreen_) {
+        RenderFrame(true);
+        lastRenderedHover_ = hoveredIndex_;
+    }
+
+    // Drop back to 0% CPU blocking GetMessageW once cursor left and all motion settled!
+    if (!inActive && !sizesMoving && !bounceMoving) {
+        animRunning_ = false;
     }
 }
 
@@ -583,6 +685,8 @@ int DockWindow::HitTestSlot(double dipX, double dipY) const {
 }
 
 void DockWindow::OnMouseMove(int px, int py) {
+    (void)px;
+    (void)py;
     if (!trackingLeave_ && surface_.Handle()) {
         TRACKMOUSEEVENT tme{};
         tme.cbSize = sizeof(tme);
@@ -592,36 +696,30 @@ void DockWindow::OnMouseMove(int px, int py) {
         trackingLeave_ = true;
     }
 
-    const double dipX = static_cast<double>(px) / surface_.Scale();
-    const double dipY = static_cast<double>(py) / surface_.Scale();
-    const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
-    const double winDipH = static_cast<double>(surface_.Height()) / surface_.Scale();
-
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
-    std::vector<double> curSizes;
-    curSizes.reserve(slots_.size());
-    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
-    const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
-
-    const double shelfLeft = winDipW * 0.5 - outerSpan * 0.5 - 12.0;
-    const double shelfRight = winDipW * 0.5 + outerSpan * 0.5 + 12.0;
-    const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
-    const double activeTop = shelfBottom - kDotReserve - kShelfPadV - fittedBaseSize_ * fittedMaxScale_ - 12.0;
-
-    if (dipX >= shelfLeft && dipX <= shelfRight && dipY >= activeTop && dipY <= shelfBottom + 6.0) {
+    double dipX = 0.0;
+    double dipY = 0.0;
+    if (IsCursorInActiveDockRect(dipX, dipY)) {
         mouseDipX_ = dipX;
-    } else {
+        animRunning_ = true;
+    } else if (mouseDipX_.has_value()) {
         mouseDipX_.reset();
+        animRunning_ = true;
     }
-    UpdateTargetsAndStartAnim();
 }
 
 void DockWindow::OnMouseLeave() {
     trackingLeave_ = false;
+    // Ignore spurious WM_MOUSELEAVE when cursor passes through transparent gaps between magnified icon tops!
+    double dipX = 0.0;
+    double dipY = 0.0;
+    if (IsCursorInActiveDockRect(dipX, dipY)) {
+        mouseDipX_ = dipX;
+        animRunning_ = true;
+        return;
+    }
     mouseDipX_.reset();
     hoveredIndex_ = -1;
-    UpdateTargetsAndStartAnim();
+    animRunning_ = true;
 }
 
 void DockWindow::OnLeftButtonUp(int px, int py) {
@@ -633,7 +731,8 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     auto& slot = slots_[static_cast<size_t>(idx)];
     // Subtle launch bounce feedback.
     slot.bounceVel = -7.5;
-    StartAnimTimer();
+    animRunning_ = true;
+    forceRedraw_ = true;
 
     if (slot.isTrash) {
         AppLauncher::OpenRecycleBin();
@@ -825,9 +924,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
         case WM_TIMER:
-            if (wParam == kTimerAnim) {
-                OnAnimTick();
-            } else if (wParam == kTimerPoll) {
+            if (wParam == kTimerPoll) {
                 OnPollTick();
             }
             return 0;
@@ -847,7 +944,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             return 0;
         case WM_DESTROY:
-            StopAnimTimer();
+            animRunning_ = false;
             KillTimer(hwnd, kTimerPoll);
             RemoveSystemTrayIcon();
             return 0;
@@ -889,22 +986,15 @@ void DockWindow::DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float s
         kShelfRadius,
         kShelfRadius);
 
-    D2D1_GRADIENT_STOP stops[2]{};
-    if (isDark_) {
-        stops[0] = {0.0f, ColorFromRgba(52, 56, 66, 0.86f)};
-        stops[1] = {1.0f, ColorFromRgba(34, 37, 45, 0.82f)};
-    } else {
-        stops[0] = {0.0f, ColorFromRgba(255, 255, 255, 0.88f)};
-        stops[1] = {1.0f, ColorFromRgba(238, 243, 252, 0.80f)};
-    }
-    ComPtr<ID2D1GradientStopCollection> stopCol;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stopCol))) {
+    EnsureShelfGradients();
+    ID2D1GradientStopCollection* stopCol = isDark_ ? shelfStopsDark_.Get() : shelfStopsLight_.Get();
+    if (stopCol) {
         ComPtr<ID2D1LinearGradientBrush> grad;
         if (SUCCEEDED(rt->CreateLinearGradientBrush(
                 D2D1::LinearGradientBrushProperties(
                     D2D1::Point2F(shelfLeft, shelfTop),
                     D2D1::Point2F(shelfLeft, shelfTop + shelfH)),
-                stopCol.Get(),
+                stopCol,
                 &grad))) {
             rt->FillRoundedRectangle(body, grad.Get());
         }
@@ -951,17 +1041,12 @@ void DockWindow::DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
             sink->Close();
         }
 
-        D2D1_GRADIENT_STOP stops[3] = {
-            {0.0f, ColorFromRgba(243, 245, 248, 0.96f)},
-            {0.55f, ColorFromRgba(207, 213, 223, 0.94f)},
-            {1.0f, ColorFromRgba(154, 163, 178, 0.96f)},
-        };
-        ComPtr<ID2D1GradientStopCollection> sc;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &sc))) {
+        EnsureShelfGradients();
+        if (trashStops_) {
             ComPtr<ID2D1LinearGradientBrush> grad;
             if (SUCCEEDED(rt->CreateLinearGradientBrush(
                     D2D1::LinearGradientBrushProperties(P(10.0f, 12.0f), P(38.0f, 42.0f)),
-                    sc.Get(),
+                    trashStops_.Get(),
                     &grad))) {
                 rt->FillGeometry(bodyGeo.Get(), grad.Get());
             }

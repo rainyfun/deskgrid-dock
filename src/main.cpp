@@ -1,7 +1,9 @@
 #include <Windows.h>
 #include <Psapi.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -73,12 +75,23 @@ int RunSmoke(HINSTANCE hInstance) {
     const double iconsAndDockMs = std::round(std::chrono::duration<double, std::milli>(t1 - tCore).count() * 100.0) / 100.0;
     const double totalMs = std::round(std::chrono::duration<double, std::milli>(t1 - t0).count() * 100.0) / 100.0;
 
+    // 60-frame continuous Draw + UpdateLayeredWindow throughput benchmark.
+    const auto bf0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 60; ++i) {
+        dock.RenderWithHoverIndex(i % static_cast<int>((std::max)(size_t{1}, cfg.items.size())), true);
+    }
+    const auto bf1 = std::chrono::steady_clock::now();
+    const double avgFrameMs = std::round((std::chrono::duration<double, std::milli>(bf1 - bf0).count() / 60.0) * 100.0) / 100.0;
+    const double maxFps = avgFrameMs > 0.001 ? std::round((1000.0 / avgFrameMs) * 10.0) / 10.0 : 0.0;
+
     nlohmann::json out = {
         {"ok", true},
         {"renderer", ctx.RendererNameUtf8()},
         {"coreInitMs", coreMs},
         {"iconsAndDockMs", iconsAndDockMs},
         {"startupMs", totalMs},
+        {"avgFrameMs", avgFrameMs},
+        {"maxFpsCapacity", maxFps},
         {"privateMB", BytesToMB(pmc.PrivateUsage)},
         {"workingSetMB", BytesToMB(pmc.WorkingSetSize)},
         {"itemsCount", cfg.items.size()},
@@ -188,9 +201,41 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    bool running = true;
+    auto lastTick = std::chrono::steady_clock::now();
+
+    while (running) {
+        if (!dock.IsAnimating()) {
+            // Idle: block inside OS scheduler -> 0.00% CPU usage.
+            const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) break;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            lastTick = std::chrono::steady_clock::now();
+            continue;
+        }
+
+        // Active hover / animation: coalesce all queued input messages before rendering.
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!running) break;
+
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(now - lastTick).count();
+        lastTick = now;
+
+        dock.StepFrame(dt);
+
+        if (dock.IsAnimating()) {
+            // Lock directly to native monitor refresh rate (200 Hz / 144 Hz / 60 Hz).
+            DwmFlush();
+        }
     }
 
     dock.Destroy();
