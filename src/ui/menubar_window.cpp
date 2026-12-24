@@ -1,0 +1,1428 @@
+#include "ui/menubar_window.h"
+
+#include <ShlObj.h>
+#include <d2d1helper.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+
+#include <nlohmann/json.hpp>
+
+#include "app/logger.h"
+
+namespace dg {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr UINT kAbmNew = 0;
+constexpr UINT kAbmRemove = 1;
+constexpr UINT kAbmQueryPos = 2;
+constexpr UINT kAbmSetPos = 3;
+constexpr UINT kAbeTop = 1;
+
+D2D1_COLOR_F Rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
+    return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
+}
+
+std::wstring FormatMacClock() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmLocal{};
+    localtime_s(&tmLocal, &now);
+    static const wchar_t* kWeekdays[] = {L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"};
+    wchar_t buf[64]{};
+    swprintf_s(buf, L"%d月%d日 %s %02d:%02d",
+               tmLocal.tm_mon + 1,
+               tmLocal.tm_mday,
+               kWeekdays[tmLocal.tm_wday % 7],
+               tmLocal.tm_hour,
+               tmLocal.tm_min);
+    return buf;
+}
+
+bool PointInRectF(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+void WriteAppBarBackup(HWND hwnd) {
+    const std::filesystem::path fp(MenuBarWindow::AppBarBackupFilePath());
+    std::error_code ec;
+    std::filesystem::create_directories(fp.parent_path(), ec);
+    nlohmann::json j = {{"hwnd", reinterpret_cast<uintptr_t>(hwnd)}};
+    std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        const std::string s = j.dump();
+        out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    }
+}
+
+void RemoveAppBarBackup() {
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(MenuBarWindow::AppBarBackupFilePath()), ec);
+}
+
+} // namespace
+
+std::wstring MenuBarWindow::AppBarBackupFilePath() {
+    PWSTR appData = nullptr;
+    std::filesystem::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
+        dir = std::filesystem::path(appData) / L"deskgrid-dock-native";
+        CoTaskMemFree(appData);
+    } else {
+        dir = std::filesystem::temp_directory_path() / L"deskgrid-dock-native";
+    }
+    return (dir / L"menubar-appbar.json").wstring();
+}
+
+void MenuBarWindow::CleanupOrphanedAppBar() {
+    const std::filesystem::path fp(AppBarBackupFilePath());
+    if (!std::filesystem::exists(fp)) return;
+    try {
+        std::ifstream in(fp, std::ios::binary);
+        nlohmann::json j;
+        in >> j;
+        const uintptr_t oldVal = j.value("hwnd", static_cast<uintptr_t>(0));
+        if (oldVal) {
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            abd.hWnd = reinterpret_cast<HWND>(oldVal);
+            abd.uEdge = kAbeTop;
+            SHAppBarMessage(kAbmRemove, &abd);
+        }
+    } catch (...) {
+    }
+    RemoveAppBarBackup();
+}
+
+MenuBarWindow::MenuBarWindow(D2DContext& ctx)
+    : ctx_(ctx) {}
+
+MenuBarWindow::~MenuBarWindow() {
+    Destroy();
+}
+
+LRESULT CALLBACK MenuBarWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MenuBarWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<MenuBarWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<MenuBarWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) {
+        return self->HandleMessage(hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool MenuBarWindow::Initialize(
+    HINSTANCE hInstance,
+    bool isDark,
+    bool registerAppBar,
+    bool showWindow,
+    MenuBarCallbacks callbacks) {
+    Destroy();
+    hInstance_ = hInstance;
+    isDark_ = isDark;
+    registerAppBar_ = registerAppBar;
+    callbacks_ = std::move(callbacks);
+
+    if (registerAppBar_) {
+        CleanupOrphanedAppBar();
+    }
+
+    const int scrW = GetSystemMetrics(SM_CXSCREEN);
+    HRESULT hr = surface_.Create(
+        ctx_,
+        hInstance_,
+        L"DeskGridNativeV2_MenuBar",
+        L"DeskGrid MenuBar Native",
+        0,
+        0,
+        (std::max)(800, scrW),
+        38,
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        &MenuBarWindow::WndProc,
+        this);
+    if (FAILED(hr)) {
+        Logger::Instance().Error("MenuBarWindow surface Create failed");
+        return false;
+    }
+
+    EnsureResources();
+    UpdateWindowBounds();
+    if (registerAppBar_) {
+        RegisterTopAppBar();
+    }
+
+    RefreshSystemSnapshot(false);
+    RenderFrame(showWindow);
+
+    if (showWindow) {
+        surface_.Show(SW_SHOWNOACTIVATE);
+        SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
+    }
+    return true;
+}
+
+void MenuBarWindow::Destroy() {
+    StopOutsideClickWatch();
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerPoll);
+    }
+    UnregisterTopAppBar();
+    ReleaseResources();
+    trayItems_.clear();
+    surface_.Destroy();
+}
+
+int MenuBarWindow::BarHeightPx() const {
+    return static_cast<int>(std::round(kBarHeightDip * surface_.Scale()));
+}
+
+void MenuBarWindow::RegisterTopAppBar() {
+    if (!surface_.Handle() || appBarRegistered_) return;
+    const int scrW = GetSystemMetrics(SM_CXSCREEN);
+    const int barH = BarHeightPx();
+
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = surface_.Handle();
+    abd.uCallbackMessage = WM_APP + 120;
+    SHAppBarMessage(kAbmNew, &abd);
+
+    abd.uEdge = kAbeTop;
+    abd.rc = RECT{0, 0, scrW, barH};
+    SHAppBarMessage(kAbmQueryPos, &abd);
+    abd.rc.bottom = abd.rc.top + barH;
+    SHAppBarMessage(kAbmSetPos, &abd);
+
+    appBarRegistered_ = true;
+    WriteAppBarBackup(surface_.Handle());
+}
+
+void MenuBarWindow::UnregisterTopAppBar() {
+    if (!appBarRegistered_ || !surface_.Handle()) return;
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = surface_.Handle();
+    SHAppBarMessage(kAbmRemove, &abd);
+    appBarRegistered_ = false;
+    RemoveAppBarBackup();
+}
+
+void MenuBarWindow::UpdateWindowBounds() {
+    if (!surface_.Handle()) return;
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const UINT dpi = GetDpiForWindow(surface_.Handle());
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+
+    const int w = mi.rcMonitor.right - mi.rcMonitor.left;
+    const float hDip = (popup_ == MenuBarPopup::None) ? kBarHeightDip : kExpandedHeightDip;
+    const int h = static_cast<int>(std::round(hDip * scale));
+    surface_.SetBounds(mi.rcMonitor.left, mi.rcMonitor.top, w, h);
+}
+
+void MenuBarWindow::EnsureResources() {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    IDWriteFactory* dw = ctx_.DWriteFactory();
+    if (!rt || !dw) return;
+
+    if (!brush_) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush_);
+
+    auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float size, DWRITE_FONT_WEIGHT w,
+                       DWRITE_TEXT_ALIGNMENT ha = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        if (out) return;
+        dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                             DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &out);
+        if (out) {
+            out->SetTextAlignment(ha);
+            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    };
+
+    makeFmt(fontBar_, 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+    makeFmt(fontBarBold_, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
+    makeFmt(fontTitle_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    makeFmt(fontBody_, 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+    makeFmt(fontSub_, 10.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    makeFmt(fontBigPct_, 20.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    makeFmt(fontSmallCenter_, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontIme_, 10.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void MenuBarWindow::ReleaseResources() {
+    brush_.Reset();
+    fontBar_.Reset();
+    fontBarBold_.Reset();
+    fontTitle_.Reset();
+    fontBody_.Reset();
+    fontSub_.Reset();
+    fontBigPct_.Reset();
+    fontSmallCenter_.Reset();
+    fontIme_.Reset();
+}
+
+void MenuBarWindow::SetDarkTheme(bool isDark, bool redraw) {
+    if (isDark_ == isDark) return;
+    isDark_ = isDark;
+    if (redraw && surface_.Handle()) {
+        RenderFrame(!hiddenByFullscreen_);
+    }
+}
+
+void MenuBarWindow::SetVisibleForFullscreen(bool hiddenByFs) {
+    if (hiddenByFullscreen_ == hiddenByFs) return;
+    hiddenByFullscreen_ = hiddenByFs;
+    if (hiddenByFullscreen_) {
+        ClosePopup();
+        surface_.Hide();
+    } else if (surface_.Handle()) {
+        surface_.Show(SW_SHOWNOACTIVATE);
+        SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        RefreshStateAndDraw(true);
+    }
+}
+
+void MenuBarWindow::SampleExternalForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) {
+        lastExternalFgHwnd_ = fg;
+    }
+}
+
+void MenuBarWindow::UploadTrayBitmaps() {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    if (!rt) return;
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+    for (auto& tv : trayItems_) {
+        tv.bitmap.Reset();
+        if (!tv.entry.icon.HasVisiblePixels()) continue;
+        rt->CreateBitmap(
+            D2D1::SizeU(static_cast<UINT32>(tv.entry.icon.width), static_cast<UINT32>(tv.entry.icon.height)),
+            tv.entry.icon.bgra.data(),
+            static_cast<UINT32>(tv.entry.icon.width * 4),
+            &props,
+            &tv.bitmap);
+    }
+}
+
+void MenuBarWindow::RefreshSystemSnapshot(bool forceTray) {
+    SampleExternalForeground();
+    auto& ss = SystemStatus::Instance();
+    volume_ = ss.GetVolumeState(false);
+    battery_ = ss.GetBatteryState();
+    network_ = ss.GetNetworkState(false);
+    ime_ = ss.GetImeState(lastExternalFgHwnd_);
+    activeAppName_ = ss.GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
+    clockText_ = FormatMacClock();
+
+    if (forceTray || popup_ == MenuBarPopup::Tray) {
+        const auto raw = ss.ListTrayIcons(forceTray, true);
+        trayItems_.clear();
+        trayItems_.reserve(raw.size());
+        for (const auto& e : raw) {
+            TrayVisual tv;
+            tv.entry = e;
+            trayItems_.push_back(std::move(tv));
+        }
+        UploadTrayBitmaps();
+    }
+}
+
+void MenuBarWindow::RefreshStateAndDraw(bool force) {
+    RefreshSystemSnapshot(force && popup_ == MenuBarPopup::Tray);
+
+    const std::string sig = std::to_string(volume_.volume) + ":" + (volume_.muted ? "1" : "0") + "|" +
+                            std::to_string(battery_.percent) + ":" + (battery_.charging ? "1" : "0") + ":" +
+                            battery_.powerPlan + "|" + network_.type + ":" + (network_.connected ? "1" : "0") + "|" +
+                            (ime_.isChinese ? "C" : "E") + "|" +
+                            std::to_string(static_cast<int>(std::hash<std::wstring>{}(activeAppName_))) + "|" +
+                            std::to_string(static_cast<int>(std::hash<std::wstring>{}(clockText_))) + "|" +
+                            std::to_string(trayItems_.size()) + "|" +
+                            (isDark_ ? "D" : "L");
+
+    if (force || sig != lastSig_) {
+        lastSig_ = sig;
+        if (!hiddenByFullscreen_) {
+            RenderFrame(true);
+        }
+    }
+}
+
+void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
+    if (popup_ == popup) {
+        ClosePopup();
+        return;
+    }
+    popup_ = popup;
+    hoveredPopupId_.clear();
+    draggingVolume_ = false;
+    popupOpenedAt_ = GetTickCount64();
+
+    if (popup_ == MenuBarPopup::Tray) {
+        RefreshSystemSnapshot(true);
+    } else if (popup_ == MenuBarPopup::Volume || popup_ == MenuBarPopup::ControlCenter) {
+        volume_ = SystemStatus::Instance().GetVolumeState(true);
+    } else if (popup_ == MenuBarPopup::Battery) {
+        battery_ = SystemStatus::Instance().GetBatteryState();
+    } else if (popup_ == MenuBarPopup::Network) {
+        network_ = SystemStatus::Instance().GetNetworkState(true);
+    }
+
+    UpdateWindowBounds();
+    RenderFrame(true);
+    SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    StartOutsideClickWatch();
+}
+
+void MenuBarWindow::ClosePopup() {
+    if (popup_ == MenuBarPopup::None) return;
+    popup_ = MenuBarPopup::None;
+    draggingVolume_ = false;
+    hoveredPopupId_.clear();
+    StopOutsideClickWatch();
+    UpdateWindowBounds();
+    RenderFrame(!hiddenByFullscreen_);
+}
+
+void MenuBarWindow::StartOutsideClickWatch() {
+    if (surface_.Handle()) {
+        wasOutsideDown_ = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                          ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        SetTimer(surface_.Handle(), kTimerOutside, 35, nullptr);
+    }
+}
+
+void MenuBarWindow::StopOutsideClickWatch() {
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerOutside);
+    }
+}
+
+void MenuBarWindow::OnOutsideClickTick() {
+    if (popup_ == MenuBarPopup::None) {
+        StopOutsideClickWatch();
+        return;
+    }
+    if (draggingVolume_) return;
+
+    const bool down = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                      ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+    const bool justPressed = down && !wasOutsideDown_;
+    wasOutsideDown_ = down;
+
+    if (!justPressed || (GetTickCount64() - popupOpenedAt_ < 120)) return;
+
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    ScreenToClient(surface_.Handle(), &pt);
+    const float dipX = static_cast<float>(pt.x) / surface_.Scale();
+    const float dipY = static_cast<float>(pt.y) / surface_.Scale();
+
+    if (dipY >= 0.0f && dipY <= kBarHeightDip) return;
+    if (PointInRectF(lastPopupRect_, dipX, dipY)) return;
+
+    ClosePopup();
+}
+
+void MenuBarWindow::OnPollTick() {
+    if (hiddenByFullscreen_) return;
+    RefreshStateAndDraw(false);
+}
+
+void MenuBarWindow::BuildBarHitLayout(float winW) {
+    barHits_.clear();
+    float x = winW - 8.0f;
+
+    auto pushRight = [&](const char* id, float width) {
+        x -= width;
+        barHits_.push_back({id, D2D1::RectF(x, 3.0f, x + width, kBarHeightDip - 3.0f)});
+        x -= 2.0f;
+    };
+
+    pushRight("desktop", 28.0f);
+
+    // Measure clock width accurately.
+    float clockW = 112.0f;
+    if (fontBar_ && ctx_.DWriteFactory() && !clockText_.empty()) {
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(ctx_.DWriteFactory()->CreateTextLayout(
+                clockText_.c_str(), static_cast<UINT32>(clockText_.size()),
+                fontBar_.Get(), 260.0f, kBarHeightDip, &layout)) && layout) {
+            DWRITE_TEXT_METRICS tm{};
+            layout->GetMetrics(&tm);
+            clockW = (std::max)(88.0f, tm.widthIncludingTrailingWhitespace + 14.0f);
+        }
+    }
+    pushRight("clock", clockW);
+    pushRight("control", 28.0f);
+    pushRight("volume", 28.0f);
+    if (battery_.hasBattery) {
+        pushRight("battery", 62.0f);
+    }
+    pushRight("network", 28.0f);
+    pushRight("ime", 28.0f);
+    pushRight("tray", 26.0f);
+}
+
+D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
+    float popW = 318.0f;
+    float popH = 278.0f;
+    float rightEdge = winW - 14.0f;
+
+    switch (popup_) {
+        case MenuBarPopup::Tray: {
+            const int rows = (std::max)(1, static_cast<int>((trayItems_.size() + 2) / 3));
+            const int visRows = (std::min)(rows, 4);
+            popW = 304.0f;
+            popH = 44.0f + static_cast<float>(visRows) * 66.0f + 42.0f;
+            rightEdge = winW - 140.0f;
+            break;
+        }
+        case MenuBarPopup::Network:
+            popW = 268.0f;
+            popH = 148.0f;
+            rightEdge = winW - 120.0f;
+            break;
+        case MenuBarPopup::Battery:
+            popW = 276.0f;
+            popH = 166.0f;
+            rightEdge = winW - 96.0f;
+            break;
+        case MenuBarPopup::Volume:
+            popW = 268.0f;
+            popH = 136.0f;
+            rightEdge = winW - 72.0f;
+            break;
+        case MenuBarPopup::ControlCenter:
+            popW = 318.0f;
+            popH = 276.0f;
+            rightEdge = winW - 14.0f;
+            break;
+        default:
+            return D2D1::RectF(0, 0, 0, 0);
+    }
+
+    float left = rightEdge - popW;
+    left = std::clamp(left, 10.0f, (std::max)(10.0f, winW - popW - 10.0f));
+    const float top = kBarHeightDip + 6.0f;
+    return D2D1::RectF(left, top, left + popW, top + popH);
+}
+
+void MenuBarWindow::OnMouseMove(int px, int py) {
+    if (!trackingLeave_ && surface_.Handle()) {
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = surface_.Handle();
+        TrackMouseEvent(&tme);
+        trackingLeave_ = true;
+    }
+
+    const float dipX = static_cast<float>(px) / surface_.Scale();
+    const float dipY = static_cast<float>(py) / surface_.Scale();
+
+    if (draggingVolume_) {
+        UpdateVolumeFromSliderX(dipX);
+        return;
+    }
+
+    std::string newBarHover;
+    std::string newPopHover;
+    if (dipY <= kBarHeightDip) {
+        for (const auto& h : barHits_) {
+            if (PointInRectF(h.rect, dipX, dipY)) {
+                newBarHover = h.id;
+                break;
+            }
+        }
+    } else if (popup_ != MenuBarPopup::None) {
+        for (const auto& h : popupHits_) {
+            if (PointInRectF(h.rect, dipX, dipY)) {
+                newPopHover = h.id;
+                break;
+            }
+        }
+    }
+
+    if (newBarHover != hoveredBarId_ || newPopHover != hoveredPopupId_) {
+        hoveredBarId_ = std::move(newBarHover);
+        hoveredPopupId_ = std::move(newPopHover);
+        RenderFrame(true);
+    }
+}
+
+void MenuBarWindow::OnMouseLeave() {
+    trackingLeave_ = false;
+    if (!hoveredBarId_.empty() || !hoveredPopupId_.empty()) {
+        hoveredBarId_.clear();
+        hoveredPopupId_.clear();
+        RenderFrame(true);
+    }
+}
+
+void MenuBarWindow::UpdateVolumeFromSliderX(float dipX) {
+    const float w = lastSliderRect_.right - lastSliderRect_.left;
+    if (w <= 1.0f) return;
+    const float ratio = std::clamp((dipX - lastSliderRect_.left) / w, 0.0f, 1.0f);
+    const int pct = static_cast<int>(std::round(ratio * 100.0f));
+    volume_ = SystemStatus::Instance().SetVolumeLevel(pct);
+    RenderFrame(true);
+}
+
+void MenuBarWindow::OnLeftButtonDown(int px, int py) {
+    const float dipX = static_cast<float>(px) / surface_.Scale();
+    const float dipY = static_cast<float>(py) / surface_.Scale();
+    if ((popup_ == MenuBarPopup::Volume || popup_ == MenuBarPopup::ControlCenter) &&
+        PointInRectF(lastSliderRect_, dipX, dipY)) {
+        draggingVolume_ = true;
+        SetCapture(surface_.Handle());
+        UpdateVolumeFromSliderX(dipX);
+    }
+}
+
+void MenuBarWindow::OnLeftButtonUp(int px, int py) {
+    if (draggingVolume_) {
+        draggingVolume_ = false;
+        ReleaseCapture();
+        return;
+    }
+
+    const float dipX = static_cast<float>(px) / surface_.Scale();
+    const float dipY = static_cast<float>(py) / surface_.Scale();
+
+    if (dipY <= kBarHeightDip) {
+        for (const auto& h : barHits_) {
+            if (!PointInRectF(h.rect, dipX, dipY)) continue;
+            if (h.id == "tray") OpenPopup(MenuBarPopup::Tray);
+            else if (h.id == "network") OpenPopup(MenuBarPopup::Network);
+            else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
+            else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
+            else if (h.id == "control" || h.id == "clock") OpenPopup(MenuBarPopup::ControlCenter);
+            else if (h.id == "ime") {
+                SystemStatus::Instance().ToggleIme(lastExternalFgHwnd_);
+                ime_ = SystemStatus::Instance().GetImeState(lastExternalFgHwnd_);
+                RenderFrame(true);
+            } else if (h.id == "desktop") {
+                SystemStatus::Instance().ToggleShowDesktop(GetCurrentProcessId());
+                RenderFrame(true);
+            }
+            return;
+        }
+        return;
+    }
+
+    if (popup_ != MenuBarPopup::None) {
+        for (const auto& h : popupHits_) {
+            if (PointInRectF(h.rect, dipX, dipY)) {
+                HandlePopupClick(h, false);
+                return;
+            }
+        }
+    }
+}
+
+void MenuBarWindow::OnRightButtonUp(int px, int py) {
+    const float dipX = static_cast<float>(px) / surface_.Scale();
+    const float dipY = static_cast<float>(py) / surface_.Scale();
+    if (popup_ == MenuBarPopup::Tray) {
+        for (const auto& h : popupHits_) {
+            if (h.trayIndex >= 0 && PointInRectF(h.rect, dipX, dipY)) {
+                HandlePopupClick(h, true);
+                return;
+            }
+        }
+    }
+}
+
+void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
+    auto& ss = SystemStatus::Instance();
+    if (hit.trayIndex >= 0 && hit.trayIndex < static_cast<int>(trayItems_.size())) {
+        const TrayIconEntry entry = trayItems_[static_cast<size_t>(hit.trayIndex)].entry;
+        ClosePopup();
+        ss.ActivateTrayIcon(entry, rightClick);
+        return;
+    }
+
+    if (hit.id == "open-native-tray") {
+        ClosePopup();
+        ss.OpenNativeTrayOverflow();
+    } else if (hit.id == "open-net-settings") {
+        ClosePopup();
+        ss.OpenMsSettings(L"ms-settings:network");
+    } else if (hit.id == "open-power-settings") {
+        ClosePopup();
+        ss.OpenMsSettings(L"ms-settings:powersleep");
+    } else if (hit.id == "open-sound-settings") {
+        ClosePopup();
+        ss.OpenMsSettings(L"ms-settings:sound");
+    } else if (hit.id == "toggle-mute") {
+        volume_ = ss.SetVolumeMuted(!volume_.muted);
+        RenderFrame(true);
+    } else if (hit.id == "plan-saver") {
+        ss.SetPowerPlan("saver");
+        battery_ = ss.GetBatteryState();
+        RenderFrame(true);
+    } else if (hit.id == "plan-balanced") {
+        ss.SetPowerPlan("balanced");
+        battery_ = ss.GetBatteryState();
+        RenderFrame(true);
+    } else if (hit.id == "plan-performance") {
+        ss.SetPowerPlan("performance");
+        battery_ = ss.GetBatteryState();
+        RenderFrame(true);
+    } else if (hit.id == "cc-network") {
+        OpenPopup(MenuBarPopup::Network);
+    } else if (hit.id == "cc-taskbar") {
+        const bool curHidden = callbacks_.getTaskbarHidden ? callbacks_.getTaskbarHidden() : false;
+        if (callbacks_.onHideTaskbarChanged) {
+            callbacks_.onHideTaskbarChanged(!curHidden);
+        }
+        RenderFrame(true);
+    } else if (hit.id == "cc-theme") {
+        isDark_ = !isDark_;
+        if (callbacks_.onThemeChanged) {
+            callbacks_.onThemeChanged(isDark_);
+        }
+        RenderFrame(true);
+    } else if (hit.id == "cc-desktop") {
+        ClosePopup();
+        ss.ToggleShowDesktop(GetCurrentProcessId());
+    } else if (hit.id == "cc-reload") {
+        ClosePopup();
+        if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
+    } else if (hit.id == "cc-quit") {
+        ClosePopup();
+        if (callbacks_.onQuit) callbacks_.onQuit();
+    }
+}
+
+LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_MOUSEMOVE:
+            OnMouseMove(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_MOUSELEAVE:
+            OnMouseLeave();
+            return 0;
+        case WM_LBUTTONDOWN:
+            OnLeftButtonDown(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_LBUTTONUP:
+            OnLeftButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_RBUTTONUP:
+            OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_CAPTURECHANGED:
+            draggingVolume_ = false;
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTimerPoll) OnPollTick();
+            else if (wParam == kTimerOutside) OnOutsideClickTick();
+            return 0;
+        case WM_DISPLAYCHANGE:
+            UpdateWindowBounds();
+            if (appBarRegistered_) {
+                UnregisterTopAppBar();
+                RegisterTopAppBar();
+            }
+            RenderFrame(!hiddenByFullscreen_);
+            return 0;
+        case WM_DESTROY:
+            StopOutsideClickWatch();
+            KillTimer(hwnd, kTimerPoll);
+            UnregisterTopAppBar();
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ==================== High-Fidelity macOS SF-Style Drawing ====================
+
+void MenuBarWindow::DrawGlassPanel(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, float radius) {
+    // 8-layer silky macOS Liquid Glass ambient shadow.
+    struct Sh { float ex; float ey; float oy; float a; };
+    // Draw right-aligned 59% cleanly? Wait: reset alignment is done inside ControlCenter.
+    // Smooth dark outer shadow clipped safely inside screen edge.
+    const Sh layers[] = {
+        {12, 12, 10, isDark_ ? 0.045f : 0.015f},
+        {10, 10,  8, isDark_ ? 0.055f : 0.018f},
+        { 8,  8,  6, isDark_ ? 0.065f : 0.022f},
+        { 6,  6,  5, isDark_ ? 0.075f : 0.025f},
+        { 4,  4,  3, isDark_ ? 0.085f : 0.028f},
+        { 2,  2,  2, isDark_ ? 0.095f : 0.028f},
+        { 1,  1,  1, isDark_ ? 0.100f : 0.025f},
+        { 0.5f, 0.5f, 0.5f, isDark_ ? 0.08f : 0.020f},
+    };
+    for (const auto& s : layers) {
+        brush_->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(rect.left - s.ex, rect.top + s.oy - s.ey * 0.35f,
+                            rect.right + s.ex, rect.bottom + s.oy + s.ey * 0.65f),
+                radius + s.ex * 0.45f,
+                radius + s.ey * 0.45f),
+            brush_.Get());
+    }
+
+    D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, isDark_ ? Rgba(42, 46, 56, 0.90f) : Rgba(250, 252, 255, 0.92f)},
+        {1.0f, isDark_ ? Rgba(26, 29, 38, 0.88f) : Rgba(236, 241, 249, 0.88f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> sc;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc))) {
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
+                sc.Get(), &grad))) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), grad.Get());
+        }
+    }
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.92f));
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f, rect.right - 1.0f, rect.bottom - 1.0f),
+                          radius - 1.0f, radius - 1.0f),
+        brush_.Get(), 1.0f);
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.10f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get(), 0.9f);
+}
+
+void MenuBarWindow::DrawBentoCard(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, float radius, bool active) {
+    if (active) {
+        brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.24f : 0.13f));
+    } else {
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.085f) : Rgba(255, 255, 255, 0.72f));
+    }
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get());
+
+    brush_->SetColor(active
+        ? Rgba(0, 122, 255, 0.35f)
+        : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f)));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get(), 0.8f);
+}
+
+void MenuBarWindow::DrawCircleBadge(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush_.Get());
+}
+
+void MenuBarWindow::DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color, bool connected) {
+    brush_->SetColor(connected ? color : D2D1::ColorF(color.r, color.g, color.b, 0.38f));
+    const float by = cy + size * 0.30f;
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, by), size * 0.10f, size * 0.10f), brush_.Get());
+
+    const float radii[] = {size * 0.30f, size * 0.50f, size * 0.70f};
+    for (float r : radii) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&geo))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink))) {
+                const float ax = r * 0.72f;
+                const float ay = r * 0.68f;
+                sink->BeginFigure(D2D1::Point2F(cx - ax, by - ay), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + ax, by - ay),
+                    D2D1::SizeF(r, r), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+            }
+            rt->DrawGeometry(geo.Get(), brush_.Get(), 1.45f);
+        }
+    }
+    if (!connected) {
+        brush_->SetColor(color);
+        rt->DrawLine(D2D1::Point2F(cx - size * 0.36f, cy - size * 0.36f),
+                     D2D1::Point2F(cx + size * 0.36f, cy + size * 0.36f),
+                     brush_.Get(), 1.4f);
+    }
+}
+
+void MenuBarWindow::DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    const float hw = size * 0.44f;
+    const float hh = size * 0.36f;
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh), 2.0f, 2.0f), brush_.Get(), 1.35f);
+    rt->FillRectangle(D2D1::RectF(cx - 2.6f, cy - 1.2f, cx + 2.6f, cy + 2.5f), brush_.Get());
+    rt->DrawLine(D2D1::Point2F(cx, cy + hh), D2D1::Point2F(cx, cy + hh + 2.2f), brush_.Get(), 1.3f);
+}
+
+void MenuBarWindow::DrawBatteryGlyph(
+    ID2D1DCRenderTarget* rt, float x, float y, float w, float h, int pct, bool charging, D2D1_COLOR_F fg) {
+    const D2D1_RECT_F outer = D2D1::RectF(x, y, x + w, y + h);
+    brush_->SetColor(D2D1::ColorF(fg.r, fg.g, fg.b, 0.55f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(outer, 3.2f, 3.2f), brush_.Get(), 1.15f);
+
+    // Positive terminal nub
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x + w + 1.2f, y + h * 0.30f, x + w + 3.0f, y + h * 0.70f), 1.0f, 1.0f),
+        brush_.Get());
+
+    const float pad = 2.0f;
+    const float maxFillW = (std::max)(1.0f, w - pad * 2.0f);
+    const float fillW = maxFillW * (static_cast<float>(std::clamp(pct, 0, 100)) / 100.0f);
+    D2D1_COLOR_F fillCol = fg;
+    if (charging) fillCol = Rgba(52, 199, 89, 1.0f);
+    else if (pct <= 20) fillCol = Rgba(255, 59, 48, 1.0f);
+    brush_->SetColor(fillCol);
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x + pad, y + pad, x + pad + fillW, y + h - pad), 1.6f, 1.6f),
+        brush_.Get());
+
+    if (charging) {
+        const float cx = x + w * 0.5f;
+        const float cy = y + h * 0.5f;
+        ComPtr<ID2D1PathGeometry> bolt;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&bolt))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(bolt->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx + 1.2f, cy - 3.8f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx - 2.2f, cy + 0.4f));
+                sink->AddLine(D2D1::Point2F(cx + 0.2f, cy + 0.4f));
+                sink->AddLine(D2D1::Point2F(cx - 1.2f, cy + 3.8f));
+                sink->AddLine(D2D1::Point2F(cx + 2.2f, cy - 0.4f));
+                sink->AddLine(D2D1::Point2F(cx - 0.2f, cy - 0.4f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+            }
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+            rt->FillGeometry(bolt.Get(), brush_.Get());
+        }
+    }
+}
+
+void MenuBarWindow::DrawVolumeGlyph(
+    ID2D1DCRenderTarget* rt, float cx, float cy, float size, int vol, bool muted, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    const float sx = size / 16.0f;
+    ComPtr<ID2D1PathGeometry> cone;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&cone))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(cone->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 6.0f * sx, cy - 2.2f * sx), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(cx - 3.4f * sx, cy - 2.2f * sx));
+            sink->AddLine(D2D1::Point2F(cx - 0.2f * sx, cy - 5.0f * sx));
+            sink->AddLine(D2D1::Point2F(cx - 0.2f * sx, cy + 5.0f * sx));
+            sink->AddLine(D2D1::Point2F(cx - 3.4f * sx, cy + 2.2f * sx));
+            sink->AddLine(D2D1::Point2F(cx - 6.0f * sx, cy + 2.2f * sx));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+        rt->FillGeometry(cone.Get(), brush_.Get());
+    }
+
+    if (muted || vol <= 0) {
+        rt->DrawLine(D2D1::Point2F(cx + 2.0f * sx, cy - 2.6f * sx),
+                     D2D1::Point2F(cx + 6.0f * sx, cy + 2.6f * sx), brush_.Get(), 1.35f);
+        rt->DrawLine(D2D1::Point2F(cx + 6.0f * sx, cy - 2.6f * sx),
+                     D2D1::Point2F(cx + 2.0f * sx, cy + 2.6f * sx), brush_.Get(), 1.35f);
+        return;
+    }
+
+    auto drawArc = [&](float r) {
+        ComPtr<ID2D1PathGeometry> arc;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&arc))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(arc->Open(&sink))) {
+                const float dx = r * 0.65f;
+                const float dy = r * 0.72f;
+                sink->BeginFigure(D2D1::Point2F(cx + 0.6f * sx + dx * 0.3f, cy - dy), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + 0.6f * sx + dx * 0.3f, cy + dy),
+                    D2D1::SizeF(r, r), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+            }
+            rt->DrawGeometry(arc.Get(), brush_.Get(), 1.25f);
+        }
+    };
+    drawArc(3.2f * sx);
+    if (vol >= 45) drawArc(5.6f * sx);
+}
+
+void MenuBarWindow::DrawControlCenterGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color) {
+    // Iconic macOS Control Center double staggered mini toggle pills.
+    brush_->SetColor(color);
+    const D2D1_ROUNDED_RECT topPill = D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 5.2f, cx + 6.5f, cy - 0.6f), 2.3f, 2.3f);
+    rt->DrawRoundedRectangle(topPill, brush_.Get(), 1.15f);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 4.1f, cy - 2.9f), 2.2f, 2.2f), brush_.Get());
+
+    const D2D1_ROUNDED_RECT botPill = D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy + 0.8f, cx + 6.5f, cy + 5.4f), 2.3f, 2.3f);
+    rt->DrawRoundedRectangle(botPill, brush_.Get(), 1.15f);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 4.1f, cy + 3.1f), 2.2f, 2.2f), brush_.Get());
+}
+
+void MenuBarWindow::DrawDesktopGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool restored) {
+    brush_->SetColor(color);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 4.8f, cx + 6.5f, cy + 3.2f), 1.8f, 1.8f), brush_.Get(), 1.2f);
+    rt->DrawLine(D2D1::Point2F(cx, cy + 3.2f), D2D1::Point2F(cx, cy + 5.5f), brush_.Get(), 1.2f);
+    rt->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 5.5f), D2D1::Point2F(cx + 3.5f, cy + 5.5f), brush_.Get(), 1.2f);
+    if (restored) {
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 3.5f, cy - 2.2f, cx + 3.5f, cy + 1.0f), 0.8f, 0.8f), brush_.Get());
+    }
+}
+
+void MenuBarWindow::DrawMoonGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush_.Get());
+    brush_->SetColor(Rgba(88, 86, 214, 1.0f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + r * 0.42f, cy - r * 0.28f), r * 0.82f, r * 0.82f), brush_.Get());
+}
+
+void MenuBarWindow::DrawSunGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.52f, r * 0.52f), brush_.Get());
+    for (int i = 0; i < 8; ++i) {
+        const float a = static_cast<float>(i) * 3.14159265f / 4.0f;
+        const float c = std::cos(a);
+        const float s = std::sin(a);
+        rt->DrawLine(
+            D2D1::Point2F(cx + c * r * 0.78f, cy + s * r * 0.78f),
+            D2D1::Point2F(cx + c * r * 1.12f, cy + s * r * 1.12f),
+            brush_.Get(), 1.35f);
+    }
+}
+
+void MenuBarWindow::DrawTrayChevron(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    rt->DrawLine(D2D1::Point2F(cx - 4.0f, cy + 1.8f), D2D1::Point2F(cx, cy - 2.2f), brush_.Get(), 1.5f);
+    rt->DrawLine(D2D1::Point2F(cx, cy - 2.2f), D2D1::Point2F(cx + 4.0f, cy + 1.8f), brush_.Get(), 1.5f);
+}
+
+void MenuBarWindow::DrawCapsuleSlider(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& trackRect, int percent, bool muted) {
+    const float h = trackRect.bottom - trackRect.top;
+    const float r = h * 0.5f;
+    const float w = trackRect.right - trackRect.left;
+    const float ratio = muted ? 0.0f : std::clamp(static_cast<float>(percent) / 100.0f, 0.0f, 1.0f);
+
+    // Track base
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.09f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(trackRect, r, r), brush_.Get());
+
+    // Filled white capsule (macOS signature look)
+    const float fillW = (std::max)(h, w * ratio);
+    const D2D1_RECT_F fillRect = D2D1::RectF(trackRect.left, trackRect.top, trackRect.left + fillW, trackRect.bottom);
+    brush_->SetColor(isDark_ ? Rgba(248, 250, 252, 0.94f) : Rgba(255, 255, 255, 0.98f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, r, r), brush_.Get());
+
+    // Subtle track border
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(trackRect, r, r), brush_.Get(), 0.8f);
+
+    // Circular white knob with gentle shadow
+    const float knobX = std::clamp(trackRect.left + w * ratio, trackRect.left + r, trackRect.right - r);
+    const float knobY = (trackRect.top + trackRect.bottom) * 0.5f;
+    brush_->SetColor(Rgba(15, 23, 42, 0.14f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY + 1.0f), r - 0.5f, r - 0.5f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 1.0f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY), r - 1.2f, r - 1.2f), brush_.Get());
+
+    // Embedded mini speaker glyph inside left end
+    DrawVolumeGlyph(rt, trackRect.left + r + 1.0f, knobY, 12.0f, percent, muted, Rgba(71, 85, 105, 0.90f));
+}
+
+void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
+    popupHits_.clear();
+    lastSliderRect_ = D2D1::RectF(0, 0, 0, 0);
+    if (popup_ == MenuBarPopup::None) {
+        lastPopupRect_ = D2D1::RectF(0, 0, 0, 0);
+        return;
+    }
+
+    const D2D1_RECT_F pr = ComputePopupRect(winW);
+    lastPopupRect_ = pr;
+    DrawGlassPanel(rt, pr, 18.0f);
+
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(241, 245, 249, 0.62f) : Rgba(15, 23, 42, 0.58f);
+    const D2D1_COLOR_F appleBlue = Rgba(0, 122, 255, 1.0f);
+    const D2D1_COLOR_F offBadge = isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.11f);
+    const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f);
+    const D2D1_COLOR_F sepCol = isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f);
+
+    auto drawText = [&](const std::wstring& t, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F col) {
+        if (!f || t.empty()) return;
+        brush_->SetColor(col);
+        rt->DrawTextW(t.c_str(), static_cast<UINT32>(t.size()), f, r, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+
+    if (popup_ == MenuBarPopup::ControlCenter) {
+        const float pad = 12.0f;
+        const float leftW = 156.0f;
+        const float rightX = pr.left + pad + leftW + 10.0f;
+        const float rightW = pr.right - pad - rightX;
+        const float topY = pr.top + pad;
+
+        // Left Bento card: 3 signature macOS round-badge toggles
+        const D2D1_RECT_F leftCard = D2D1::RectF(pr.left + pad, topY, pr.left + pad + leftW, topY + 148.0f);
+        DrawBentoCard(rt, leftCard, 14.0f);
+
+        const bool tbHidden = callbacks_.getTaskbarHidden ? callbacks_.getTaskbarHidden() : false;
+        struct RowInfo { const char* id; std::wstring title; std::wstring sub; bool on; D2D1_COLOR_F col; int kind; };
+        const RowInfo rows[3] = {
+            {"cc-network", L"网络", network_.connected ? (network_.type == "wifi" ? L"Wi-Fi 已连接" : L"以太网已连接") : L"未连接",
+             network_.connected, appleBlue, 0},
+            {"cc-taskbar", L"原生任务栏", tbHidden ? L"已强制隐藏" : L"已正常显示",
+             tbHidden, appleBlue, 1},
+            {"cc-theme", L"外观模式", isDark_ ? L"深色毛玻璃" : L"浅色毛玻璃",
+             true, isDark_ ? Rgba(88, 86, 214, 1.0f) : Rgba(255, 149, 0, 1.0f), 2},
+        };
+
+        for (int i = 0; i < 3; ++i) {
+            const float ry = leftCard.top + 8.0f + static_cast<float>(i) * 45.0f;
+            const D2D1_RECT_F rowRect = D2D1::RectF(leftCard.left + 6.0f, ry, leftCard.right - 6.0f, ry + 41.0f);
+            popupHits_.push_back({rows[i].id, rowRect, -1});
+            if (hoveredPopupId_ == rows[i].id) {
+                brush_->SetColor(hoverBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 9.0f, 9.0f), brush_.Get());
+            }
+            const float bcx = rowRect.left + 20.0f;
+            const float bcy = (rowRect.top + rowRect.bottom) * 0.5f;
+            DrawCircleBadge(rt, bcx, bcy, 14.0f, rows[i].on ? rows[i].col : offBadge);
+
+            const D2D1_COLOR_F glyphCol = rows[i].on ? D2D1::ColorF(1, 1, 1, 1) : fg;
+            if (rows[i].kind == 0) {
+                if (network_.type == "ethernet") DrawEthernetGlyph(rt, bcx, bcy, 14.0f, glyphCol);
+                else DrawWifiGlyph(rt, bcx, bcy, 14.0f, glyphCol, network_.connected);
+            } else if (rows[i].kind == 1) {
+                DrawDesktopGlyph(rt, bcx, bcy, glyphCol, tbHidden);
+            } else {
+                if (isDark_) DrawMoonGlyph(rt, bcx, bcy, 7.0f, D2D1::ColorF(1, 1, 1, 1));
+                else DrawSunGlyph(rt, bcx, bcy, 6.2f, D2D1::ColorF(1, 1, 1, 1));
+            }
+
+            drawText(rows[i].title, fontBody_.Get(), D2D1::RectF(rowRect.left + 41.0f, rowRect.top + 3.0f, rowRect.right - 4.0f, rowRect.top + 22.0f), fg);
+            drawText(rows[i].sub, fontSub_.Get(), D2D1::RectF(rowRect.left + 41.0f, rowRect.top + 21.0f, rowRect.right - 4.0f, rowRect.bottom - 2.0f), muted);
+        }
+
+        // Right top mini card: Show Desktop toggle
+        const bool deskShown = SystemStatus::Instance().IsDesktopShown();
+        const D2D1_RECT_F deskCard = D2D1::RectF(rightX, topY, rightX + rightW, topY + 69.0f);
+        DrawBentoCard(rt, deskCard, 14.0f, deskShown || hoveredPopupId_ == "cc-desktop");
+        popupHits_.push_back({"cc-desktop", deskCard, -1});
+        DrawCircleBadge(rt, deskCard.left + 26.0f, (deskCard.top + deskCard.bottom) * 0.5f, 14.0f, deskShown ? appleBlue : offBadge);
+        DrawDesktopGlyph(rt, deskCard.left + 26.0f, (deskCard.top + deskCard.bottom) * 0.5f, deskShown ? D2D1::ColorF(1, 1, 1, 1) : fg, deskShown);
+        drawText(deskShown ? L"恢复窗口" : L"显示桌面", fontBody_.Get(),
+                 D2D1::RectF(deskCard.left + 47.0f, deskCard.top + 14.0f, deskCard.right - 8.0f, deskCard.top + 36.0f), fg);
+        drawText(L"一键切换", fontSub_.Get(),
+                 D2D1::RectF(deskCard.left + 47.0f, deskCard.top + 35.0f, deskCard.right - 8.0f, deskCard.bottom - 12.0f), muted);
+
+        // Right bottom mini card: Live Refresh Rate status
+        const D2D1_RECT_F hzCard = D2D1::RectF(rightX, topY + 79.0f, rightX + rightW, topY + 148.0f);
+        DrawBentoCard(rt, hzCard, 14.0f);
+        const int effHz = callbacks_.getTargetHz ? static_cast<int>(std::round(callbacks_.getTargetHz())) : 60;
+        const int div = callbacks_.getDivisor ? callbacks_.getDivisor() : 1;
+        wchar_t hzTitle[32]{};
+        swprintf_s(hzTitle, L"%d Hz", effHz);
+        drawText(L"刷新率", fontSub_.Get(), D2D1::RectF(hzCard.left + 14.0f, hzCard.top + 11.0f, hzCard.right - 10.0f, hzCard.top + 28.0f), muted);
+        drawText(hzTitle, fontTitle_.Get(), D2D1::RectF(hzCard.left + 14.0f, hzCard.top + 26.0f, hzCard.right - 10.0f, hzCard.top + 48.0f), fg);
+        drawText(div <= 1 ? L"跟随屏幕原生" : L"自动封顶保护", fontSub_.Get(),
+                 D2D1::RectF(hzCard.left + 14.0f, hzCard.top + 46.0f, hzCard.right - 10.0f, hzCard.bottom - 8.0f), muted);
+
+        // Middle full-width Sound module with iconic 24px macOS capsule slider
+        const D2D1_RECT_F soundCard = D2D1::RectF(pr.left + pad, topY + 158.0f, pr.right - pad, topY + 220.0f);
+        DrawBentoCard(rt, soundCard, 14.0f);
+        drawText(L"声音", fontTitle_.Get(), D2D1::RectF(soundCard.left + 12.0f, soundCard.top + 6.0f, soundCard.left + 90.0f, soundCard.top + 26.0f), fg);
+        wchar_t volTxt[32]{};
+        if (volume_.muted) wcscpy_s(volTxt, L"已静音");
+        else swprintf_s(volTxt, L"%d%%", volume_.volume);
+        if (fontSub_) {
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            drawText(volTxt, fontSub_.Get(), D2D1::RectF(soundCard.right - 80.0f, soundCard.top + 6.0f, soundCard.right - 14.0f, soundCard.top + 26.0f), muted);
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        lastSliderRect_ = D2D1::RectF(soundCard.left + 12.0f, soundCard.top + 29.0f, soundCard.right - 12.0f, soundCard.top + 53.0f);
+        DrawCapsuleSlider(rt, lastSliderRect_, volume_.volume, volume_.muted);
+
+        // Bottom dual action pills
+        const float actY = topY + 230.0f;
+        const float halfW = (pr.right - pr.left - pad * 2.0f - 10.0f) * 0.5f;
+        const D2D1_RECT_F reloadBtn = D2D1::RectF(pr.left + pad, actY, pr.left + pad + halfW, actY + 32.0f);
+        const D2D1_RECT_F quitBtn = D2D1::RectF(reloadBtn.right + 10.0f, actY, pr.right - pad, actY + 32.0f);
+        DrawBentoCard(rt, reloadBtn, 10.0f, hoveredPopupId_ == "cc-reload");
+        DrawBentoCard(rt, quitBtn, 10.0f, hoveredPopupId_ == "cc-quit");
+        popupHits_.push_back({"cc-reload", reloadBtn, -1});
+        popupHits_.push_back({"cc-quit", quitBtn, -1});
+        drawText(L"重载配置", fontSmallCenter_.Get(), reloadBtn, fg);
+        drawText(L"退出 DeskGrid", fontSmallCenter_.Get(), quitBtn, Rgba(255, 59, 48, 0.95f));
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Tray) {
+        const float pad = 12.0f;
+        wchar_t head[64]{};
+        swprintf_s(head, L"后台与隐藏图标  (%zu)", trayItems_.size());
+        drawText(head, fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 10.0f, pr.right - pad, pr.top + 32.0f), fg);
+
+        const float cellW = (pr.right - pr.left - pad * 2.0f - 12.0f) / 3.0f;
+        const float cellH = 60.0f;
+        const float gridTop = pr.top + 38.0f;
+        const int maxItems = (std::min)(12, static_cast<int>(trayItems_.size()));
+
+        for (int i = 0; i < maxItems; ++i) {
+            const int row = i / 3;
+            const int col = i % 3;
+            const float cx = pr.left + pad + static_cast<float>(col) * (cellW + 6.0f);
+            const float cy = gridTop + static_cast<float>(row) * (cellH + 6.0f);
+            const D2D1_RECT_F tile = D2D1::RectF(cx, cy, cx + cellW, cy + cellH);
+            const std::string hitId = "tray-" + std::to_string(i);
+            popupHits_.push_back({hitId, tile, i});
+            DrawBentoCard(rt, tile, 11.0f, hoveredPopupId_ == hitId);
+
+            const auto& tv = trayItems_[static_cast<size_t>(i)];
+            if (tv.bitmap) {
+                const float iconSz = 26.0f;
+                const float ix = cx + (cellW - iconSz) * 0.5f;
+                const float iy = cy + 9.0f;
+                rt->DrawBitmap(tv.bitmap.Get(), D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz), 1.0f,
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                DrawCircleBadge(rt, cx + cellW * 0.5f, cy + 22.0f, 11.0f, appleBlue);
+            }
+
+            drawText(tv.entry.label, fontSmallCenter_.Get(),
+                     D2D1::RectF(cx + 3.0f, cy + 37.0f, cx + cellW - 3.0f, cy + cellH - 3.0f), fg);
+        }
+
+        const D2D1_RECT_F nativeBtn = D2D1::RectF(pr.left + pad, pr.bottom - 38.0f, pr.right - pad, pr.bottom - 10.0f);
+        DrawBentoCard(rt, nativeBtn, 9.0f, hoveredPopupId_ == "open-native-tray");
+        popupHits_.push_back({"open-native-tray", nativeBtn, -1});
+        drawText(L"打开系统原生托盘", fontSmallCenter_.Get(), nativeBtn, fg);
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Volume) {
+        const float pad = 14.0f;
+        drawText(L"声音", fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 12.0f, pr.left + 90.0f, pr.top + 34.0f), fg);
+        const D2D1_RECT_F muteBtn = D2D1::RectF(pr.right - pad - 56.0f, pr.top + 12.0f, pr.right - pad, pr.top + 34.0f);
+        DrawBentoCard(rt, muteBtn, 11.0f, volume_.muted || hoveredPopupId_ == "toggle-mute");
+        popupHits_.push_back({"toggle-mute", muteBtn, -1});
+        drawText(volume_.muted ? L"已静音" : L"静音", fontSmallCenter_.Get(), muteBtn, volume_.muted ? appleBlue : fg);
+
+        lastSliderRect_ = D2D1::RectF(pr.left + pad, pr.top + 48.0f, pr.right - pad, pr.top + 72.0f);
+        DrawCapsuleSlider(rt, lastSliderRect_, volume_.volume, volume_.muted);
+
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.top + 88.0f), D2D1::Point2F(pr.right - pad, pr.top + 88.0f), brush_.Get(), 1.0f);
+        const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.top + 96.0f, pr.right - 8.0f, pr.bottom - 10.0f);
+        popupHits_.push_back({"open-sound-settings", setRow, -1});
+        if (hoveredPopupId_ == "open-sound-settings") {
+            brush_->SetColor(hoverBg);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(setRow, 8.0f, 8.0f), brush_.Get());
+        }
+        drawText(L"声音设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Battery) {
+        const float pad = 14.0f;
+        drawText(L"电池", fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 12.0f, pr.left + 100.0f, pr.top + 34.0f), fg);
+        wchar_t pctBuf[32]{};
+        swprintf_s(pctBuf, L"%d%%", battery_.percent);
+        drawText(pctBuf, fontBigPct_.Get(), D2D1::RectF(pr.right - pad - 90.0f, pr.top + 8.0f, pr.right - pad, pr.top + 40.0f), fg);
+        drawText(battery_.charging ? L"电源适配器供电 · 正在充电" : (battery_.acOnline ? L"电源适配器供电" : L"正在使用电池"),
+                 fontSub_.Get(), D2D1::RectF(pr.left + pad, pr.top + 38.0f, pr.right - pad, pr.top + 56.0f), muted);
+
+        // 3-segment macOS power mode picker
+        const float segTop = pr.top + 66.0f;
+        const float segW = (pr.right - pr.left - pad * 2.0f) / 3.0f;
+        const D2D1_RECT_F segBg = D2D1::RectF(pr.left + pad, segTop, pr.right - pad, segTop + 34.0f);
+        DrawBentoCard(rt, segBg, 10.0f);
+        struct Plan { const char* id; const char* key; const wchar_t* label; };
+        const Plan plans[3] = {
+            {"plan-saver", "saver", L"节能"},
+            {"plan-balanced", "balanced", L"平衡"},
+            {"plan-performance", "performance", L"高性能"},
+        };
+        for (int i = 0; i < 3; ++i) {
+            const D2D1_RECT_F btn = D2D1::RectF(segBg.left + 3.0f + i * segW, segBg.top + 3.0f,
+                                                segBg.left + (i + 1) * segW - 3.0f, segBg.bottom - 3.0f);
+            popupHits_.push_back({plans[i].id, btn, -1});
+            const bool active = (battery_.powerPlan == plans[i].key);
+            if (active) {
+                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.22f) : D2D1::ColorF(1, 1, 1, 0.96f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 7.0f, 7.0f), brush_.Get());
+            } else if (hoveredPopupId_ == plans[i].id) {
+                brush_->SetColor(hoverBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 7.0f, 7.0f), brush_.Get());
+            }
+            drawText(plans[i].label, fontSmallCenter_.Get(), btn, active ? fg : muted);
+        }
+
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.top + 116.0f), D2D1::Point2F(pr.right - pad, pr.top + 116.0f), brush_.Get(), 1.0f);
+        const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.top + 124.0f, pr.right - 8.0f, pr.bottom - 10.0f);
+        popupHits_.push_back({"open-power-settings", setRow, -1});
+        if (hoveredPopupId_ == "open-power-settings") {
+            brush_->SetColor(hoverBg);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(setRow, 8.0f, 8.0f), brush_.Get());
+        }
+        drawText(L"电池与电源设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Network) {
+        const float pad = 14.0f;
+        const float cx = pr.left + pad + 16.0f;
+        const float cy = pr.top + 38.0f;
+        DrawCircleBadge(rt, cx, cy, 16.0f, network_.connected ? appleBlue : offBadge);
+        if (network_.type == "ethernet") DrawEthernetGlyph(rt, cx, cy, 15.0f, D2D1::ColorF(1, 1, 1, 1));
+        else DrawWifiGlyph(rt, cx, cy, 15.0f, D2D1::ColorF(1, 1, 1, 1), network_.connected);
+
+        drawText(network_.connected ? (network_.type == "wifi" ? L"Wi-Fi 已连接" : L"以太网已连接") : L"网络未连接",
+                 fontTitle_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 18.0f, pr.right - pad, pr.top + 40.0f), fg);
+        drawText(network_.adapterName.empty() ? L"无活跃网络适配器" : network_.adapterName,
+                 fontSub_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 38.0f, pr.right - pad, pr.top + 56.0f), muted);
+
+        const D2D1_RECT_F ipCard = D2D1::RectF(pr.left + pad, pr.top + 66.0f, pr.right - pad, pr.top + 96.0f);
+        DrawBentoCard(rt, ipCard, 9.0f);
+        drawText(L"IPv4 地址", fontSub_.Get(), D2D1::RectF(ipCard.left + 10.0f, ipCard.top, ipCard.left + 90.0f, ipCard.bottom), muted);
+        drawText(network_.ipv4.empty() ? L"—" : network_.ipv4, fontBody_.Get(),
+                 D2D1::RectF(ipCard.left + 84.0f, ipCard.top, ipCard.right - 10.0f, ipCard.bottom), fg);
+
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.top + 106.0f), D2D1::Point2F(pr.right - pad, pr.top + 106.0f), brush_.Get(), 1.0f);
+        const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.top + 112.0f, pr.right - 8.0f, pr.bottom - 8.0f);
+        popupHits_.push_back({"open-net-settings", setRow, -1});
+        if (hoveredPopupId_ == "open-net-settings") {
+            brush_->SetColor(hoverBg);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(setRow, 8.0f, 8.0f), brush_.Get());
+        }
+        drawText(L"网络设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
+    }
+}
+
+bool MenuBarWindow::RenderFrame(bool updateWindow) {
+    if (!surface_.RenderTarget()) return false;
+    EnsureResources();
+
+    ID2D1DCRenderTarget* rt = surface_.BeginDraw();
+    if (!rt) return false;
+
+    const float winW = static_cast<float>(surface_.Width()) / surface_.Scale();
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+    // Unified macOS frosted top bar background.
+    brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
+    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, winW, kBarHeightDip), brush_.Get());
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.08f));
+    rt->DrawLine(D2D1::Point2F(0.0f, kBarHeightDip - 0.5f), D2D1::Point2F(winW, kBarHeightDip - 0.5f), brush_.Get(), 1.0f);
+
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
+    const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f);
+    const D2D1_COLOR_F activeBg = isDark_ ? Rgba(255, 255, 255, 0.20f) : Rgba(15, 23, 42, 0.13f);
+
+    // Left: Active app name ONLY.
+    if (fontBarBold_ && !activeAppName_.empty()) {
+        brush_->SetColor(fg);
+        rt->DrawTextW(activeAppName_.c_str(), static_cast<UINT32>(activeAppName_.size()),
+                      fontBarBold_.Get(),
+                      D2D1::RectF(14.0f, 0.0f, 320.0f, kBarHeightDip),
+                      brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    // Right: Tray, IME, Network, Battery, Volume, Control Center, Clock, Show Desktop.
+    BuildBarHitLayout(winW);
+    for (const auto& h : barHits_) {
+        const bool isActive =
+            (h.id == "tray" && popup_ == MenuBarPopup::Tray) ||
+            (h.id == "network" && popup_ == MenuBarPopup::Network) ||
+            (h.id == "battery" && popup_ == MenuBarPopup::Battery) ||
+            (h.id == "volume" && popup_ == MenuBarPopup::Volume) ||
+            (h.id == "control" && popup_ == MenuBarPopup::ControlCenter);
+        if (isActive || hoveredBarId_ == h.id) {
+            brush_->SetColor(isActive ? activeBg : hoverBg);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(h.rect, 6.0f, 6.0f), brush_.Get());
+        }
+
+        const float cx = (h.rect.left + h.rect.right) * 0.5f;
+        const float cy = (h.rect.top + h.rect.bottom) * 0.5f;
+
+        if (h.id == "tray") {
+            DrawTrayChevron(rt, cx, cy, fg);
+        } else if (h.id == "ime") {
+            const D2D1_RECT_F box = D2D1::RectF(cx - 8.5f, cy - 8.0f, cx + 8.5f, cy + 8.0f);
+            brush_->SetColor(D2D1::ColorF(fg.r, fg.g, fg.b, 0.85f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 3.8f, 3.8f), brush_.Get(), 1.25f);
+            if (fontIme_) {
+                brush_->SetColor(fg);
+                rt->DrawTextW(ime_.label.c_str(), static_cast<UINT32>(ime_.label.size()), fontIme_.Get(), box, brush_.Get());
+            }
+        } else if (h.id == "network") {
+            if (network_.type == "ethernet") DrawEthernetGlyph(rt, cx, cy, 14.0f, fg);
+            else DrawWifiGlyph(rt, cx, cy, 14.0f, fg, network_.connected);
+        } else if (h.id == "battery") {
+            wchar_t pct[16]{};
+            swprintf_s(pct, L"%d%%", battery_.percent);
+            if (fontBar_) {
+                brush_->SetColor(fg);
+                rt->DrawTextW(pct, static_cast<UINT32>(wcslen(pct)), fontBar_.Get(),
+                              D2D1::RectF(h.rect.left + 4.0f, 0.0f, h.rect.left + 36.0f, kBarHeightDip), brush_.Get());
+            }
+            DrawBatteryGlyph(rt, h.rect.right - 26.0f, cy - 5.2f, 20.0f, 10.4f, battery_.percent, battery_.charging, fg);
+        } else if (h.id == "volume") {
+            DrawVolumeGlyph(rt, cx, cy, 15.0f, volume_.volume, volume_.muted, fg);
+        } else if (h.id == "control") {
+            DrawControlCenterGlyph(rt, cx, cy, fg);
+        } else if (h.id == "clock") {
+            if (fontBar_ && !clockText_.empty()) {
+                brush_->SetColor(fg);
+                rt->DrawTextW(clockText_.c_str(), static_cast<UINT32>(clockText_.size()), fontBar_.Get(),
+                              D2D1::RectF(h.rect.left + 6.0f, 0.0f, h.rect.right - 4.0f, kBarHeightDip), brush_.Get());
+            }
+        } else if (h.id == "desktop") {
+            DrawDesktopGlyph(rt, cx, cy, fg, SystemStatus::Instance().IsDesktopShown());
+        }
+    }
+
+    DrawPopup(rt, winW);
+
+    const HRESULT hr = surface_.EndDrawAndPresent(updateWindow);
+    return SUCCEEDED(hr);
+}
+
+bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std::wstring& pngPath) {
+    isDark_ = forceDark;
+    popup_ = popup;
+    activeAppName_ = L"Google Chrome";
+    RefreshSystemSnapshot(popup == MenuBarPopup::Tray);
+    UpdateWindowBounds();
+    const bool ok = RenderFrame(false);
+    if (!ok) return false;
+    return SUCCEEDED(surface_.SavePng(pngPath));
+}
+
+} // namespace dg

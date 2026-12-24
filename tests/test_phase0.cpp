@@ -14,8 +14,10 @@
 #include "gfx/layered_surface.h"
 #include "sys/app_launcher.h"
 #include "sys/icon_loader.h"
+#include "sys/system_status.h"
 #include "ui/dock_magnify.h"
 #include "ui/dock_window.h"
+#include "ui/menubar_window.h"
 
 namespace {
 
@@ -225,6 +227,36 @@ void TestRefreshRateGovernor() {
     std::cout << "[PASS] TestRefreshRateGovernor" << std::endl;
 }
 
+void TestSystemStatusAndTray() {
+    auto& ss = dg::SystemStatus::Instance();
+    const auto vol = ss.GetVolumeState(true);
+    CHECK(vol.volume >= 0 && vol.volume <= 100);
+    const auto bat = ss.GetBatteryState();
+    CHECK(bat.percent >= 0 && bat.percent <= 100);
+    const auto net = ss.GetNetworkState(true);
+    CHECK(!net.type.empty());
+    const auto ime = ss.GetImeState(nullptr);
+    CHECK(!ime.label.empty());
+    const auto trays = ss.ListTrayIcons(true, false);
+    std::cout << "[PASS] TestSystemStatusAndTray (vol=" << vol.volume
+              << "%, bat=" << bat.percent << "%, net=" << net.type
+              << ", trays=" << trays.size() << ")" << std::endl;
+}
+
+void TestMenuBarSurface() {
+    dg::D2DContext ctx;
+    CHECK(SUCCEEDED(ctx.Initialize()));
+    dg::MenuBarWindow mb(ctx);
+    CHECK(mb.Initialize(GetModuleHandleW(nullptr), false, false, false));
+    const auto tmpPng = std::filesystem::temp_directory_path() / L"dg_mb_test.png";
+    CHECK(mb.RenderPreview(dg::MenuBarPopup::ControlCenter, false, tmpPng.wstring()));
+    CHECK(std::filesystem::exists(tmpPng) && std::filesystem::file_size(tmpPng) > 500);
+    std::error_code ec;
+    std::filesystem::remove(tmpPng, ec);
+    mb.Destroy();
+    std::cout << "[PASS] TestMenuBarSurface" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +270,8 @@ int main() {
     TestSoftwareLayeredSurface();
     TestFallbackPathResolution();
     TestRefreshRateGovernor();
+    TestSystemStatusAndTray();
+    TestMenuBarSurface();
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();

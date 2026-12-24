@@ -14,6 +14,7 @@
 #include "gfx/layered_surface.h"
 #include "sys/app_launcher.h"
 #include "sys/icon_loader.h"
+#include "sys/system_status.h"
 #include "ui/dock_magnify.h"
 
 namespace dg {
@@ -36,6 +37,9 @@ public:
 
     void ReloadConfig(const AppConfig& config);
     void ShowAndRaise();
+    void SetDarkTheme(bool isDark);
+    void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
+    void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
     void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
 
     bool RenderFrame(bool updateWindow = true);
@@ -139,6 +143,8 @@ private:
     std::optional<double> mouseDipX_;
     int hoveredIndex_ = -1;
     size_t loadedIconCount_ = 0;
+    std::function<void(bool isDark)> onThemeChanged_;
+    std::function<void()> onReloadCallback_;
 
     // Cached DirectWrite format & brushes for zero-allocation steady-state drawing.
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltipFont_;

@@ -16,7 +16,10 @@
 #include "app/logger.h"
 #include "app/single_instance.h"
 #include "gfx/d2d_context.h"
+#include "sys/system_status.h"
+#include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
+#include "ui/menubar_window.h"
 
 namespace {
 
@@ -59,20 +62,29 @@ int RunSmoke(HINSTANCE hInstance) {
     const auto tCore = std::chrono::steady_clock::now();
     dg::DockWindow dock(ctx);
     const bool initOk = dock.Initialize(hInstance, cfg, /*showWindow=*/false, /*addTrayIcon=*/false);
-    const auto t1 = std::chrono::steady_clock::now();
-
     if (!initOk) {
         WriteStdoutLine(nlohmann::json{{"ok", false}, {"stage", "dock_init"}}.dump() + "\n");
         return 4;
     }
 
-    // Measure memory after full dock + 26 icons loaded and 1st frame rendered.
+    // Off-screen MenuBar initialization (no AppBar registration, never touches user's taskbar).
+    dg::MenuBarWindow menubar(ctx);
+    const bool mbOk = menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/false, /*showWindow=*/false);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    auto& ss = dg::SystemStatus::Instance();
+    const auto vol = ss.GetVolumeState(true);
+    const auto bat = ss.GetBatteryState();
+    const auto net = ss.GetNetworkState(true);
+    const auto ime = ss.GetImeState(nullptr);
+    const auto trays = ss.ListTrayIcons(true, true);
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof(pmc);
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
     const double coreMs = std::round(std::chrono::duration<double, std::milli>(tCore - t0).count() * 100.0) / 100.0;
-    const double iconsAndDockMs = std::round(std::chrono::duration<double, std::milli>(t1 - tCore).count() * 100.0) / 100.0;
+    const double uiInitMs = std::round(std::chrono::duration<double, std::milli>(t1 - tCore).count() * 100.0) / 100.0;
     const double totalMs = std::round(std::chrono::duration<double, std::milli>(t1 - t0).count() * 100.0) / 100.0;
 
     // 60-frame continuous Draw + UpdateLayeredWindow throughput benchmark.
@@ -86,13 +98,14 @@ int RunSmoke(HINSTANCE hInstance) {
 
     nlohmann::json out = {
         {"ok", true},
+        {"menubarOk", mbOk},
         {"renderer", ctx.RendererNameUtf8()},
         {"displayHz", std::round(dock.DisplayRefreshHz() * 10.0) / 10.0},
         {"targetHz", std::round(dock.TargetRefreshHz() * 10.0) / 10.0},
         {"effectiveDivisor", dock.EffectiveDivisor()},
         {"syncMode", dock.ShouldUseDwmFlush() ? "dwm-vsync" : "high-res-timer"},
         {"coreInitMs", coreMs},
-        {"iconsAndDockMs", iconsAndDockMs},
+        {"uiInitMs", uiInitMs},
         {"startupMs", totalMs},
         {"avgFrameMs", avgFrameMs},
         {"maxFpsCapacity", maxFps},
@@ -100,13 +113,15 @@ int RunSmoke(HINSTANCE hInstance) {
         {"workingSetMB", BytesToMB(pmc.WorkingSetSize)},
         {"itemsCount", cfg.items.size()},
         {"loadedIcons", dock.LoadedIconCount()},
-        {"fittedBaseSize", dock.LastBaseSize()},
-        {"fittedMaxScale", dock.LastMaxScale()},
-        {"winW", dock.Surface().Width()},
-        {"winH", dock.Surface().Height()},
-        {"isDark", dock.IsDarkTheme()},
-        {"dockBottomOffset", cfg.settings.dockBottomOffset},
+        {"trayIconCount", trays.size()},
+        {"volume", vol.volume},
+        {"muted", vol.muted},
+        {"batteryPct", bat.percent},
+        {"hasBattery", bat.hasBattery},
+        {"networkType", net.type},
+        {"imeLabel", dg::AppLauncher::WideToUtf8(ime.label)},
     };
+    menubar.Destroy();
     dock.Destroy();
     WriteStdoutLine(out.dump() + "\n");
     return 0;
@@ -132,6 +147,36 @@ int RunRenderPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forc
     return saved ? 0 : 5;
 }
 
+int RunRenderMenuBarPreview(
+    HINSTANCE hInstance,
+    const std::wstring& outPath,
+    bool forceDark,
+    const std::wstring& popupName) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+
+    dg::MenuBarPopup popup = dg::MenuBarPopup::ControlCenter;
+    if (popupName == L"tray") popup = dg::MenuBarPopup::Tray;
+    else if (popupName == L"volume") popup = dg::MenuBarPopup::Volume;
+    else if (popupName == L"battery") popup = dg::MenuBarPopup::Battery;
+    else if (popupName == L"network") popup = dg::MenuBarPopup::Network;
+    else if (popupName == L"none") popup = dg::MenuBarPopup::None;
+
+    dg::MenuBarCallbacks cbs;
+    cbs.getDisplayHz = []() { return 200.0; };
+    cbs.getTargetHz = []() { return 200.0; };
+    cbs.getDivisor = []() { return 1; };
+    cbs.getTaskbarHidden = []() { return true; };
+
+    dg::MenuBarWindow mb(ctx);
+    if (!mb.Initialize(hInstance, forceDark, /*registerAppBar=*/false, /*showWindow=*/false, cbs)) return 4;
+
+    const bool saved = mb.RenderPreview(popup, forceDark, outPath);
+    mb.Destroy();
+    WriteStdoutLine(nlohmann::json{{"ok", saved}, {"trayCount", mb.LastTrayCount()}}.dump() + "\n");
+    return saved ? 0 : 5;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
@@ -144,9 +189,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     bool smoke = false;
     bool renderPreview = false;
+    bool renderMenuBarPreview = false;
     bool forceDark = false;
-    int hoverIndex = 11; // AutoCAD / middle icon showcase
+    int hoverIndex = 11;
     std::wstring previewPath;
+    std::wstring popupName = L"control";
 
     if (argv) {
         for (int i = 1; i < argc; ++i) {
@@ -156,6 +203,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             } else if (arg == L"--render-preview" && i + 1 < argc) {
                 renderPreview = true;
                 previewPath = argv[++i];
+            } else if (arg == L"--render-menubar-preview" && i + 1 < argc) {
+                renderMenuBarPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--popup" && i + 1 < argc) {
+                popupName = argv[++i];
             } else if (arg == L"--dark") {
                 forceDark = true;
             } else if (arg == L"--hover" && i + 1 < argc) {
@@ -177,13 +229,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (renderMenuBarPreview) {
+        const int rc = RunRenderMenuBarPreview(hInstance, previewPath, forceDark, popupName);
+        if (comOwned) CoUninitialize();
+        return rc;
+    }
+
     dg::SingleInstance single;
     if (!single.IsPrimary()) {
         if (comOwned) CoUninitialize();
         return 0;
     }
 
-    dg::Logger::Instance().Info("DeskGrid Native Dock v2 starting");
+    dg::Logger::Instance().Info("DeskGrid Native v2 (Dock + macOS MenuBar + TaskbarShield) starting");
+
+    // 1. Recover any orphaned taskbar backup from an abnormal prior exit.
+    dg::TaskbarShield::Instance().RecoverOrphanBackupOnBoot();
 
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) {
@@ -194,17 +255,62 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     dg::AppConfig cfg;
     if (!dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg)) {
-        dg::Logger::Instance().Warn("Failed to load v1 config, using empty default Dock");
+        dg::Logger::Instance().Warn("Failed to load config, using empty default");
     }
 
+    // 2. Apply taskbar Zero-Flash Triple Shield FIRST (before registering top AppBar).
+    if (cfg.settings.hideTaskbar) {
+        dg::TaskbarShield::Instance().Hide();
+    }
+
+    // 3. Initialize Dock & macOS MenuBar with synchronized theme / reload / quit callbacks.
     dg::DockWindow dock(ctx);
+    dg::MenuBarWindow menubar(ctx);
+
+    auto reloadAll = [&]() {
+        dg::AppConfig next;
+        if (dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), next)) {
+            cfg = next;
+            dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+            dock.ReloadConfig(cfg);
+            menubar.SetDarkTheme(dock.IsDarkTheme(), true);
+            menubar.RefreshStateAndDraw(true);
+        }
+    };
+
+    dock.SetThemeChangedCallback([&](bool isDark) {
+        menubar.SetDarkTheme(isDark, true);
+    });
+    dock.SetReloadCallback(reloadAll);
+
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {
         dg::Logger::Instance().Error("Failed to initialize DockWindow");
+        dg::TaskbarShield::Instance().Restore();
         if (comOwned) CoUninitialize();
         return 2;
     }
 
-    // Optional high-resolution waitable timer for mixed-Hz monitors or DwmFlush fallback.
+    if (cfg.settings.topMenuBar) {
+        dg::MenuBarCallbacks cbs;
+        cbs.onThemeChanged = [&](bool isDark) {
+            dock.SetDarkTheme(isDark);
+        };
+        cbs.onHideTaskbarChanged = [&](bool hide) {
+            cfg.settings.hideTaskbar = hide;
+            dg::TaskbarShield::Instance().SetHidden(hide);
+        };
+        cbs.onReloadConfig = reloadAll;
+        cbs.onQuit = []() {
+            PostQuitMessage(0);
+        };
+        cbs.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
+        cbs.getTargetHz = [&]() { return dock.TargetRefreshHz(); };
+        cbs.getDivisor = [&]() { return dock.EffectiveDivisor(); };
+        cbs.getTaskbarHidden = []() { return dg::TaskbarShield::Instance().IsHidden(); };
+
+        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, cbs);
+    }
+
     HANDLE waitTimer = CreateWaitableTimerExW(
         nullptr,
         nullptr,
@@ -231,7 +337,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     while (running) {
         if (!dock.IsAnimating()) {
-            // Idle: block inside OS scheduler -> 0.00% CPU usage.
             const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
             if (gm <= 0) break;
             TranslateMessage(&msg);
@@ -240,7 +345,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             continue;
         }
 
-        // Active hover / animation: coalesce all queued input messages before rendering.
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 running = false;
@@ -292,7 +396,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CloseHandle(waitTimer);
     }
 
+    // Strict shutdown order: remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    menubar.Destroy();
+    dg::TaskbarShield::Instance().Restore();
     dock.Destroy();
+
     if (comOwned) CoUninitialize();
     return 0;
 }

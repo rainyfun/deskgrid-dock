@@ -24,8 +24,11 @@ add_library(deskgrid_core STATIC
     src/gfx/layered_surface.cpp
     src/sys/icon_loader.cpp
     src/sys/app_launcher.cpp
+    src/sys/taskbar_shield.cpp
+    src/sys/system_status.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
+    src/ui/menubar_window.cpp
 )
 
 target_include_directories(deskgrid_core PUBLIC
@@ -45,6 +48,12 @@ target_link_libraries(deskgrid_core PUBLIC
     oleaut32
     psapi
     shlwapi
+    imm32
+    iphlpapi
+    ws2_32
+    version
+    advapi32
+    powrprof
 )
 
 add_executable(deskgrid_native WIN32

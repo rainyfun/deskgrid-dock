@@ -9,6 +9,7 @@
 #include <numeric>
 
 #include "app/logger.h"
+#include "sys/taskbar_shield.h"
 
 namespace dg {
 
@@ -407,6 +408,13 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
     RenderFrame(true);
 }
 
+void DockWindow::SetDarkTheme(bool isDark) {
+    themeOverrideSet_ = true;
+    themeOverrideDark_ = isDark;
+    DetectTheme();
+    RenderFrame(!hiddenByFullscreen_);
+}
+
 void DockWindow::ShowAndRaise() {
     if (!surface_.Handle()) return;
     hiddenByFullscreen_ = false;
@@ -712,9 +720,21 @@ void DockWindow::StepFrame(double dtSeconds) {
 }
 
 void DockWindow::OnPollTick() {
+    TaskbarShield::Instance().GuardTick();
+
     const bool newTrashEmpty = IconLoader::IsRecycleBinEmpty();
     const bool fsNow = AppLauncher::IsForegroundFullscreen(surface_.Handle());
     auto nextMap = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+
+    // Mark tray-resident apps (e.g. QQ, WeChat, QQMusic) as minimized running dot (skip explorer.exe!).
+    const auto trayList = SystemStatus::Instance().ListTrayIcons(false, false);
+    for (const auto& t : items_) {
+        if (t.id == "explorer" || t.id == "__trash__") continue;
+        if (nextMap.find(t.id) != nextMap.end()) continue;
+        if (SystemStatus::Instance().FindTrayIconForExe(trayList, t.resolvedExePath, t.exeBaseNameLower)) {
+            nextMap[t.id] = RunningEntry{RunningStatus::Minimized, nullptr, false};
+        }
+    }
 
     bool dirty = (newTrashEmpty != trashEmpty_);
     trashEmpty_ = newTrashEmpty;
@@ -838,6 +858,12 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     if (it != runningMap_.end()) {
         running = &it->second;
     }
+    // If app is closed to tray (no visible window), wake directly from tray icon first!
+    if (running && running->hwnd == nullptr && running->status == RunningStatus::Minimized) {
+        if (SystemStatus::Instance().WakeTrayResidentApp(slot.target.resolvedExePath, slot.displayName)) {
+            return;
+        }
+    }
     AppLauncher::ActivateOrLaunchItem(slot.target, running);
 }
 
@@ -913,13 +939,18 @@ void DockWindow::ShowSlotContextMenu(int slotIndex, POINT screenPt) {
             themeOverrideSet_ = true;
             themeOverrideDark_ = !isDark_;
             DetectTheme();
+            if (onThemeChanged_) onThemeChanged_(isDark_);
             RenderFrame(true);
             break;
         case kCmdReloadConfig: {
-            AppConfig cfg;
-            if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
-                themeOverrideSet_ = false;
-                ReloadConfig(cfg);
+            if (onReloadCallback_) {
+                onReloadCallback_();
+            } else {
+                AppConfig cfg;
+                if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
+                    themeOverrideSet_ = false;
+                    ReloadConfig(cfg);
+                }
             }
             break;
         }
@@ -973,13 +1004,18 @@ void DockWindow::ShowTrayContextMenu() {
             themeOverrideSet_ = true;
             themeOverrideDark_ = !isDark_;
             DetectTheme();
+            if (onThemeChanged_) onThemeChanged_(isDark_);
             RenderFrame(true);
             break;
         case kCmdReloadConfig: {
-            AppConfig cfg;
-            if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
-                themeOverrideSet_ = false;
-                ReloadConfig(cfg);
+            if (onReloadCallback_) {
+                onReloadCallback_();
+            } else {
+                AppConfig cfg;
+                if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
+                    themeOverrideSet_ = false;
+                    ReloadConfig(cfg);
+                }
             }
             break;
         }
@@ -1047,6 +1083,11 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 ShowTrayContextMenu();
             } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                 ShowAndRaise();
+            }
+            return 0;
+        case WM_ENDSESSION:
+            if (wParam) {
+                TaskbarShield::Instance().Restore();
             }
             return 0;
         case WM_DESTROY:

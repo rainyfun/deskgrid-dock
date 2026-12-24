@@ -1,0 +1,108 @@
+#pragma once
+
+#include <Windows.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "sys/icon_loader.h"
+
+namespace dg {
+
+struct VolumeState {
+    bool ok = false;
+    int volume = 0; // 0..100
+    bool muted = false;
+};
+
+struct BatteryState {
+    bool hasBattery = false;
+    int percent = 100;
+    bool charging = false;
+    bool acOnline = true;
+    int remainingSec = -1;
+    std::string powerPlan = "balanced"; // "saver" | "balanced" | "performance"
+};
+
+struct NetworkState {
+    bool connected = false;
+    std::string type = "offline"; // "wifi" | "ethernet" | "offline"
+    std::wstring adapterName;
+    std::wstring ipv4;
+};
+
+struct ImeState {
+    bool isChinese = false;
+    std::wstring label = L"英";
+};
+
+struct TrayIconEntry {
+    std::string id;
+    HWND ownerHwnd = nullptr;
+    DWORD ownerPid = 0;
+    UINT uID = 0;
+    UINT uCallbackMessage = 0;
+    UINT uVersion = 0;
+    HICON hIcon = nullptr;
+    std::wstring tooltip;
+    std::wstring label;
+    std::wstring exePath;
+    std::string source; // "overflow" | "tray"
+    IconPixels icon;
+};
+
+class SystemStatus {
+public:
+    static SystemStatus& Instance();
+
+    VolumeState GetVolumeState(bool force = false);
+    VolumeState SetVolumeLevel(int percent);
+    VolumeState SetVolumeMuted(bool muted);
+
+    BatteryState GetBatteryState();
+    bool SetPowerPlan(const std::string& plan);
+
+    NetworkState GetNetworkState(bool force = false);
+
+    ImeState GetImeState(HWND externalFgHwnd);
+    bool ToggleIme(HWND externalFgHwnd);
+
+    std::vector<TrayIconEntry> ListTrayIcons(bool force = false, bool withIcons = false);
+    bool ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick);
+    bool WakeTrayResidentApp(const std::wstring& resolvedExePath, const std::wstring& appName);
+    const TrayIconEntry* FindTrayIconForExe(
+        const std::vector<TrayIconEntry>& cache,
+        const std::wstring& resolvedExePath,
+        const std::wstring& exeBaseLower);
+    void OpenNativeTrayOverflow();
+
+    std::wstring GetActiveAppName(HWND fgHwnd, DWORD selfPid);
+    bool ToggleShowDesktop(DWORD selfPid);
+    bool IsDesktopShown() const { return desktopShown_; }
+    void OpenMsSettings(const wchar_t* uri);
+
+private:
+    SystemStatus() = default;
+
+    std::vector<TrayIconEntry> ReadToolbarRaw(HWND tbHwnd, const char* source);
+    IconPixels ExtractTrayIconPixels(const TrayIconEntry& entry);
+
+    VolumeState volumeCache_{};
+    ULONGLONG volumeCacheAt_ = 0;
+
+    NetworkState netCache_{};
+    ULONGLONG netCacheAt_ = 0;
+
+    std::string powerPlanCache_ = "balanced";
+    ULONGLONG powerPlanAt_ = 0;
+
+    std::vector<TrayIconEntry> trayCache_;
+    std::string trayCountSig_;
+    ULONGLONG trayCacheAt_ = 0;
+
+    std::vector<HWND> minimizedForDesktop_;
+    bool desktopShown_ = false;
+};
+
+} // namespace dg
