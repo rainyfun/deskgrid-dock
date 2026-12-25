@@ -1896,23 +1896,26 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
     const double dipX = static_cast<double>(px) / scale;
     const double dipY = static_cast<double>(py) / scale;
     const int idx = HitTestSlot(dipX, dipY);
-    if (idx >= 0 && idx < dividerBeforeIndex_ && !slots_[static_cast<size_t>(idx)].isTrash) {
-        const double winDipW = static_cast<double>(surface_.Width()) / scale;
-        std::vector<int> divs;
-        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
-        std::vector<double> curSizes;
-        curSizes.reserve(slots_.size());
-        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
-        const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
-
+    if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
         pressSlotIndex_ = idx;
         pressDipX_ = dipX;
-        grabOffsetDipX_ = dipX - centers[static_cast<size_t>(idx)];
         draggingSlot_ = false;
         dragSlotIndex_ = -1;
         dragOrderChanged_ = false;
-        if (surface_.Handle()) {
-            SetCapture(surface_.Handle());
+
+        if (idx < dividerBeforeIndex_ && !slots_[static_cast<size_t>(idx)].isTrash) {
+            const double winDipW = static_cast<double>(surface_.Width()) / scale;
+            std::vector<int> divs;
+            if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+            std::vector<double> curSizes;
+            curSizes.reserve(slots_.size());
+            for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+            const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+
+            grabOffsetDipX_ = dipX - centers[static_cast<size_t>(idx)];
+            if (surface_.Handle()) {
+                SetCapture(surface_.Handle());
+            }
         }
     } else {
         pressSlotIndex_ = -1;
@@ -1920,8 +1923,9 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
 }
 
 void DockWindow::OnLeftButtonUp(int px, int py) {
-    // Capture drag state BEFORE ReleaseCapture() because Win32 synchronously dispatches WM_CAPTURECHANGED,
+    // Capture drag/press state BEFORE ReleaseCapture() because Win32 synchronously dispatches WM_CAPTURECHANGED,
     // which clears draggingSlot_ / dragOrderChanged_ immediately!
+    const int pressedIdx = pressSlotIndex_;
     const bool wasDragging = draggingSlot_;
     const int finalDragIdx = dragSlotIndex_;
     const bool orderChanged = dragOrderChanged_;
@@ -1964,10 +1968,13 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
+    // Ignore orphan WM_LBUTTONUP (e.g. mouse button released right after closing/removing from popup menu).
+    if (pressedIdx < 0) return;
+
     const double dipX = static_cast<double>(px) / surface_.Scale();
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
-    if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
+    if (idx < 0 || idx >= static_cast<int>(slots_.size()) || idx != pressedIdx) return;
 
     auto& slot = slots_[static_cast<size_t>(idx)];
     // Subtle launch bounce feedback.
@@ -2003,8 +2010,10 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     }
 
     if (slots_[static_cast<size_t>(idx)].isTrash) {
+        pressSlotIndex_ = -1;
         trashEmpty_ = IconLoader::IsRecycleBinEmpty();
         const bool confirmed = ShowTrashConfirmModal(ctx_, hInstance_, isDark_, trashEmpty_);
+        pressSlotIndex_ = -1;
         if (!trashEmpty_ && confirmed) {
             AppLauncher::EmptyRecycleBinSilent(surface_.Handle());
             trashEmpty_ = IconLoader::IsRecycleBinEmpty();
@@ -2021,10 +2030,12 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     POINT screenPt{px, py};
     ClientToScreen(surface_.Handle(), &screenPt);
 
+    pressSlotIndex_ = -1;
     const int act = ShowDockItemGlassMenu(
         ctx_, hInstance_, surface_.Handle(), screenPt, isDark_,
         /*canOpenLocation=*/!isExplorer,
         /*canRemove=*/!isExplorer);
+    pressSlotIndex_ = -1;
 
     if (act == kDockActOpenLoc) {
         AppLauncher::OpenFileLocation(slotTarget);
