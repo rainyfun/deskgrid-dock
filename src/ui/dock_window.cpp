@@ -2538,21 +2538,48 @@ void DockWindow::OnPollTick() {
 
     // Merge tray-resident app instances (multi-account QQ, WeChat, QQMusic, etc.) so
     // social apps show every logged-in account whether visible, minimized, or hidden in tray.
-    auto cleanOneLine = [](std::wstring s) {
-        for (auto& ch : s) {
-            if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    auto cleanOneLine = [](const std::wstring& s) {
+        std::wstring out;
+        out.reserve(s.size());
+        bool pendingSep = false;
+        for (wchar_t ch : s) {
+            if (ch == L'\r' || ch == L'\n') {
+                if (!out.empty()) pendingSep = true;
+                continue;
+            }
+            if (ch == L'\t') ch = L' ';
+            if (pendingSep) {
+                if (ch == L' ') continue;
+                out.append(L" · ");
+                pendingSep = false;
+            }
+            if (ch == L' ' && (out.empty() || out.back() == L' ')) continue;
+            out.push_back(ch);
         }
-        while (!s.empty() && s.front() == L' ') s.erase(s.begin());
-        while (!s.empty() && s.back() == L' ') s.pop_back();
-        return s;
+        while (!out.empty() && out.back() == L' ') out.pop_back();
+        return out;
     };
     const auto trayList = SystemStatus::Instance().ListTrayIcons(false, false);
     for (const auto& t : items_) {
         if (t.id == "explorer" || t.id == "__trash__") continue;
+        std::wstring friendlyName = t.exeBaseNameLower;
+        for (const auto& sl : slots_) {
+            if (sl.id == t.id && !sl.displayName.empty()) {
+                friendlyName = sl.displayName;
+                break;
+            }
+        }
         const auto trayMatches = SystemStatus::Instance().FindAllTrayIconsForExe(
             trayList, t.resolvedExePath, t.exeBaseNameLower);
         for (const auto& tm : trayMatches) {
             std::wstring tip = cleanOneLine(!tm.tooltip.empty() ? tm.tooltip : tm.label);
+            if (tip.empty() && tm.ownerHwnd && IsWindow(tm.ownerHwnd)) {
+                wchar_t ownerTitle[256]{};
+                const int oLen = GetWindowTextW(tm.ownerHwnd, ownerTitle, static_cast<int>(std::size(ownerTitle)));
+                if (oLen > 0) {
+                    tip = cleanOneLine(std::wstring(ownerTitle, static_cast<size_t>(oLen)));
+                }
+            }
             auto itMap = nextMap.find(t.id);
             bool matchedVisiblePid = false;
             if (itMap != nextMap.end()) {
@@ -2578,7 +2605,7 @@ void DockWindow::OnPollTick() {
                 AppWindowInfo info;
                 info.hwnd = nullptr;
                 info.pid = tm.ownerPid;
-                info.title = !tip.empty() ? tip : t.exeBaseNameLower;
+                info.title = !tip.empty() ? tip : friendlyName;
                 info.minimized = true;
                 info.isForeground = false;
                 info.isTrayOnly = true;

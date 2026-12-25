@@ -1100,6 +1100,9 @@ std::vector<TrayIconEntry> SystemStatus::ReadToolbarRaw(HWND tbHwnd, const char*
         return out;
     }
 
+    constexpr UINT kTbGetButtonTextW = WM_USER + 75;
+    BYTE* remoteStr = static_cast<BYTE*>(remoteMem) + 64;
+
     BYTE tbBuf[32]{};
     BYTE tdBuf[48]{};
     wchar_t strBuf[260]{};
@@ -1113,16 +1116,53 @@ std::vector<TrayIconEntry> SystemStatus::ReadToolbarRaw(HWND tbHwnd, const char*
         const BYTE fsState = tbBuf[8];
         if ((fsState & kTbStateHidden) != 0) continue;
 
+        int idCommand = 0;
         uint64_t dwData = 0;
         uint64_t iString = 0;
+        std::memcpy(&idCommand, tbBuf + 4, sizeof(idCommand));
         std::memcpy(&dwData, tbBuf + 16, sizeof(dwData));
         std::memcpy(&iString, tbBuf + 24, sizeof(iString));
 
         std::wstring tooltip;
-        if (iString > 0xFFFF) {
+        const LRESULT textLen = SendMessageW(
+            tbHwnd, kTbGetButtonTextW,
+            static_cast<WPARAM>(idCommand),
+            reinterpret_cast<LPARAM>(remoteStr));
+        if (textLen > 0 && textLen < 256) {
             std::memset(strBuf, 0, sizeof(strBuf));
-            if (ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(iString), strBuf, 512, &readBytes)) {
-                strBuf[259] = L'\0';
+            const SIZE_T wantBytes = (static_cast<SIZE_T>(textLen) + 1) * sizeof(wchar_t);
+            if (ReadProcessMemory(hProc, remoteStr, strBuf, wantBytes, &readBytes) && readBytes >= sizeof(wchar_t)) {
+                strBuf[textLen] = L'\0';
+                tooltip = strBuf;
+            }
+        }
+        if (tooltip.empty() && iString > 0xFFFF) {
+            std::memset(strBuf, 0, sizeof(strBuf));
+            BYTE* dst = reinterpret_cast<BYTE*>(strBuf);
+            size_t totalBytes = 0;
+            bool hitNull = false;
+            while (totalBytes + 64 <= 512 && !hitNull) {
+                SIZE_T chunkRead = 0;
+                if (!ReadProcessMemory(
+                        hProc,
+                        reinterpret_cast<LPCVOID>(iString + totalBytes),
+                        dst + totalBytes,
+                        64,
+                        &chunkRead) || chunkRead == 0) {
+                    break;
+                }
+                const size_t wStart = totalBytes / sizeof(wchar_t);
+                const size_t wEnd = (totalBytes + chunkRead) / sizeof(wchar_t);
+                for (size_t wi = wStart; wi < wEnd; ++wi) {
+                    if (strBuf[wi] == L'\0') {
+                        hitNull = true;
+                        break;
+                    }
+                }
+                totalBytes += chunkRead;
+            }
+            strBuf[259] = L'\0';
+            if (strBuf[0] != L'\0') {
                 tooltip = strBuf;
             }
         }
