@@ -233,6 +233,10 @@ void AppLauncher::EmptyRecycleBin(HWND owner) {
     SHEmptyRecycleBinW(owner, nullptr, 0);
 }
 
+void AppLauncher::EmptyRecycleBinSilent(HWND owner) {
+    SHEmptyRecycleBinW(owner, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+}
+
 bool AppLauncher::IsForegroundFullscreen(HWND dockHwnd) {
     HWND fg = GetForegroundWindow();
     if (!fg || fg == dockHwnd) return false;

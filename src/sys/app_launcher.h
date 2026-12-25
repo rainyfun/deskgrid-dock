@@ -44,6 +44,7 @@ public:
     static void OpenFileLocation(const DockItemTarget& target);
     static void OpenRecycleBin();
     static void EmptyRecycleBin(HWND owner);
+    static void EmptyRecycleBinSilent(HWND owner);
 
     static bool IsForegroundFullscreen(HWND dockHwnd);
 };

@@ -67,6 +67,279 @@ D2D1_COLOR_F HashAccentColor(const std::wstring& s) {
     return kPalette[h % std::size(kPalette)];
 }
 
+// ---------------------------------------------------------------------------
+// Pure Direct2D Liquid Glass Trash Confirmation Modal
+// ---------------------------------------------------------------------------
+
+struct TrashConfirmModalState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    bool isDark = false;
+    bool isEmpty = false;
+    bool accepted = false;
+    bool done = false;
+    std::string hoveredBtn;
+
+    D2D1_RECT_F cancelRect{};
+    D2D1_RECT_F confirmRect{};
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontTitle;
+    ComPtr<IDWriteTextFormat> fontBody;
+    ComPtr<IDWriteTextFormat> fontBtn;
+
+    static constexpr float kWinW = 360.0f;
+    static constexpr float kWinH = 236.0f;
+    static constexpr float kPad = 18.0f;
+
+    void EnsureResources() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
+        if (!rt || !dw) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_WORD_WRAPPING wrap) {
+            if (out) return;
+            dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                 DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+            if (out) {
+                out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                out->SetWordWrapping(wrap);
+            }
+        };
+        makeFmt(fontTitle, 15.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
+        makeFmt(fontBody, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_WRAP);
+        makeFmt(fontBtn, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    void Render(bool updateWindow = true) {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt) return;
+        EnsureResources();
+        rt = surface.BeginDraw();
+        if (!rt) return;
+
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        const D2D1_RECT_F card = D2D1::RectF(kPad, kPad - 4.0f, kWinW - kPad, kWinH - kPad - 4.0f);
+        const float radius = 20.0f;
+
+        // 8-layer silky macOS floating shadow
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh layers[] = {
+            {14.0f, 14.0f, 10.0f, isDark ? 0.07f : 0.020f},
+            {11.0f, 11.0f,  8.0f, isDark ? 0.08f : 0.024f},
+            { 9.0f,  9.0f,  7.0f, isDark ? 0.09f : 0.028f},
+            { 7.0f,  7.0f,  5.0f, isDark ? 0.10f : 0.032f},
+            { 5.0f,  5.0f,  4.0f, isDark ? 0.11f : 0.034f},
+            { 3.0f,  3.0f,  2.0f, isDark ? 0.11f : 0.034f},
+            { 1.5f,  1.5f,  1.5f, isDark ? 0.12f : 0.030f},
+            { 0.5f,  0.5f,  0.5f, isDark ? 0.10f : 0.024f},
+        };
+        for (const auto& s : layers) {
+            brush->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f,
+                                card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f),
+                    radius + s.ex * 0.45f, radius + s.ey * 0.45f),
+                brush.Get());
+        }
+
+        // Liquid Glass gradient panel
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, isDark ? ColorFromRgba(46, 50, 62, 0.95f) : ColorFromRgba(252, 253, 255, 0.97f)},
+            {1.0f, isDark ? ColorFromRgba(28, 31, 41, 0.94f) : ColorFromRgba(238, 243, 251, 0.95f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc))) {
+            ComPtr<ID2D1LinearGradientBrush> grad;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(card.left, card.top), D2D1::Point2F(card.left, card.bottom)),
+                    sc.Get(), &grad))) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(card, radius, radius), grad.Get());
+            }
+        }
+        brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.18f) : ColorFromRgba(255, 255, 255, 0.96f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f),
+                              radius - 1.0f, radius - 1.0f),
+            brush.Get(), 1.0f);
+        brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.14f) : ColorFromRgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, radius, radius), brush.Get(), 0.9f);
+
+        const D2D1_COLOR_F fg = isDark ? ColorFromRgba(248, 250, 252, 0.96f) : ColorFromRgba(17, 24, 39, 0.96f);
+        const D2D1_COLOR_F muted = isDark ? ColorFromRgba(241, 245, 249, 0.66f) : ColorFromRgba(15, 23, 42, 0.60f);
+        const D2D1_COLOR_F appleRed = ColorFromRgba(255, 59, 48, 1.0f);
+        const D2D1_COLOR_F appleBlue = ColorFromRgba(0, 122, 255, 1.0f);
+
+        // Top circular badge with crisp vector icon
+        const float cx = (card.left + card.right) * 0.5f;
+        const float badgeY = card.top + 38.0f;
+        brush->SetColor(isEmpty ? appleBlue : appleRed);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, badgeY), 22.0f, 22.0f), brush.Get());
+
+        brush->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+        if (isEmpty) {
+            // Crisp checkmark glyph
+            rt->DrawLine(D2D1::Point2F(cx - 7.5f, badgeY + 0.5f), D2D1::Point2F(cx - 2.0f, badgeY + 6.0f), brush.Get(), 2.6f);
+            rt->DrawLine(D2D1::Point2F(cx - 2.0f, badgeY + 6.0f), D2D1::Point2F(cx + 8.5f, badgeY - 5.5f), brush.Get(), 2.6f);
+        } else {
+            // Clean vector trash-bin icon
+            rt->DrawLine(D2D1::Point2F(cx - 8.5f, badgeY - 5.5f), D2D1::Point2F(cx + 8.5f, badgeY - 5.5f), brush.Get(), 1.9f);
+            rt->DrawLine(D2D1::Point2F(cx - 3.5f, badgeY - 8.5f), D2D1::Point2F(cx + 3.5f, badgeY - 8.5f), brush.Get(), 1.9f);
+            rt->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, badgeY - 3.5f, cx + 6.5f, badgeY + 9.5f), 2.2f, 2.2f),
+                brush.Get(), 1.8f);
+            rt->DrawLine(D2D1::Point2F(cx - 2.5f, badgeY - 0.5f), D2D1::Point2F(cx - 2.5f, badgeY + 6.0f), brush.Get(), 1.5f);
+            rt->DrawLine(D2D1::Point2F(cx + 2.5f, badgeY - 0.5f), D2D1::Point2F(cx + 2.5f, badgeY + 6.0f), brush.Get(), 1.5f);
+        }
+
+        // Title & description
+        const wchar_t* title = isEmpty ? L"回收站已为空" : L"清空回收站";
+        const wchar_t* desc = isEmpty
+            ? L"当前回收站中没有需要清理的项目。"
+            : L"确定要永久清空回收站中的所有项目吗？\n此操作无法撤销。";
+
+        brush->SetColor(fg);
+        rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontTitle.Get(),
+                      D2D1::RectF(card.left + 16.0f, card.top + 68.0f, card.right - 16.0f, card.top + 96.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        brush->SetColor(muted);
+        rt->DrawTextW(desc, static_cast<UINT32>(wcslen(desc)), fontBody.Get(),
+                      D2D1::RectF(card.left + 22.0f, card.top + 96.0f, card.right - 22.0f, card.top + 142.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Capsule buttons
+        const float btnY = card.bottom - 52.0f;
+        const float btnH = 34.0f;
+        if (isEmpty) {
+            cancelRect = D2D1::RectF(0, 0, 0, 0);
+            confirmRect = D2D1::RectF(cx - 84.0f, btnY, cx + 84.0f, btnY + btnH);
+            brush->SetColor(hoveredBtn == "confirm" ? ColorFromRgba(0, 108, 232, 1.0f) : appleBlue);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(confirmRect, 10.0f, 10.0f), brush.Get());
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            rt->DrawTextW(L"知道了", 3, fontBtn.Get(), confirmRect, brush.Get());
+        } else {
+            const float halfW = (card.right - card.left - 44.0f - 10.0f) * 0.5f;
+            cancelRect = D2D1::RectF(card.left + 22.0f, btnY, card.left + 22.0f + halfW, btnY + btnH);
+            confirmRect = D2D1::RectF(cancelRect.right + 10.0f, btnY, card.right - 22.0f, btnY + btnH);
+
+            brush->SetColor(hoveredBtn == "cancel"
+                ? (isDark ? ColorFromRgba(255, 255, 255, 0.16f) : ColorFromRgba(15, 23, 42, 0.10f))
+                : (isDark ? ColorFromRgba(255, 255, 255, 0.10f) : ColorFromRgba(15, 23, 42, 0.06f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(cancelRect, 10.0f, 10.0f), brush.Get());
+            brush->SetColor(fg);
+            rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRect, brush.Get());
+
+            brush->SetColor(hoveredBtn == "confirm" ? ColorFromRgba(224, 46, 36, 1.0f) : appleRed);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(confirmRect, 10.0f, 10.0f), brush.Get());
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            rt->DrawTextW(L"清空回收站", 5, fontBtn.Get(), confirmRect, brush.Get());
+        }
+
+        surface.EndDrawAndPresent(updateWindow);
+    }
+};
+
+bool HitRectF(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+LRESULT CALLBACK TrashConfirmWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<TrashConfirmModalState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<TrashConfirmModalState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->accepted = false; st->done = true; return 0; }
+            if (wParam == VK_RETURN) { st->accepted = !st->isEmpty; st->done = true; return 0; }
+            break;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            std::string hov;
+            if (!st->isEmpty && HitRectF(st->cancelRect, dx, dy)) hov = "cancel";
+            else if (HitRectF(st->confirmRect, dx, dy)) hov = "confirm";
+            if (hov != st->hoveredBtn) {
+                st->hoveredBtn = hov;
+                st->Render(true);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (!st->isEmpty && HitRectF(st->cancelRect, dx, dy)) {
+                st->accepted = false;
+                st->done = true;
+            } else if (HitRectF(st->confirmRect, dx, dy)) {
+                st->accepted = !st->isEmpty;
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            st->accepted = false;
+            st->done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ShowTrashConfirmModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, bool isEmpty) {
+    TrashConfirmModalState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.isEmpty = isEmpty;
+
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    const UINT dpi = GetDpiForSystem();
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+    const int pxW = static_cast<int>(std::ceil(TrashConfirmModalState::kWinW * scale));
+    const int pxH = static_cast<int>(std::ceil(TrashConfirmModalState::kWinH * scale));
+    const int x = mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - pxW) / 2;
+    const int y = mi.rcMonitor.top + ((mi.rcMonitor.bottom - mi.rcMonitor.top) - pxH) / 2 - static_cast<int>(30 * scale);
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_TrashConfirmGlass",
+            L"清空回收站",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST,
+            &TrashConfirmWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    st.surface.Destroy();
+    return st.accepted;
+}
+
 } // namespace
 
 DockWindow::DockWindow(D2DContext& ctx)
@@ -877,9 +1150,19 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
 
-    POINT screenPt{px, py};
-    ClientToScreen(surface_.Handle(), &screenPt);
-    ShowSlotContextMenu(idx, screenPt);
+    // Only right-clicking the Recycle Bin opens our custom Liquid Glass empty-trash confirmation modal.
+    // Normal app icons and empty Dock areas intentionally show no right-click popup per user request.
+    if (idx < 0 || idx >= static_cast<int>(slots_.size()) || !slots_[static_cast<size_t>(idx)].isTrash) {
+        return;
+    }
+
+    trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+    const bool confirmed = ShowTrashConfirmModal(ctx_, hInstance_, isDark_, trashEmpty_);
+    if (!trashEmpty_ && confirmed) {
+        AppLauncher::EmptyRecycleBinSilent(surface_.Handle());
+        trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+        RenderFrame(true);
+    }
 }
 
 void DockWindow::ShowSlotContextMenu(int slotIndex, POINT screenPt) {
