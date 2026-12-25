@@ -197,13 +197,21 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSub_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBigPct_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontClockHero_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCalMonth_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCalDateSub_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCalWeekday_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCalDayNum_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCalTag_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWeatherCity_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWeatherTemp_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWeatherCond_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWeatherMetricVal_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSmallCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMicroCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIme_;
 
     static constexpr float kBarHeightDip = 30.0f;
-    static constexpr float kExpandedHeightDip = 456.0f;
+    static constexpr float kExpandedHeightDip = 468.0f;
     static constexpr UINT_PTR kTimerPoll = 10;
     static constexpr UINT_PTR kTimerOutside = 11;
     static constexpr UINT_PTR kTimerWifiScan = 12;

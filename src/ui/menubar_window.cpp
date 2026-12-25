@@ -308,8 +308,16 @@ void MenuBarWindow::EnsureResources() {
     makeFmt(fontBody_, 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
     makeFmt(fontSub_, 10.5f, DWRITE_FONT_WEIGHT_NORMAL);
     makeFmt(fontBigPct_, 20.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    makeFmt(fontClockHero_, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-    makeFmt(fontWeatherTemp_, 32.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontClockHero_, 36.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontCalMonth_, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    makeFmt(fontCalDateSub_, 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontCalWeekday_, 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontCalDayNum_, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontCalTag_, 9.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontWeatherCity_, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    makeFmt(fontWeatherTemp_, 38.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    makeFmt(fontWeatherCond_, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    makeFmt(fontWeatherMetricVal_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontSmallCenter_, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontMicroCenter_, 8.2f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontIme_, 10.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -324,7 +332,15 @@ void MenuBarWindow::ReleaseResources() {
     fontSub_.Reset();
     fontBigPct_.Reset();
     fontClockHero_.Reset();
+    fontCalMonth_.Reset();
+    fontCalDateSub_.Reset();
+    fontCalWeekday_.Reset();
+    fontCalDayNum_.Reset();
+    fontCalTag_.Reset();
+    fontWeatherCity_.Reset();
     fontWeatherTemp_.Reset();
+    fontWeatherCond_.Reset();
+    fontWeatherMetricVal_.Reset();
     fontSmallCenter_.Reset();
     fontMicroCenter_.Reset();
     fontIme_.Reset();
@@ -678,17 +694,17 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             rightEdge = winW - 14.0f;
             break;
         case MenuBarPopup::Clock:
-            popW = 296.0f;
-            popH = 346.0f;
+            popW = 324.0f;
+            popH = 394.0f;
             rightEdge = winW - 14.0f;
             break;
         case MenuBarPopup::Weather:
             if (weather_.locationMode == LocationMode::Unset && !weather_.ok) {
-                popW = 276.0f;
-                popH = 222.0f;
+                popW = 286.0f;
+                popH = 236.0f;
             } else {
-                popW = 264.0f;
-                popH = 342.0f;
+                popW = 294.0f;
+                popH = 392.0f;
             }
             rightEdge = winW - 96.0f;
             break;
@@ -2743,7 +2759,9 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
     const D2D1_RECT_F pr = ComputePopupRect(winW);
     lastPopupRect_ = pr;
-    DrawGlassPanel(rt, pr, 18.0f);
+    if (popup_ != MenuBarPopup::Weather && popup_ != MenuBarPopup::Clock) {
+        DrawGlassPanel(rt, pr, 18.0f);
+    }
 
     const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
     const D2D1_COLOR_F muted = isDark_ ? Rgba(241, 245, 249, 0.62f) : Rgba(15, 23, 42, 0.58f);
@@ -2929,7 +2947,50 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
     }
 
     if (popup_ == MenuBarPopup::Clock) {
-        const float pad = 12.0f;
+        const float radius = 20.0f;
+        // 8-layer silky floating shadow matching Atmospheric Aurora design
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh layers[] = {
+            {14.0f, 14.0f, 10.0f, isDark_ ? 0.08f : 0.022f},
+            {11.0f, 11.0f,  8.0f, isDark_ ? 0.09f : 0.026f},
+            { 9.0f,  9.0f,  7.0f, isDark_ ? 0.10f : 0.030f},
+            { 7.0f,  7.0f,  5.0f, isDark_ ? 0.11f : 0.032f},
+            { 5.0f,  5.0f,  4.0f, isDark_ ? 0.12f : 0.034f},
+            { 3.0f,  3.0f,  2.0f, isDark_ ? 0.12f : 0.032f},
+            { 1.5f,  1.5f,  1.5f, isDark_ ? 0.12f : 0.028f},
+            { 0.5f,  0.5f,  0.5f, isDark_ ? 0.10f : 0.024f},
+        };
+        for (const auto& s : layers) {
+            brush_->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(pr.left - s.ex, pr.top + s.oy - s.ey * 0.35f,
+                                pr.right + s.ex, pr.bottom + s.oy + s.ey * 0.65f),
+                    radius + s.ex * 0.45f, radius + s.ey * 0.45f),
+                brush_.Get());
+        }
+        D2D1_GRADIENT_STOP cStops[2] = {
+            {0.0f, isDark_ ? Rgba(22, 34, 58, 0.92f) : Rgba(255, 255, 255, 0.92f)},
+            {1.0f, isDark_ ? Rgba(15, 23, 42, 0.94f) : Rgba(235, 244, 255, 0.88f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> csc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(cStops, 2, &csc))) {
+            ComPtr<ID2D1LinearGradientBrush> cg;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(pr.left, pr.top), D2D1::Point2F(pr.left, pr.bottom)),
+                    csc.Get(), &cg))) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(pr, radius, radius), cg.Get());
+            }
+        }
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.22f) : Rgba(255, 255, 255, 0.94f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(pr.left + 1.0f, pr.top + 1.0f, pr.right - 1.0f, pr.bottom - 1.0f),
+                              radius - 1.0f, radius - 1.0f),
+            brush_.Get(), 1.0f);
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(pr, radius, radius), brush_.Get(), 0.9f);
+
+        const float pad = 13.0f;
         std::time_t now = std::time(nullptr);
         std::tm tmLocal{};
         localtime_s(&tmLocal, &now);
@@ -2952,14 +3013,31 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         };
         static const wchar_t* kWeekShort[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
 
-        // Top: Hero Time & Date Bento Card
-        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.top + 80.0f);
-        DrawBentoCard(rt, heroCard, 14.0f);
+        const D2D1_COLOR_F holidayCol = Rgba(255, 59, 48, 0.98f);
+        const D2D1_COLOR_F termCol = isDark_ ? Rgba(56, 189, 248, 0.96f) : Rgba(2, 132, 199, 0.98f);
+        const D2D1_COLOR_F weekendCol = isDark_ ? Rgba(226, 232, 240, 0.62f) : Rgba(15, 23, 42, 0.50f);
+
+        auto drawAuroraSubCard = [&](const D2D1_RECT_F& r, float cr, bool hov = false) {
+            if (isDark_) {
+                brush_->SetColor(hov ? Rgba(255, 255, 255, 0.18f) : Rgba(255, 255, 255, 0.09f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), brush_.Get());
+                brush_->SetColor(Rgba(255, 255, 255, 0.14f));
+            } else {
+                brush_->SetColor(hov ? Rgba(15, 23, 42, 0.08f) : Rgba(255, 255, 255, 0.66f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), brush_.Get());
+                brush_->SetColor(Rgba(255, 255, 255, 0.84f));
+            }
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(r, cr, cr), brush_.Get(), 0.85f);
+        };
+
+        // Top: Enlarged Hero Time & Date Card
+        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.top + pad + 84.0f);
+        drawAuroraSubCard(heroCard, 14.5f);
 
         wchar_t timeBuf[32]{};
         swprintf_s(timeBuf, L"%02d:%02d:%02d", tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
         drawText(timeBuf, fontClockHero_.Get(),
-                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 4.0f, heroCard.right - 8.0f, heroCard.top + 42.0f),
+                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 6.0f, heroCard.right - 8.0f, heroCard.top + 50.0f),
                  fg);
 
         const DayTag todayTag = CalendarWeather::GetDayTag(todayYear, todayMon, todayDay, cc);
@@ -2971,38 +3049,34 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             swprintf_s(dateBuf, L"%d年%d月%d日 · %s",
                        todayYear, todayMon, todayDay, kWeekFull[tmLocal.tm_wday % 7]);
         }
-        if (fontSub_) {
-            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            drawText(dateBuf, fontSub_.Get(),
-                     D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 42.0f, heroCard.right - 8.0f, heroCard.bottom - 5.0f),
-                     todayTag.kind == DayTagKind::Holiday ? Rgba(255, 59, 48, 0.92f) : muted);
-            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
+        drawText(dateBuf, fontCalDateSub_.Get(),
+                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 52.0f, heroCard.right - 8.0f, heroCard.bottom - 8.0f),
+                 todayTag.kind == DayTagKind::Holiday ? holidayCol : muted);
 
-        // Bottom: Standalone Interactive Monthly Calendar Card (‹ 今天 › + Holidays & 24 Solar Terms)
-        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 90.0f, pr.right - pad, pr.bottom - pad);
-        DrawBentoCard(rt, calCard, 14.0f);
+        // Bottom: Enlarged Interactive Monthly Calendar Card
+        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, heroCard.bottom + 10.0f, pr.right - pad, pr.bottom - pad);
+        drawAuroraSubCard(calCard, 14.5f);
 
         wchar_t monthBuf[32]{};
         swprintf_s(monthBuf, L"%d年 %d月", viewYear, viewMon);
-        drawText(monthBuf, fontTitle_.Get(),
-                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 7.0f, calCard.left + 132.0f, calCard.top + 27.0f),
+        drawText(monthBuf, fontCalMonth_.Get(),
+                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 8.0f, calCard.left + 150.0f, calCard.top + 34.0f),
                  fg);
 
-        const D2D1_RECT_F nextBtn = D2D1::RectF(calCard.right - 34.0f, calCard.top + 7.0f, calCard.right - 10.0f, calCard.top + 27.0f);
-        const D2D1_RECT_F prevBtn = D2D1::RectF(nextBtn.left - 28.0f, calCard.top + 7.0f, nextBtn.left - 4.0f, calCard.top + 27.0f);
-        DrawBentoCard(rt, prevBtn, 6.0f, hoveredPopupId_ == "cal-prev");
-        DrawBentoCard(rt, nextBtn, 6.0f, hoveredPopupId_ == "cal-next");
+        const D2D1_RECT_F nextBtn = D2D1::RectF(calCard.right - 36.0f, calCard.top + 9.0f, calCard.right - 10.0f, calCard.top + 33.0f);
+        const D2D1_RECT_F prevBtn = D2D1::RectF(nextBtn.left - 30.0f, calCard.top + 9.0f, nextBtn.left - 4.0f, calCard.top + 33.0f);
+        drawAuroraSubCard(prevBtn, 7.0f, hoveredPopupId_ == "cal-prev");
+        drawAuroraSubCard(nextBtn, 7.0f, hoveredPopupId_ == "cal-next");
         popupHits_.push_back({"cal-prev", prevBtn, -1, -1});
         popupHits_.push_back({"cal-next", nextBtn, -1, -1});
-        drawText(L"‹", fontTitle_.Get(), D2D1::RectF(prevBtn.left + 7.0f, prevBtn.top - 1.0f, prevBtn.right, prevBtn.bottom - 1.0f), fg);
-        drawText(L"›", fontTitle_.Get(), D2D1::RectF(nextBtn.left + 8.0f, nextBtn.top - 1.0f, nextBtn.right, nextBtn.bottom - 1.0f), fg);
+        drawText(L"‹", fontCalDayNum_.Get(), D2D1::RectF(prevBtn.left, prevBtn.top - 1.5f, prevBtn.right, prevBtn.bottom - 0.5f), fg);
+        drawText(L"›", fontCalDayNum_.Get(), D2D1::RectF(nextBtn.left, nextBtn.top - 1.5f, nextBtn.right, nextBtn.bottom - 0.5f), fg);
 
         if (!isCurrentMonth) {
-            const D2D1_RECT_F todayBtn = D2D1::RectF(prevBtn.left - 40.0f, calCard.top + 7.0f, prevBtn.left - 4.0f, calCard.top + 27.0f);
-            DrawBentoCard(rt, todayBtn, 6.0f, hoveredPopupId_ == "cal-today");
+            const D2D1_RECT_F todayBtn = D2D1::RectF(prevBtn.left - 48.0f, calCard.top + 9.0f, prevBtn.left - 4.0f, calCard.top + 33.0f);
+            drawAuroraSubCard(todayBtn, 7.0f, hoveredPopupId_ == "cal-today");
             popupHits_.push_back({"cal-today", todayBtn, -1, -1});
-            drawText(L"今天", fontSmallCenter_.Get(), todayBtn, appleBlue);
+            drawText(L"今天", fontCalWeekday_.Get(), todayBtn, appleBlue);
         }
 
         const float gridLeft = calCard.left + 8.0f;
@@ -3011,8 +3085,8 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
         for (int c = 0; c < 7; ++c) {
             const float cx0 = gridLeft + static_cast<float>(c) * colW;
-            drawText(kWeekShort[c], fontSmallCenter_.Get(),
-                     D2D1::RectF(cx0, calCard.top + 29.0f, cx0 + colW, calCard.top + 46.0f),
+            drawText(kWeekShort[c], fontCalWeekday_.Get(),
+                     D2D1::RectF(cx0, calCard.top + 35.0f, cx0 + colW, calCard.top + 56.0f),
                      muted);
         }
 
@@ -3027,10 +3101,8 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
         const int totalDays = (viewMon == 2 && isLeap) ? 29 : kDaysInMonth[(viewMon - 1) % 12];
 
-        const float rowTop = calCard.top + 48.0f;
-        const float rowH = 31.0f;
-        const D2D1_COLOR_F holidayCol = Rgba(255, 59, 48, 0.96f);
-        const D2D1_COLOR_F termCol = isDark_ ? Rgba(56, 189, 248, 0.95f) : Rgba(2, 132, 199, 0.95f);
+        const float rowTop = calCard.top + 58.0f;
+        const float rowH = 34.5f;
 
         for (int d = 1; d <= totalDays; ++d) {
             const int cellIdx = startCol + (d - 1);
@@ -3042,23 +3114,24 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             const float cy0 = rowTop + static_cast<float>(r) * rowH;
             const DayTag tag = CalendarWeather::GetDayTag(viewYear, viewMon, d, cc);
             const bool isToday = (isCurrentMonth && d == todayDay);
+            const bool isWeekend = (c == 0 || c == 6);
 
             if (isToday) {
-                const float badgeY = tag.kind != DayTagKind::None ? (cy0 + 9.5f) : (cy0 + rowH * 0.44f);
-                DrawCircleBadge(rt, cx0 + colW * 0.5f, badgeY, 9.2f, appleBlue);
+                const float badgeY = tag.kind != DayTagKind::None ? (cy0 + 11.2f) : (cy0 + rowH * 0.45f);
+                DrawCircleBadge(rt, cx0 + colW * 0.5f, badgeY, 11.2f, appleBlue);
             }
             wchar_t dBuf[8]{};
             swprintf_s(dBuf, L"%d", d);
             const D2D1_RECT_F numRect = tag.kind != DayTagKind::None
-                ? D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + 19.0f)
-                : D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + rowH * 0.88f);
-            drawText(dBuf, fontSmallCenter_.Get(), numRect,
-                     isToday ? D2D1::ColorF(1, 1, 1, 1) : fg);
+                ? D2D1::RectF(cx0, cy0 + 0.5f, cx0 + colW, cy0 + 22.0f)
+                : D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + rowH * 0.90f);
+            const D2D1_COLOR_F numCol = isToday ? D2D1::ColorF(1, 1, 1, 1) : (isWeekend ? weekendCol : fg);
+            drawText(dBuf, fontCalDayNum_.Get(), numRect, numCol);
 
-            if (tag.kind != DayTagKind::None && fontMicroCenter_) {
+            if (tag.kind != DayTagKind::None && fontCalTag_) {
                 const D2D1_COLOR_F tCol = (tag.kind == DayTagKind::Holiday) ? holidayCol : termCol;
-                drawText(tag.label, fontMicroCenter_.Get(),
-                         D2D1::RectF(cx0 - 2.0f, cy0 + 17.0f, cx0 + colW + 2.0f, cy0 + rowH),
+                drawText(tag.label, fontCalTag_.Get(),
+                         D2D1::RectF(cx0 - 2.0f, cy0 + 20.5f, cx0 + colW + 2.0f, cy0 + rowH + 1.0f),
                          tCol);
             }
         }
@@ -3066,151 +3139,293 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
     }
 
     if (popup_ == MenuBarPopup::Weather) {
-        const float pad = 12.0f;
-        const D2D1_RECT_F wCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.bottom - pad);
-        {
-            D2D1_GRADIENT_STOP wStops[2] = {
-                {0.0f, isDark_ ? Rgba(36, 54, 82, 0.72f) : Rgba(224, 240, 255, 0.78f)},
-                {1.0f, isDark_ ? Rgba(28, 34, 48, 0.68f) : Rgba(242, 247, 255, 0.76f)},
-            };
-            ComPtr<ID2D1GradientStopCollection> wsc;
-            if (SUCCEEDED(rt->CreateGradientStopCollection(wStops, 2, &wsc))) {
-                ComPtr<ID2D1LinearGradientBrush> wg;
-                if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(wCard.left, wCard.top), D2D1::Point2F(wCard.left, wCard.bottom)),
-                        wsc.Get(), &wg))) {
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(wCard, 14.0f, 14.0f), wg.Get());
-                }
-            }
-            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.07f));
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(wCard, 14.0f, 14.0f), brush_.Get(), 0.8f);
+        const float radius = 20.0f;
+        // 8-layer silky floating shadow
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh layers[] = {
+            {14.0f, 14.0f, 10.0f, 0.032f},
+            {11.0f, 11.0f,  8.0f, 0.038f},
+            { 9.0f,  9.0f,  7.0f, 0.044f},
+            { 7.0f,  7.0f,  5.0f, 0.048f},
+            { 5.0f,  5.0f,  4.0f, 0.052f},
+            { 3.0f,  3.0f,  2.0f, 0.052f},
+            { 1.5f,  1.5f,  1.5f, 0.046f},
+            { 0.5f,  0.5f,  0.5f, 0.036f},
+        };
+        for (const auto& s : layers) {
+            brush_->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(pr.left - s.ex, pr.top + s.oy - s.ey * 0.35f,
+                                pr.right + s.ex, pr.bottom + s.oy + s.ey * 0.65f),
+                    radius + s.ex * 0.45f, radius + s.ey * 0.45f),
+                brush_.Get());
         }
 
+        // Dynamic Atmospheric Aurora 3-stop sky gradient matching live weather condition
+        const bool isConsent = (weather_.locationMode == LocationMode::Unset && !weather_.ok);
+        D2D1_COLOR_F g0, g1, g2;
+        if (isConsent || !weather_.ok) {
+            g0 = Rgba(29, 78, 137, 0.96f);
+            g1 = Rgba(45, 111, 168, 0.95f);
+            g2 = Rgba(79, 142, 196, 0.95f);
+        } else if (!weather_.isDay) {
+            g0 = Rgba(17, 25, 54, 0.96f);
+            g1 = Rgba(29, 43, 87, 0.96f);
+            g2 = Rgba(47, 67, 120, 0.95f);
+        } else if (weather_.wmoCode <= 1) {
+            g0 = Rgba(29, 126, 216, 0.96f);
+            g1 = Rgba(58, 160, 242, 0.95f);
+            g2 = Rgba(124, 196, 250, 0.95f);
+        } else if (weather_.wmoCode >= 51) {
+            g0 = Rgba(38, 54, 77, 0.96f);
+            g1 = Rgba(58, 80, 109, 0.95f);
+            g2 = Rgba(86, 110, 141, 0.95f);
+        } else {
+            g0 = Rgba(45, 95, 141, 0.96f);
+            g1 = Rgba(75, 127, 176, 0.95f);
+            g2 = Rgba(133, 169, 203, 0.95f);
+        }
+
+        D2D1_GRADIENT_STOP wStops[3] = {
+            {0.0f, g0},
+            {0.55f, g1},
+            {1.0f, g2},
+        };
+        ComPtr<ID2D1GradientStopCollection> wsc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(wStops, 3, &wsc))) {
+            ComPtr<ID2D1LinearGradientBrush> wg;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(pr.left, pr.top), D2D1::Point2F(pr.right, pr.bottom)),
+                    wsc.Get(), &wg))) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(pr, radius, radius), wg.Get());
+            }
+        }
+        brush_->SetColor(Rgba(255, 255, 255, 0.34f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(pr.left + 1.0f, pr.top + 1.0f, pr.right - 1.0f, pr.bottom - 1.0f),
+                              radius - 1.0f, radius - 1.0f),
+            brush_.Get(), 0.95f);
+        brush_->SetColor(Rgba(255, 255, 255, 0.28f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(pr, radius, radius), brush_.Get(), 0.95f);
+
+        const D2D1_COLOR_F wFg = Rgba(255, 255, 255, 0.98f);
+        const D2D1_COLOR_F wMuted = Rgba(255, 255, 255, 0.78f);
+        const D2D1_COLOR_F wSep = Rgba(255, 255, 255, 0.16f);
+
+        auto drawAuroraCard = [&](const D2D1_RECT_F& r, float cr, bool hov = false) {
+            brush_->SetColor(hov ? Rgba(255, 255, 255, 0.26f) : Rgba(255, 255, 255, 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), brush_.Get());
+            brush_->SetColor(Rgba(255, 255, 255, 0.20f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(r, cr, cr), brush_.Get(), 0.85f);
+        };
+
+        const float pad = 14.0f;
+        const D2D1_RECT_F inner = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.bottom - pad);
+
         // Strict Privacy Gate: Ask user consent before ever touching IP geolocation!
-        if (weather_.locationMode == LocationMode::Unset && !weather_.ok) {
-            const float wcx = (wCard.left + wCard.right) * 0.5f;
-            DrawWeatherGlyph(rt, wcx, wCard.top + 38.0f, 38.0f, 2, true);
+        if (isConsent) {
+            const float wcx = (inner.left + inner.right) * 0.5f;
+            DrawWeatherGlyph(rt, wcx, inner.top + 32.0f, 44.0f, 2, true);
             if (fontTitle_) {
                 fontTitle_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 drawText(L"天气位置授权", fontTitle_.Get(),
-                         D2D1::RectF(wCard.left + 12.0f, wCard.top + 60.0f, wCard.right - 12.0f, wCard.top + 84.0f),
-                         fg);
+                         D2D1::RectF(inner.left + 8.0f, inner.top + 58.0f, inner.right - 8.0f, inner.top + 84.0f),
+                         wFg);
                 fontTitle_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
             drawText(L"为保护隐私，不会擅自获取您的位置", fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 84.0f, wCard.right - 10.0f, wCard.top + 102.0f),
-                     muted);
+                     D2D1::RectF(inner.left + 4.0f, inner.top + 85.0f, inner.right - 4.0f, inner.top + 104.0f),
+                     wMuted);
             drawText(L"请手动添加城市，或授权自动定位", fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 101.0f, wCard.right - 10.0f, wCard.top + 119.0f),
-                     muted);
+                     D2D1::RectF(inner.left + 4.0f, inner.top + 103.0f, inner.right - 4.0f, inner.top + 122.0f),
+                     wMuted);
 
-            const D2D1_RECT_F manualBtn = D2D1::RectF(wCard.left + 18.0f, wCard.top + 128.0f, wCard.right - 18.0f, wCard.top + 158.0f);
-            const D2D1_RECT_F autoBtn = D2D1::RectF(wCard.left + 18.0f, wCard.top + 166.0f, wCard.right - 18.0f, wCard.top + 194.0f);
+            const D2D1_RECT_F manualBtn = D2D1::RectF(inner.left + 10.0f, inner.top + 132.0f, inner.right - 10.0f, inner.top + 166.0f);
+            const D2D1_RECT_F autoBtn = D2D1::RectF(inner.left + 10.0f, inner.top + 174.0f, inner.right - 10.0f, inner.top + 206.0f);
             popupHits_.push_back({"weather-location", manualBtn, -1, -1});
             popupHits_.push_back({"weather-consent-auto", autoBtn, -1, -1});
 
             brush_->SetColor(hoveredPopupId_ == "weather-location" ? Rgba(0, 108, 232, 1.0f) : appleBlue);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(manualBtn, 9.0f, 9.0f), brush_.Get());
-            drawText(L"手动选择城市", fontSmallCenter_.Get(), manualBtn, D2D1::ColorF(1, 1, 1, 1));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(manualBtn, 10.0f, 10.0f), brush_.Get());
+            drawText(L"手动选择城市", fontCalWeekday_.Get(), manualBtn, wFg);
 
-            DrawBentoCard(rt, autoBtn, 9.0f, hoveredPopupId_ == "weather-consent-auto");
-            drawText(L"允许自动定位", fontSmallCenter_.Get(), autoBtn, fg);
+            drawAuroraCard(autoBtn, 10.0f, hoveredPopupId_ == "weather-consent-auto");
+            drawText(L"允许自动定位", fontCalWeekday_.Get(), autoBtn, wFg);
             return;
         }
 
-        // Dedicated 5-day live Weather view
+        // Dedicated Atmospheric Aurora 5-day live Weather view
         const std::string cc = weather_.countryCode.empty()
             ? CalendarWeather::DetectFallbackCountryCode()
             : weather_.countryCode;
         const std::wstring regName = CalendarWeather::RegionDisplayName(cc);
 
-        const D2D1_RECT_F refBtn = D2D1::RectF(wCard.right - 44.0f, wCard.top + 10.0f, wCard.right - 10.0f, wCard.top + 30.0f);
-        const D2D1_RECT_F locBtn = D2D1::RectF(refBtn.left - 38.0f, wCard.top + 10.0f, refBtn.left - 4.0f, wCard.top + 30.0f);
-        DrawBentoCard(rt, locBtn, 7.0f, hoveredPopupId_ == "weather-location");
-        DrawBentoCard(rt, refBtn, 7.0f, hoveredPopupId_ == "weather-refresh");
+        const D2D1_RECT_F refBtn = D2D1::RectF(inner.right - 42.0f, inner.top + 2.0f, inner.right, inner.top + 24.0f);
+        const D2D1_RECT_F locBtn = D2D1::RectF(refBtn.left - 46.0f, inner.top + 2.0f, refBtn.left - 5.0f, inner.top + 24.0f);
+        drawAuroraCard(locBtn, 7.0f, hoveredPopupId_ == "weather-location");
+        drawAuroraCard(refBtn, 7.0f, hoveredPopupId_ == "weather-refresh");
         popupHits_.push_back({"weather-location", locBtn, -1, -1});
         popupHits_.push_back({"weather-refresh", refBtn, -1, -1});
-        drawText(L"切换", fontSmallCenter_.Get(), locBtn, fg);
-        drawText(L"刷新", fontSmallCenter_.Get(), refBtn, fg);
+        drawText(L"切换", fontSmallCenter_.Get(), locBtn, wFg);
+        drawText(L"刷新", fontSmallCenter_.Get(), refBtn, wFg);
 
         const std::wstring cityLabel = weather_.city.empty() ? regName : weather_.city;
-        drawText(cityLabel, fontTitle_.Get(),
-                 D2D1::RectF(wCard.left + 12.0f, wCard.top + 9.0f, locBtn.left - 6.0f, wCard.top + 31.0f),
-                 fg);
+        drawText(cityLabel, fontWeatherCity_.Get(),
+                 D2D1::RectF(inner.left + 2.0f, inner.top, locBtn.left - 8.0f, inner.top + 26.0f),
+                 wFg);
 
         if (weather_.ok) {
-            DrawWeatherGlyph(rt, wCard.left + 44.0f, wCard.top + 64.0f, 38.0f, weather_.wmoCode, weather_.isDay);
+            // Hero weather card
+            const D2D1_RECT_F heroCard = D2D1::RectF(inner.left, inner.top + 34.0f, inner.right, inner.top + 104.0f);
+            drawAuroraCard(heroCard, 14.5f);
+            DrawWeatherGlyph(rt, heroCard.left + 34.0f, (heroCard.top + heroCard.bottom) * 0.5f, 40.0f, weather_.wmoCode, weather_.isDay);
 
             wchar_t tempBuf[24]{};
             swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
             drawText(tempBuf, fontWeatherTemp_.Get(),
-                     D2D1::RectF(wCard.left + 72.0f, wCard.top + 40.0f, wCard.left + 144.0f, wCard.top + 82.0f),
-                     fg);
+                     D2D1::RectF(heroCard.left + 62.0f, heroCard.top + 8.0f, heroCard.left + 150.0f, heroCard.bottom - 8.0f),
+                     wFg);
 
-            drawText(weather_.conditionText, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 140.0f, wCard.top + 48.0f, wCard.right - 10.0f, wCard.top + 66.0f),
-                     fg);
-            wchar_t hlBuf[32]{};
-            swprintf_s(hlBuf, L"%d°/%d°",
-                       static_cast<int>(std::lround(weather_.tempMinC)),
-                       static_cast<int>(std::lround(weather_.tempMaxC)));
-            drawText(hlBuf, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 140.0f, wCard.top + 65.0f, wCard.right - 10.0f, wCard.top + 83.0f),
-                     muted);
+            drawText(weather_.conditionText, fontWeatherCond_.Get(),
+                     D2D1::RectF(heroCard.left + 144.0f, heroCard.top + 16.0f, heroCard.right - 12.0f, heroCard.top + 36.0f),
+                     wFg);
+            wchar_t hlBuf[40]{};
+            swprintf_s(hlBuf, L"最高 %d° · 最低 %d°",
+                       static_cast<int>(std::lround(weather_.tempMaxC)),
+                       static_cast<int>(std::lround(weather_.tempMinC)));
+            if (fontSub_) {
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                drawText(hlBuf, fontSub_.Get(),
+                         D2D1::RectF(heroCard.left + 132.0f, heroCard.top + 36.0f, heroCard.right - 12.0f, heroCard.top + 54.0f),
+                         wMuted);
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
 
-            wchar_t metaBuf[64]{};
-            swprintf_s(metaBuf, L"体感 %d° · 湿度 %d%% · 风 %.0fkm/h",
-                       static_cast<int>(std::lround(weather_.feelsLikeC)),
-                       weather_.humidity,
-                       weather_.windKmh);
-            drawText(metaBuf, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 8.0f, wCard.top + 90.0f, wCard.right - 8.0f, wCard.top + 109.0f),
-                     muted);
+            // 3-column Bento metric cards (compactMetrics = true)
+            const float mTop = heroCard.bottom + 9.0f;
+            const float mH = 46.0f;
+            const float mGap = 8.0f;
+            const float mW = ((inner.right - inner.left) - mGap * 2.0f) / 3.0f;
+            struct MetricItem { const wchar_t* label; wchar_t val[24]; };
+            MetricItem metrics[3] = {
+                {L"体感", {}},
+                {L"湿度", {}},
+                {L"风速", {}},
+            };
+            swprintf_s(metrics[0].val, L"%d°", static_cast<int>(std::lround(weather_.feelsLikeC)));
+            swprintf_s(metrics[1].val, L"%d%%", weather_.humidity);
+            swprintf_s(metrics[2].val, L"%.0fkm/h", weather_.windKmh);
 
-            brush_->SetColor(sepCol);
-            rt->DrawLine(D2D1::Point2F(wCard.left + 12.0f, wCard.top + 116.0f),
-                         D2D1::Point2F(wCard.right - 12.0f, wCard.top + 116.0f), brush_.Get(), 0.9f);
+            for (int m = 0; m < 3; ++m) {
+                const float mx = inner.left + static_cast<float>(m) * (mW + mGap);
+                const D2D1_RECT_F mc = D2D1::RectF(mx, mTop, mx + mW, mTop + mH);
+                drawAuroraCard(mc, 12.0f);
+                drawText(metrics[m].label, fontSmallCenter_.Get(),
+                         D2D1::RectF(mc.left + 2.0f, mc.top + 5.0f, mc.right - 2.0f, mc.top + 21.0f),
+                         wMuted);
+                drawText(metrics[m].val, fontWeatherMetricVal_.Get(),
+                         D2D1::RectF(mc.left + 2.0f, mc.top + 20.0f, mc.right - 2.0f, mc.bottom - 5.0f),
+                         wFg);
+            }
 
+            // 5-day forecast card with Apple Weather temperature range gradient bars
+            const D2D1_RECT_F fCard = D2D1::RectF(inner.left, mTop + mH + 9.0f, inner.right, inner.bottom - 20.0f);
+            drawAuroraCard(fCard, 14.5f);
             drawText(L"未来 5 天预报", fontSub_.Get(),
-                     D2D1::RectF(wCard.left + 14.0f, wCard.top + 122.0f, wCard.right - 14.0f, wCard.top + 140.0f),
-                     muted);
+                     D2D1::RectF(fCard.left + 12.0f, fCard.top + 7.0f, fCard.right - 12.0f, fCard.top + 25.0f),
+                     wMuted);
 
-            const float fTop = wCard.top + 144.0f;
-            const float fRowH = 29.0f;
             const size_t nDays = (std::min)(size_t{5}, weather_.daily.size());
+            double allMin = 1e9;
+            double allMax = -1e9;
+            for (size_t i = 0; i < nDays; ++i) {
+                allMin = (std::min)(allMin, weather_.daily[i].tempMinC);
+                allMax = (std::max)(allMax, weather_.daily[i].tempMaxC);
+            }
+            const double span = (std::max)(1.0, allMax - allMin);
+
+            // Gradient stops for Apple Weather temperature range capsule (#38BDF8 -> #FBBF24 -> #F97316)
+            ComPtr<ID2D1GradientStopCollection> barStops;
+            D2D1_GRADIENT_STOP tStops[3] = {
+                {0.0f, Rgba(56, 189, 248, 1.0f)},
+                {0.55f, Rgba(251, 191, 36, 1.0f)},
+                {1.0f, Rgba(249, 115, 22, 1.0f)},
+            };
+            rt->CreateGradientStopCollection(tStops, 3, &barStops);
+
+            const float fTop = fCard.top + 27.0f;
+            const float fRowH = 29.0f;
+            const float barLeft = fCard.left + 118.0f;
+            const float barRight = fCard.right - 46.0f;
+            const float barW = barRight - barLeft;
+
             for (size_t i = 0; i < nDays; ++i) {
                 const auto& df = weather_.daily[i];
                 const float ry = fTop + static_cast<float>(i) * fRowH;
+                if (i > 0) {
+                    brush_->SetColor(wSep);
+                    rt->DrawLine(D2D1::Point2F(fCard.left + 12.0f, ry),
+                                 D2D1::Point2F(fCard.right - 12.0f, ry), brush_.Get(), 0.75f);
+                }
                 drawText(df.dayLabel, fontBody_.Get(),
-                         D2D1::RectF(wCard.left + 14.0f, ry, wCard.left + 76.0f, ry + fRowH),
-                         (i == 0) ? fg : muted);
-                DrawWeatherGlyph(rt, (wCard.left + wCard.right) * 0.5f - 2.0f, ry + fRowH * 0.5f, 18.0f, df.wmoCode, true);
-                wchar_t rangeBuf[32]{};
-                swprintf_s(rangeBuf, L"%d°  /  %d°",
-                           static_cast<int>(std::lround(df.tempMinC)),
-                           static_cast<int>(std::lround(df.tempMaxC)));
+                         D2D1::RectF(fCard.left + 12.0f, ry, fCard.left + 58.0f, ry + fRowH),
+                         (i == 0) ? wFg : wMuted);
+                DrawWeatherGlyph(rt, fCard.left + 69.0f, ry + fRowH * 0.5f, 18.0f, df.wmoCode, true);
+
+                wchar_t minBuf[16]{}, maxBuf[16]{};
+                swprintf_s(minBuf, L"%d°", static_cast<int>(std::lround(df.tempMinC)));
+                swprintf_s(maxBuf, L"%d°", static_cast<int>(std::lround(df.tempMaxC)));
+
                 if (fontBody_) {
                     fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    drawText(rangeBuf, fontBody_.Get(),
-                             D2D1::RectF(wCard.left + 122.0f, ry, wCard.right - 14.0f, ry + fRowH),
-                             fg);
+                    drawText(minBuf, fontBody_.Get(),
+                             D2D1::RectF(fCard.left + 84.0f, ry, barLeft - 7.0f, ry + fRowH),
+                             wMuted);
                     fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
+
+                // Capsule track + gradient range fill
+                const float barMidY = ry + fRowH * 0.5f;
+                const float barH = 4.8f;
+                const D2D1_RECT_F track = D2D1::RectF(barLeft, barMidY - barH * 0.5f, barRight, barMidY + barH * 0.5f);
+                brush_->SetColor(Rgba(255, 255, 255, 0.22f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(track, barH * 0.5f, barH * 0.5f), brush_.Get());
+
+                const double p0 = std::clamp((df.tempMinC - allMin) / span, 0.0, 1.0);
+                const double p1 = std::clamp((df.tempMaxC - allMin) / span, 0.0, 1.0);
+                const float segW = (std::max)(barW * 0.16f, static_cast<float>((p1 - p0) * barW));
+                float segL = barLeft + static_cast<float>(p0 * barW);
+                if (segL + segW > barRight) segL = barRight - segW;
+                const D2D1_RECT_F fill = D2D1::RectF(segL, track.top, segL + segW, track.bottom);
+
+                if (barStops) {
+                    ComPtr<ID2D1LinearGradientBrush> tg;
+                    if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                            D2D1::LinearGradientBrushProperties(D2D1::Point2F(segL, barMidY), D2D1::Point2F(segL + segW, barMidY)),
+                            barStops.Get(), &tg))) {
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(fill, barH * 0.5f, barH * 0.5f), tg.Get());
+                    }
+                }
+
+                drawText(maxBuf, fontBody_.Get(),
+                         D2D1::RectF(barRight + 8.0f, ry, fCard.right - 10.0f, ry + fRowH),
+                         wFg);
             }
         } else {
             const std::wstring msg = weather_.loading ? L"正在获取实时天气…" :
                 (!weather_.errorText.empty() ? weather_.errorText : L"点击右上角刷新");
             drawText(msg, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 110.0f, wCard.right - 10.0f, wCard.top + 160.0f),
-                     muted);
+                     D2D1::RectF(inner.left + 8.0f, inner.top + 120.0f, inner.right - 8.0f, inner.top + 180.0f),
+                     wMuted);
         }
 
         if (fontMicroCenter_) {
             const std::wstring footer = std::wstring(L"Open-Meteo · ") +
                 (weather_.isCustomLocation ? L"已手动指定地区" : L"已授权自动定位");
             drawText(footer, fontMicroCenter_.Get(),
-                     D2D1::RectF(wCard.left + 8.0f, wCard.bottom - 22.0f, wCard.right - 8.0f, wCard.bottom - 6.0f),
-                     muted);
+                     D2D1::RectF(inner.left, inner.bottom - 16.0f, inner.right, inner.bottom),
+                     wMuted);
         }
         return;
     }
@@ -3581,6 +3796,26 @@ bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std:
     }
     if (popup == MenuBarPopup::Weather) {
         weather_ = CalendarWeather::Instance().GetCachedWeather();
+        if (!weather_.ok && weather_.locationMode != LocationMode::Unset) {
+            weather_.ok = true;
+            weather_.isDay = true;
+            weather_.wmoCode = 2;
+            weather_.city = L"上海";
+            weather_.tempC = 13.0;
+            weather_.feelsLikeC = 11.0;
+            weather_.tempMaxC = 15.0;
+            weather_.tempMinC = 8.0;
+            weather_.humidity = 58;
+            weather_.windKmh = 12.0;
+            weather_.conditionText = L"晴间多云";
+            weather_.daily = {
+                {L"今天", 2, 8.0, 15.0},
+                {L"周六", 0, 7.0, 16.0},
+                {L"周日", 3, 9.0, 14.0},
+                {L"周一", 61, 6.0, 11.0},
+                {L"周二", 2, 5.0, 13.0},
+            };
+        }
     }
     UpdateWindowBounds();
     const bool ok = RenderFrame(false);
