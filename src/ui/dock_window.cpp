@@ -3,6 +3,7 @@
 #include <d2d1helper.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <ole2.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1003,6 +1004,108 @@ bool ShowDockRenameModal(
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Native OLE IDropTarget for Hard-Forbidding Drops on Dock Zone
+// (Shows native prohibited cursor everywhere on Dock EXCEPT the Recycle Bin)
+// ---------------------------------------------------------------------------
+
+class DockDropTarget final : public IDropTarget {
+public:
+    explicit DockDropTarget(DockWindow* dock) : dock_(dock) {}
+
+    void Detach() { dock_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refCount_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(InterlockedDecrement(&refCount_));
+        if (n == 0) delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
+        (void)pDataObj;
+        return UpdateEffect(pt, pdwEffect);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD* pdwEffect) override {
+        return UpdateEffect(pt, pdwEffect);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (dock_) dock_->SetTrashDragHover(false);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        *pdwEffect = DROPEFFECT_NONE;
+        if (!dock_ || !pDataObj) return S_OK;
+
+        dock_->SetTrashDragHover(false);
+        const POINT screenPt{pt.x, pt.y};
+        if (!dock_->IsScreenPointOnTrash(screenPt)) {
+            return S_OK;
+        }
+
+        FORMATETC fmt{};
+        fmt.cfFormat = CF_HDROP;
+        fmt.dwAspect = DVASPECT_CONTENT;
+        fmt.lindex = -1;
+        fmt.tymed = TYMED_HGLOBAL;
+        STGMEDIUM stg{};
+        if (SUCCEEDED(pDataObj->GetData(&fmt, &stg)) && stg.hGlobal) {
+            HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+            if (hDrop) {
+                const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                std::vector<std::wstring> paths;
+                paths.reserve(count);
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring buf(len + 1, L'\0');
+                    DragQueryFileW(hDrop, i, buf.data(), len + 1);
+                    buf.resize(len);
+                    paths.push_back(std::move(buf));
+                }
+                GlobalUnlock(stg.hGlobal);
+                if (!paths.empty()) {
+                    dock_->HandleDroppedFilesOnTrash(paths);
+                    *pdwEffect = DROPEFFECT_MOVE;
+                }
+            }
+            ReleaseStgMedium(&stg);
+        }
+        return S_OK;
+    }
+
+private:
+    HRESULT UpdateEffect(POINTL pt, DWORD* pdwEffect) {
+        if (!pdwEffect) return E_POINTER;
+        const POINT screenPt{pt.x, pt.y};
+        const bool onTrash = (dock_ && dock_->IsScreenPointOnTrash(screenPt));
+        if (dock_) dock_->SetTrashDragHover(onTrash);
+        *pdwEffect = onTrash ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+    LONG refCount_ = 1;
+    DockWindow* dock_ = nullptr;
+};
+
 } // namespace
 
 DockWindow::DockWindow(D2DContext& ctx)
@@ -1084,7 +1187,16 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
     RenderFrame(showWindow);
 
     if (showWindow) {
-        DragAcceptFiles(surface_.Handle(), TRUE);
+        showProgress_ = 1.0;
+        showVel_ = 0.0;
+        surfaceShown_ = true;
+        auto* dt = new DockDropTarget(this);
+        if (SUCCEEDED(RegisterDragDrop(surface_.Handle(), dt))) {
+            dropTarget_ = dt;
+        } else {
+            dt->Release();
+            DragAcceptFiles(surface_.Handle(), TRUE);
+        }
         surface_.Show(SW_SHOWNOACTIVATE);
         SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
         SetTimer(surface_.Handle(), kTimerFgCheck, 150, nullptr);
@@ -1098,7 +1210,14 @@ void DockWindow::Destroy() {
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerPoll);
         KillTimer(surface_.Handle(), kTimerFgCheck);
+        if (dropTarget_) {
+            RevokeDragDrop(surface_.Handle());
+            static_cast<DockDropTarget*>(dropTarget_)->Detach();
+            dropTarget_->Release();
+            dropTarget_ = nullptr;
+        }
     }
+    surfaceShown_ = false;
     RemoveSystemTrayIcon();
     ReleaseResources();
     for (auto& s : slots_) {
@@ -1362,10 +1481,45 @@ void DockWindow::SetDarkTheme(bool isDark) {
 void DockWindow::ShowAndRaise() {
     if (!surface_.Handle()) return;
     hiddenByFullscreen_ = false;
+    showProgress_ = 1.0;
+    showVel_ = 0.0;
+    surfaceShown_ = true;
     surface_.Show(SW_SHOWNOACTIVATE);
     SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     RenderFrame(true);
+}
+
+bool DockWindow::IsScreenPointOnTrash(POINT screenPt) const {
+    if (!surface_.Handle() || hiddenByFullscreen_ || showProgress_ < 0.5) return false;
+    POINT clientPt = screenPt;
+    ScreenToClient(surface_.Handle(), &clientPt);
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int idx = HitTestSlot(static_cast<double>(clientPt.x) / scale,
+                                static_cast<double>(clientPt.y) / scale);
+    return (idx >= 0 && idx < static_cast<int>(slots_.size()) && slots_[static_cast<size_t>(idx)].isTrash);
+}
+
+void DockWindow::SetTrashDragHover(bool hovering) {
+    if (trashDragHover_ != hovering) {
+        trashDragHover_ = hovering;
+        forceRedraw_ = true;
+        animRunning_ = true;
+    }
+}
+
+void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    if (AppLauncher::MoveFilesToRecycleBin(surface_.Handle(), paths)) {
+        trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+        trashDropAnim_ = 1.0;
+        if (!slots_.empty() && slots_.back().isTrash) {
+            slots_.back().bounceVel = -10.5;
+        }
+        forceRedraw_ = true;
+        animRunning_ = true;
+        RenderFrame(true);
+    }
 }
 
 void DockWindow::SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex) {
@@ -1584,12 +1738,12 @@ void DockWindow::StepFrame(double dtSeconds) {
 
     double dipX = 0.0;
     double dipY = 0.0;
-    const bool inActive = !hiddenByFullscreen_ && !draggingSlot_ && !hoverSuppressedUntilMove_ && IsCursorInActiveDockRect(dipX, dipY);
+    const bool inActive = !hiddenByFullscreen_ && showProgress_ > 0.35 && !draggingSlot_ && !hoverSuppressedUntilMove_ && IsCursorInActiveDockRect(dipX, dipY);
 
     const std::optional<double> prevMouse = mouseDipX_;
     const int prevHover = hoveredIndex_;
 
-    if (draggingSlot_) {
+    if (draggingSlot_ || hiddenByFullscreen_) {
         mouseDipX_.reset();
     } else if (inActive) {
         mouseDipX_ = dipX;
@@ -1616,6 +1770,8 @@ void DockWindow::StepFrame(double dtSeconds) {
             targets[i] = fittedBaseSize_;
         }
         targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * 2.0;
+    } else if (trashDragHover_ && !slots_.empty() && slots_.back().isTrash) {
+        targets.back() = fittedBaseSize_ * 1.45;
     }
 
     // Time-independent exponential smoothing: identical silky feel at 60/144/200 Hz!
@@ -1626,8 +1782,54 @@ void DockWindow::StepFrame(double dtSeconds) {
     bool sizesMoving = false;
     bool bounceMoving = false;
     bool glideMoving = false;
+    bool showMoving = false;
+    bool trashAnimMoving = false;
     bool visualChanged = forceRedraw_;
     forceRedraw_ = false;
+
+    if (trashDropAnim_ > 0.0) {
+        trashDropAnim_ = (std::max)(0.0, trashDropAnim_ - dt / 0.48);
+        trashAnimMoving = (trashDropAnim_ > 0.0);
+        visualChanged = true;
+    }
+
+    // Smooth spring pop-up when showing / crisp slide-down when hiding.
+    const double targetShow = hiddenByFullscreen_ ? 0.0 : 1.0;
+    if (targetShow > 0.5) {
+        const double sDiff = targetShow - showProgress_;
+        if (std::abs(sDiff) < 0.004 && std::abs(showVel_) < 0.02) {
+            if (showProgress_ != 1.0) {
+                showProgress_ = 1.0;
+                visualChanged = true;
+            }
+            showVel_ = 0.0;
+        } else {
+            const double accel = sDiff * 280.0 - showVel_ * 24.0;
+            showVel_ += accel * dt;
+            showProgress_ = std::clamp(showProgress_ + showVel_ * dt, 0.0, 1.08);
+            showMoving = true;
+            visualChanged = true;
+        }
+    } else {
+        showVel_ = 0.0;
+        if (showProgress_ <= 0.008) {
+            if (showProgress_ != 0.0) {
+                showProgress_ = 0.0;
+                visualChanged = true;
+            }
+            if (hiddenByFullscreen_ && surfaceShown_) {
+                RenderFrame(true);
+                surface_.Hide();
+                surfaceShown_ = false;
+                visualChanged = false;
+            }
+        } else {
+            const double hideAlpha = 1.0 - std::exp(-dt * 22.0);
+            showProgress_ += (0.0 - showProgress_) * hideAlpha;
+            showMoving = true;
+            visualChanged = true;
+        }
+    }
 
     for (size_t i = 0; i < slots_.size() && i < targets.size(); ++i) {
         auto& s = slots_[i];
@@ -1698,7 +1900,7 @@ void DockWindow::StepFrame(double dtSeconds) {
         visualChanged = true;
     }
 
-    if (visualChanged && !hiddenByFullscreen_) {
+    if (visualChanged && surfaceShown_) {
         const auto rt0 = std::chrono::steady_clock::now();
         RenderFrame(true);
         const auto rt1 = std::chrono::steady_clock::now();
@@ -1708,7 +1910,7 @@ void DockWindow::StepFrame(double dtSeconds) {
     }
 
     // Drop back to 0% CPU blocking GetMessageW once cursor left and all motion settled!
-    if (!inActive && !draggingSlot_ && !sizesMoving && !bounceMoving && !glideMoving) {
+    if (!inActive && !draggingSlot_ && !trashDragHover_ && !sizesMoving && !bounceMoving && !glideMoving && !showMoving && !trashAnimMoving) {
         animRunning_ = false;
     }
 }
@@ -1766,13 +1968,20 @@ void DockWindow::OnForegroundCheckTick() {
         if (hiddenByFullscreen_) {
             mouseDipX_.reset();
             hoveredIndex_ = -1;
-            animRunning_ = false;
-            surface_.Hide();
+            forceRedraw_ = true;
+            animRunning_ = true;
         } else {
-            surface_.Show(SW_SHOWNOACTIVATE);
-            SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            RenderFrame(true);
+            if (!surfaceShown_) {
+                surface_.Show(SW_SHOWNOACTIVATE);
+                SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                surfaceShown_ = true;
+            }
+            if (showProgress_ < 0.05) {
+                showVel_ = 1.8; // Crisp upward spring pop-in impulse!
+            }
+            forceRedraw_ = true;
+            animRunning_ = true;
         }
     }
 
@@ -1781,6 +1990,11 @@ void DockWindow::OnForegroundCheckTick() {
         if (onFullscreenChanged_) {
             onFullscreenChanged_(menuBarHiddenByFs_);
         }
+    }
+
+    if (!hiddenByFullscreen_ && showProgress_ > 0.5 && mode == ForegroundHideMode::Normal) {
+        const RECT shelfRc = ComputeDockShelfScreenRect();
+        AppLauncher::KeepForegroundWindowAboveDock(surface_.Handle(), shelfRc);
     }
 }
 
@@ -2386,6 +2600,13 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             animRunning_ = false;
             KillTimer(hwnd, kTimerPoll);
             KillTimer(hwnd, kTimerFgCheck);
+            if (dropTarget_) {
+                RevokeDragDrop(hwnd);
+                static_cast<DockDropTarget*>(dropTarget_)->Detach();
+                dropTarget_->Release();
+                dropTarget_ = nullptr;
+            }
+            surfaceShown_ = false;
             RemoveSystemTrayIcon();
             return 0;
         default:
@@ -2633,9 +2854,23 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     const float shelfW = static_cast<float>(outerSpan);
     const float shelfLeft = (winW - shelfW) * 0.5f;
     const float shelfH = static_cast<float>(fittedBaseSize_) + kShelfPadV * 2.0f + kDotReserve;
-    const float shelfBottom = winH - static_cast<float>(dockBottomOffset_) - kShadowBottom;
+    if (showProgress_ <= 0.005) {
+        return SUCCEEDED(surface_.EndDrawAndPresent(updateWindow));
+    }
+    const float slideSpan = shelfH + static_cast<float>(dockBottomOffset_) + kShadowBottom + 16.0f;
+    const float hideSlideY = static_cast<float>((1.0 - showProgress_) * slideSpan);
+    const float shelfBottom = winH - static_cast<float>(dockBottomOffset_) - kShadowBottom + hideSlideY;
     const float shelfTop = shelfBottom - shelfH;
     const float iconBaselineY = shelfBottom - kShelfPadV - kDotReserve;
+
+    // Invisible 1/255 alpha hit-guard around the entire Dock zone so OLE IDropTarget catches
+    // drag-over even on the outer translucent edge and immediately shows prohibited cursor (no drop!).
+    solidBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.004f));
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(
+            D2D1::RectF(shelfLeft - 12.0f, shelfTop - 10.0f, shelfLeft + shelfW + 12.0f, shelfBottom + 10.0f),
+            kShelfRadius + 8.0f, kShelfRadius + 8.0f),
+        solidBrush_.Get());
 
     DrawDockShelf(rt, shelfLeft, shelfTop, shelfW, shelfH);
 
@@ -2677,7 +2912,46 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         }
 
         if (s.isTrash) {
+            if (trashDragHover_) {
+                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, isDark_ ? 0.30f : 0.22f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), sz * 0.62f, sz * 0.62f), solidBrush_.Get());
+                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, 0.72f));
+                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), sz * 0.62f, sz * 0.62f), solidBrush_.Get(), 1.8f);
+            }
             DrawRecycleBinVector(rt, iconRect, trashEmpty_);
+            if (trashDropAnim_ > 0.0) {
+                const float p = static_cast<float>(1.0 - trashDropAnim_);
+                // 1. Mini white document sucked down into the bin mouth (first 55% of animation)
+                if (p < 0.55f) {
+                    const float t = p / 0.55f;
+                    const float easeIn = t * t;
+                    const float docSz = 14.0f - 9.0f * t;
+                    const float docY = (top - 34.0f) + ((top + sz * 0.22f) - (top - 34.0f)) * easeIn;
+                    const float docAlpha = (t < 0.75f) ? 0.96f : (0.96f * (1.0f - (t - 0.75f) / 0.25f));
+                    const D2D1_RECT_F docRc = D2D1::RectF(cx - docSz * 0.42f, docY - docSz * 0.5f,
+                                                          cx + docSz * 0.42f, docY + docSz * 0.5f);
+                    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, docAlpha));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get());
+                    solidBrush_->SetColor(ColorFromRgba(0, 122, 255, docAlpha * 0.85f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get(), 1.1f);
+                    if (docSz > 7.5f) {
+                        rt->DrawLine(D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.35f),
+                                     D2D1::Point2F(docRc.right - 2.0f, docRc.top + docSz * 0.35f),
+                                     solidBrush_.Get(), 1.0f);
+                        rt->DrawLine(D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.62f),
+                                     D2D1::Point2F(docRc.right - 2.8f, docRc.top + docSz * 0.62f),
+                                     solidBrush_.Get(), 1.0f);
+                    }
+                }
+                // 2. Crisp emerald confirmation ripple ring expanding from bin
+                if (p >= 0.20f) {
+                    const float r = (p - 0.20f) / 0.80f;
+                    const float ringRad = sz * (0.35f + 0.55f * r);
+                    solidBrush_->SetColor(ColorFromRgba(52, 199, 89, (1.0f - r) * 0.85f));
+                    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), ringRad, ringRad),
+                                    solidBrush_.Get(), 2.4f * (1.0f - r * 0.5f));
+                }
+            }
         } else if (s.hasBitmap && s.bitmap) {
             rt->DrawBitmap(
                 s.bitmap.Get(),

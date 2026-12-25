@@ -57,6 +57,7 @@ public:
     static ForegroundHideMode QueryForegroundHideMode(HWND dockHwnd);
     static bool IsForegroundFullscreen(HWND dockHwnd);
     static int PushDesktopIconsOutOfRect(const RECT& forbiddenScreenRect);
+    static void KeepForegroundWindowAboveDock(HWND dockHwnd, const RECT& dockShelfScreenRect);
 };
 
 } // namespace dg

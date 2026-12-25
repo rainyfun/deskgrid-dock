@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include <oleidl.h>
 #include <shellapi.h>
 #include <wrl/client.h>
 
@@ -66,6 +67,9 @@ public:
     size_t LoadedIconCount() const { return loadedIconCount_; }
     size_t TotalAppCount() const { return items_.size(); }
     bool IsDarkTheme() const { return isDark_; }
+    bool IsScreenPointOnTrash(POINT screenPt) const;
+    void SetTrashDragHover(bool hovering);
+    void HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths);
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
     const LayeredSurface& Surface() const { return surface_; }
@@ -145,10 +149,20 @@ private:
     bool trashEmpty_ = true;
     bool hiddenByFullscreen_ = false;
     bool menuBarHiddenByFs_ = false;
+    bool surfaceShown_ = false;
     bool trackingLeave_ = false;
     bool animRunning_ = false;
     bool trayAdded_ = false;
     bool trayMenuOpen_ = false;
+    IDropTarget* dropTarget_ = nullptr;
+
+    // Pop-up / slide-down visibility animation (0.0 = hidden below screen, 1.0 = resting)
+    double showProgress_ = 1.0;
+    double showVel_ = 0.0;
+
+    // Recycle Bin drag-hover glow & drop-in confirmation animation
+    bool trashDragHover_ = false;
+    double trashDropAnim_ = 0.0;
 
     // Magnetic-glide drag-to-reorder state (lift=10 DIP, scale=1.20x, tilt=0, medium glide)
     int pressSlotIndex_ = -1;

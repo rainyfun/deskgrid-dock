@@ -505,4 +505,100 @@ int AppLauncher::PushDesktopIconsOutOfRect(const RECT& forbiddenScreenRect) {
     return moved;
 }
 
+void AppLauncher::KeepForegroundWindowAboveDock(HWND dockHwnd, const RECT& dockShelfScreenRect) {
+    // Never fight the user while dragging/resizing a window.
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+    if (dockShelfScreenRect.right <= dockShelfScreenRect.left ||
+        dockShelfScreenRect.bottom <= dockShelfScreenRect.top) {
+        return;
+    }
+
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == dockHwnd) return;
+
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == 0 || fgPid == GetCurrentProcessId()) return;
+
+    if (!IsWindowVisible(fg) || IsWindowCloaked(fg) || IsIconic(fg) || IsZoomed(fg)) return;
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) return;
+    if (GetWindow(fg, GW_OWNER) != nullptr && !(exStyle & WS_EX_APPWINDOW)) return;
+
+    wchar_t cls[128]{};
+    if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
+        if (wcscmp(cls, L"Progman") == 0 ||
+            wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+            wcscmp(cls, L"TaskListThumbnailWnd") == 0 ||
+            wcscmp(cls, L"#32768") == 0) {
+            return;
+        }
+    }
+
+    HMONITOR dockMon = MonitorFromWindow(dockHwnd ? dockHwnd : fg, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (fgMon != dockMon) return;
+
+    RECT wr{};
+    if (!GetWindowRect(fg, &wr)) return;
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(dockMon, &mi)) return;
+
+    const LONG winW = wr.right - wr.left;
+    const LONG winH = wr.bottom - wr.top;
+    if (winW < 240 || winH < 160) return;
+
+    // Only adjust windows that horizontally overlap the Dock shelf.
+    if (wr.right <= dockShelfScreenRect.left || wr.left >= dockShelfScreenRect.right) return;
+
+    const LONG safeBottom = dockShelfScreenRect.top - 8;
+    const LONG safeTop = mi.rcWork.top + 4;
+    if (wr.bottom <= safeBottom + 1) return;
+
+    static HWND s_lastFailedHwnd = nullptr;
+    static LONG s_lastFailedBottom = 0;
+    if (fg == s_lastFailedHwnd && wr.bottom == s_lastFailedBottom) return;
+
+    const LONG overlap = wr.bottom - safeBottom;
+    const bool resizable = (GetWindowLongPtrW(fg, GWL_STYLE) & WS_THICKFRAME) != 0;
+
+    LONG newTop = wr.top;
+    LONG newH = winH;
+    if (wr.top - overlap >= safeTop) {
+        newTop = wr.top - overlap;
+        newH = winH;
+    } else if (resizable) {
+        newTop = (wr.top < safeTop) ? wr.top : safeTop;
+        newH = (std::max)(220L, safeBottom - newTop);
+    } else {
+        newTop = (std::max)(safeTop, safeBottom - winH);
+        newH = winH;
+    }
+
+    if (newTop == wr.top && newH == winH) {
+        s_lastFailedHwnd = fg;
+        s_lastFailedBottom = wr.bottom;
+        return;
+    }
+
+    SetWindowPos(fg, nullptr, wr.left, newTop, winW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    RECT after{};
+    if (GetWindowRect(fg, &after)) {
+        if (after.bottom >= wr.bottom - 2) {
+            s_lastFailedHwnd = fg;
+            s_lastFailedBottom = after.bottom;
+        } else if (after.bottom <= safeBottom + 1 && s_lastFailedHwnd == fg) {
+            s_lastFailedHwnd = nullptr;
+            s_lastFailedBottom = 0;
+        }
+    }
+}
+
 } // namespace dg

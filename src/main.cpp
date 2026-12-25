@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <dwmapi.h>
+#include <ole2.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -200,7 +201,7 @@ int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath,
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HRESULT comHr = OleInitialize(nullptr);
     const bool comOwned = SUCCEEDED(comHr);
 
     int argc = 0;
@@ -245,31 +246,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (smoke) {
         const int rc = RunSmoke(hInstance);
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return rc;
     }
 
     if (renderPreview) {
         const int rc = RunRenderPreview(hInstance, previewPath, forceDark, hoverIndex);
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return rc;
     }
 
     if (renderMenuBarPreview) {
         const int rc = RunRenderMenuBarPreview(hInstance, previewPath, forceDark, popupName);
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return rc;
     }
 
     if (renderWifiDlgPreview) {
         const int rc = RunRenderWifiDialogPreview(hInstance, previewPath, forceDark, showError);
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return rc;
     }
 
     dg::SingleInstance single;
     if (!single.IsPrimary()) {
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return 0;
     }
 
@@ -281,7 +282,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) {
         dg::Logger::Instance().Error("Failed to initialize D2DContext");
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return 1;
     }
 
@@ -321,7 +322,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {
         dg::Logger::Instance().Error("Failed to initialize DockWindow");
         dg::TaskbarShield::Instance().Restore();
-        if (comOwned) CoUninitialize();
+        if (comOwned) OleUninitialize();
         return 2;
     }
 
@@ -439,6 +440,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::TaskbarShield::Instance().Restore();
     dock.Destroy();
 
-    if (comOwned) CoUninitialize();
+    if (comOwned) OleUninitialize();
     return 0;
 }
