@@ -936,6 +936,41 @@ bool SystemStatus::DisconnectWifi() {
     return (rc == ERROR_SUCCESS);
 }
 
+bool SystemStatus::ForgetWifiNetwork(const std::wstring& ssid, const std::wstring& profileName) {
+    if (ssid.empty() && profileName.empty()) return false;
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) return false;
+
+    // Disconnect first if currently connected to this SSID.
+    if (!ssid.empty()) {
+        DWORD dataSize = 0;
+        PWLAN_CONNECTION_ATTRIBUTES pConn = nullptr;
+        if (WlanQueryInterface(hWlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr,
+                               &dataSize, reinterpret_cast<PVOID*>(&pConn), nullptr) == ERROR_SUCCESS && pConn) {
+            if (pConn->isState == wlan_interface_state_connected) {
+                const std::wstring curSsid = Utf8BytesToWide(
+                    pConn->wlanAssociationAttributes.dot11Ssid.ucSSID,
+                    pConn->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
+                if (curSsid == ssid) {
+                    WlanDisconnect(hWlan, &ifGuid, nullptr);
+                }
+            }
+            WlanFreeMemory(pConn);
+        }
+    }
+
+    const std::wstring targetProfile = !profileName.empty() ? profileName : ssid;
+    DWORD rc = WlanDeleteProfile(hWlan, &ifGuid, targetProfile.c_str(), nullptr);
+    if (rc != ERROR_SUCCESS && !ssid.empty() && targetProfile != ssid) {
+        rc = WlanDeleteProfile(hWlan, &ifGuid, ssid.c_str(), nullptr);
+    }
+
+    WlanCloseHandle(hWlan, nullptr);
+    netCacheAt_ = 0;
+    return (rc == ERROR_SUCCESS);
+}
+
 ImeState SystemStatus::GetImeState(HWND externalFgHwnd) {
     ImeState st{};
     HWND target = externalFgHwnd ? externalFgHwnd : GetForegroundWindow();

@@ -366,12 +366,17 @@ void DockWindow::UploadBitmapForSlot(SlotState& slot, const IconPixels& pixels) 
 
 void DockWindow::UploadIcons() {
     loadedIconCount_ = 0;
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int peakPx = std::clamp(
+        static_cast<int>(std::ceil(fittedBaseSize_ * fittedMaxScale_ * scale)),
+        128,
+        256);
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
         if (slot.isTrash) continue; // vector-rendered macOS Sonoma trash
 
-        const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, IconLoader::kDefaultIconSize);
+        const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
         if (slot.hasBitmap) {
             ++loadedIconCount_;
@@ -1375,7 +1380,15 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         const float left = cx - sz * 0.5f;
         const float bottom = iconBaselineY + lift;
         const float top = bottom - sz;
-        const D2D1_RECT_F iconRect = D2D1::RectF(left, top, left + sz, bottom);
+        D2D1_RECT_F iconRect = D2D1::RectF(left, top, left + sz, bottom);
+        if (!animRunning_) {
+            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+            iconRect = D2D1::RectF(
+                std::round(left * scale) / scale,
+                std::round(top * scale) / scale,
+                std::round((left + sz) * scale) / scale,
+                std::round(bottom * scale) / scale);
+        }
 
         if (s.isTrash) {
             DrawRecycleBinVector(rt, iconRect, trashEmpty_);

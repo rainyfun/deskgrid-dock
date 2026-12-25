@@ -4,12 +4,15 @@
 #include <ShlObj.h>
 #include <Shlwapi.h>
 #include <ShObjIdl.h>
+#include <commoncontrols.h>
 #include <propkey.h>
 #include <propsys.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
@@ -182,6 +185,61 @@ bool LoadViaShellItemImageFactory(IShellItem* item, int targetSize, IconPixels& 
     return ok && out.HasVisiblePixels();
 }
 
+bool DownscalePixelsWic(const IconPixels& src, int targetSize, IconPixels& out) {
+    if (!src.IsValid() || targetSize < 32 || src.width <= targetSize) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    ComPtr<IWICBitmap> bmp;
+    const UINT srcStride = static_cast<UINT>(src.width * 4);
+    const UINT srcBytes = static_cast<UINT>(src.bgra.size());
+    if (FAILED(wic->CreateBitmapFromMemory(
+            static_cast<UINT>(src.width),
+            static_cast<UINT>(src.height),
+            GUID_WICPixelFormat32bppPBGRA,
+            srcStride,
+            srcBytes,
+            const_cast<BYTE*>(src.bgra.data()),
+            &bmp)) || !bmp) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    const UINT dstW = static_cast<UINT>(targetSize);
+    const UINT dstH = static_cast<UINT>(
+        (std::max)(1, static_cast<int>(std::lround(static_cast<double>(src.height) * targetSize / src.width))));
+    if (FAILED(scaler->Initialize(bmp.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    IconPixels scaled;
+    scaled.width = static_cast<int>(dstW);
+    scaled.height = static_cast<int>(dstH);
+    const UINT dstStride = dstW * 4;
+    scaled.bgra.resize(static_cast<size_t>(dstStride) * dstH);
+    if (FAILED(scaler->CopyPixels(nullptr, dstStride, static_cast<UINT>(scaled.bgra.size()), scaled.bgra.data()))) {
+        out = src;
+        return src.HasVisiblePixels();
+    }
+
+    out = std::move(scaled);
+    return out.HasVisiblePixels();
+}
+
 bool LoadViaIconLocation(const std::wstring& lnkPath, int targetSize, IconPixels& out) {
     ComPtr<IShellLinkW> link;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
@@ -206,127 +264,71 @@ bool LoadViaIconLocation(const std::wstring& lnkPath, int targetSize, IconPixels
         return false;
     }
 
-    const int drawSize = std::clamp(targetSize, 48, 128);
+    const int extractSize = 256;
 
-    // .ico file: LoadImageW loads the highest matching icon frame directly without any Shell border.
+    // .ico file: LoadImageW loads the highest matching icon frame (up to 256x256) directly without any Shell border.
     if (EndsWithInsensitive(iconPath, L".ico")) {
-        HICON hIcon = static_cast<HICON>(LoadImageW(nullptr, iconPath.c_str(), IMAGE_ICON, drawSize, drawSize, LR_LOADFROMFILE));
+        HICON hIcon = static_cast<HICON>(LoadImageW(nullptr, iconPath.c_str(), IMAGE_ICON, extractSize, extractSize, LR_LOADFROMFILE));
         if (hIcon) {
-            const bool ok = ExtractHIconDualBuffer(hIcon, drawSize, out);
+            IconPixels hiRes;
+            const bool ok = ExtractHIconDualBuffer(hIcon, extractSize, hiRes);
             DestroyIcon(hIcon);
-            if (ok && out.HasVisiblePixels()) return true;
+            if (ok && hiRes.HasVisiblePixels()) {
+                return DownscalePixelsWic(hiRes, targetSize, out);
+            }
         }
     }
 
-    // .exe / .dll / .icl / fallback .ico: PrivateExtractIconsW extracts pure icon with zero thumbnail frame.
+    // .exe / .dll / .icl / fallback .ico: PrivateExtractIconsW extracts pure icon (up to 256x256) with zero thumbnail frame.
     HICON hIcon = nullptr;
     UINT iconId = 0;
-    const UINT got = PrivateExtractIconsW(iconPath.c_str(), iconIndex, drawSize, drawSize, &hIcon, &iconId, 1, 0);
+    const UINT got = PrivateExtractIconsW(iconPath.c_str(), iconIndex, extractSize, extractSize, &hIcon, &iconId, 1, 0);
     if (got > 0 && hIcon) {
-        const bool ok = ExtractHIconDualBuffer(hIcon, drawSize, out);
+        IconPixels hiRes;
+        const bool ok = ExtractHIconDualBuffer(hIcon, extractSize, hiRes);
         DestroyIcon(hIcon);
-        if (ok && out.HasVisiblePixels()) return true;
+        if (ok && hiRes.HasVisiblePixels()) {
+            return DownscalePixelsWic(hiRes, targetSize, out);
+        }
     }
 
     return false;
 }
 
-bool LoadViaAppsFolderAumid(const std::wstring& lnkPath, int targetSize, IconPixels& out) {
-    ComPtr<IShellLinkW> link;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
-        return false;
-    }
-    ComPtr<IPersistFile> pf;
-    if (FAILED(link.As(&pf)) || FAILED(pf->Load(lnkPath.c_str(), STGM_READ))) {
+bool LoadViaShellImageList(const std::wstring& path, int targetSize, IconPixels& out) {
+    SHFILEINFOW sfi{};
+    if (!SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
         return false;
     }
 
-    std::wstring aumid;
-    ComPtr<IPropertyStore> store;
-    if (SUCCEEDED(link.As(&store)) && store) {
-        PROPVARIANT pv{};
-        PropVariantInit(&pv);
-        if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &pv))) {
-            if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
-                aumid = pv.pwszVal;
-            }
-            PropVariantClear(&pv);
-        }
-    }
-
-    if (aumid.empty()) {
-        // Also try shell item property store directly on the .lnk file.
-        ComPtr<IShellItem2> item2;
-        if (SUCCEEDED(SHCreateItemFromParsingName(lnkPath.c_str(), nullptr, IID_PPV_ARGS(&item2))) && item2) {
-            PWSTR p = nullptr;
-            if (SUCCEEDED(item2->GetString(PKEY_AppUserModel_ID, &p)) && p) {
-                aumid = p;
-                CoTaskMemFree(p);
-            }
-        }
-    }
-
-    if (!aumid.empty()) {
-        const std::wstring appsPath = L"shell:AppsFolder\\" + aumid;
-        ComPtr<IShellItem> appItem;
-        if (SUCCEEDED(SHCreateItemFromParsingName(appsPath.c_str(), nullptr, IID_PPV_ARGS(&appItem))) && appItem) {
-            if (LoadViaShellItemImageFactory(appItem.Get(), targetSize, out)) {
-                return true;
-            }
-        }
-    }
-
-    // Fallback: match the shortcut stem name directly inside shell:AppsFolder (cached once per process).
-    std::wstring stem = std::filesystem::path(lnkPath).stem().wstring();
-    if (stem.empty()) return false;
-
-    auto toLower = [](std::wstring s) {
-        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
-            return static_cast<wchar_t>(std::towlower(ch));
-        });
-        return s;
+    const struct { int listId; int drawSz; } kTiers[] = {
+        {SHIL_JUMBO, 256},
+        {SHIL_EXTRALARGE, 48},
     };
-
-    static bool s_appsLoaded = false;
-    static std::unordered_map<std::wstring, std::wstring> s_appsMap;
-
-    if (!s_appsLoaded) {
-        s_appsLoaded = true;
-        ComPtr<IShellItem> appsFolder;
-        if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&appsFolder))) && appsFolder) {
-            ComPtr<IEnumShellItems> enumerator;
-            if (SUCCEEDED(appsFolder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumerator))) && enumerator) {
-                ComPtr<IShellItem> candidate;
-                ULONG fetched = 0;
-                while (enumerator->Next(1, &candidate, &fetched) == S_OK && fetched == 1) {
-                    PWSTR namePtr = nullptr;
-                    PWSTR parsePtr = nullptr;
-                    if (SUCCEEDED(candidate->GetDisplayName(SIGDN_NORMALDISPLAY, &namePtr)) && namePtr) {
-                        if (SUCCEEDED(candidate->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &parsePtr)) && parsePtr) {
-                            const std::wstring key = toLower(namePtr);
-                            const std::wstring val(parsePtr);
-                            const bool isUwp = (val.find(L'!') != std::wstring::npos);
-                            auto it = s_appsMap.find(key);
-                            if (it == s_appsMap.end() || (isUwp && it->second.find(L'!') == std::wstring::npos)) {
-                                s_appsMap[key] = val;
-                            }
-                            CoTaskMemFree(parsePtr);
-                        }
-                        CoTaskMemFree(namePtr);
+    for (const auto& tier : kTiers) {
+        ComPtr<IImageList> imgList;
+        if (SUCCEEDED(SHGetImageList(tier.listId, IID_PPV_ARGS(&imgList))) && imgList) {
+            HICON hIcon = nullptr;
+            if (SUCCEEDED(imgList->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon)) && hIcon) {
+                IconPixels raw;
+                const bool ok = ExtractHIconDualBuffer(hIcon, tier.drawSz, raw);
+                DestroyIcon(hIcon);
+                if (ok && raw.HasVisiblePixels()) {
+                    if (raw.width > targetSize) {
+                        return DownscalePixelsWic(raw, targetSize, out);
                     }
-                    candidate.Reset();
+                    out = std::move(raw);
+                    return true;
                 }
             }
         }
     }
 
-    const auto it = s_appsMap.find(toLower(stem));
-    if (it != s_appsMap.end() && !it->second.empty()) {
-        const std::wstring appsPath = L"shell:AppsFolder\\" + it->second;
-        ComPtr<IShellItem> appItem;
-        if (SUCCEEDED(SHCreateItemFromParsingName(appsPath.c_str(), nullptr, IID_PPV_ARGS(&appItem))) && appItem) {
-            return LoadViaShellItemImageFactory(appItem.Get(), targetSize, out);
-        }
+    SHFILEINFOW sfiLarge{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfiLarge, sizeof(sfiLarge), SHGFI_ICON | SHGFI_LARGEICON) && sfiLarge.hIcon) {
+        ExtractHIconDualBuffer(sfiLarge.hIcon, (std::min)(targetSize, 64), out);
+        DestroyIcon(sfiLarge.hIcon);
+        return out.HasVisiblePixels();
     }
     return false;
 }
@@ -337,45 +339,58 @@ IconPixels IconLoader::LoadFromPath(const std::wstring& path, int targetSize) {
     IconPixels out;
     if (path.empty()) return out;
 
-    // 1. For .lnk shortcuts:
-    //    a) Explicit IconLocation (crisp, zero thumbnail border on CATIA & regular apps).
-    //    b) Store/UWP AppsFolder AUMID (survives WindowsApps version updates for Muse, ChatGPT, Terminal!).
+    const int desiredSize = std::clamp(targetSize, 32, 256);
+
+    // 1. For .lnk shortcuts: honor explicit user/shortcut IconLocation directly at up to 256px.
+    //    NEVER override shortcuts with forced shell:AppsFolder UWP blue tiles and NEVER modify .lnk files.
     if (EndsWithInsensitive(path, L".lnk")) {
-        if (LoadViaIconLocation(path, targetSize, out)) {
-            return out;
-        }
-        if (LoadViaAppsFolderAumid(path, targetSize, out)) {
+        if (LoadViaIconLocation(path, desiredSize, out)) {
             return out;
         }
     }
 
-    // 2. Shell item image factory (crisp 96x96 for regular apps/folders).
+    // 2. Shell item image factory at 256px + WIC Fant downscale.
     ComPtr<IShellItem> item;
     if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
-        if (LoadViaShellItemImageFactory(item.Get(), targetSize, out)) {
-            return out;
+        IconPixels hiRes;
+        if (LoadViaShellItemImageFactory(item.Get(), 256, hiRes)) {
+            if (DownscalePixelsWic(hiRes, desiredSize, out)) {
+                return out;
+            }
         }
     }
 
-    // 3. Resolve .lnk target and try Shell item factory on the real target.
+    // 3. Resolve .lnk target: extract embedded 256px icon if present, then Shell item image factory.
     if (EndsWithInsensitive(path, L".lnk")) {
         const std::wstring target = ResolveShortcutTarget(path);
         if (!target.empty() && _wcsicmp(target.c_str(), path.c_str()) != 0) {
+            if (PrivateExtractIconsW(target.c_str(), 0, 0, 0, nullptr, nullptr, 0, 0) > 0) {
+                HICON hIcon = nullptr;
+                UINT iconId = 0;
+                if (PrivateExtractIconsW(target.c_str(), 0, 256, 256, &hIcon, &iconId, 1, 0) > 0 && hIcon) {
+                    IconPixels hiRes;
+                    const bool ok = ExtractHIconDualBuffer(hIcon, 256, hiRes);
+                    DestroyIcon(hIcon);
+                    if (ok && hiRes.HasVisiblePixels() && DownscalePixelsWic(hiRes, desiredSize, out)) {
+                        return out;
+                    }
+                }
+            }
             ComPtr<IShellItem> targetItem;
             if (SUCCEEDED(SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(&targetItem)))) {
-                if (LoadViaShellItemImageFactory(targetItem.Get(), targetSize, out)) {
-                    return out;
+                IconPixels hiRes;
+                if (LoadViaShellItemImageFactory(targetItem.Get(), 256, hiRes)) {
+                    if (DownscalePixelsWic(hiRes, desiredSize, out)) {
+                        return out;
+                    }
                 }
             }
         }
     }
 
-    // 4. Fallback: SHGetFileInfoW + dual-buffer DrawIconEx alpha recovery.
-    SHFILEINFOW sfi{};
-    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-        ExtractHIconDualBuffer(sfi.hIcon, (std::min)(targetSize, 64), out);
-        DestroyIcon(sfi.hIcon);
-        if (out.HasVisiblePixels()) return out;
+    // 4. Fallback: SHIL_JUMBO (256x256) -> SHIL_EXTRALARGE (48x48) -> SHGFI_LARGEICON.
+    if (LoadViaShellImageList(path, desiredSize, out)) {
+        return out;
     }
 
     return out;

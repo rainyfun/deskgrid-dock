@@ -94,6 +94,7 @@ public:
     bool ConnectWifiSavedOrOpen(const WifiNetworkEntry& net, std::wstring* errorOut = nullptr);
     bool ConnectWifiWithPassword(const WifiNetworkEntry& net, const std::wstring& password, std::wstring* errorOut = nullptr);
     bool DisconnectWifi();
+    bool ForgetWifiNetwork(const std::wstring& ssid, const std::wstring& profileName = L"");
     static const wchar_t* WifiSignalLabel(int signalQuality);
 
     ImeState GetImeState(HWND externalFgHwnd);

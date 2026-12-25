@@ -516,10 +516,14 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
 
     switch (popup_) {
         case MenuBarPopup::Tray: {
-            const int rows = (std::max)(1, static_cast<int>((trayItems_.size() + 2) / 3));
-            const int visRows = (std::min)(rows, 4);
-            popW = 304.0f;
-            popH = 44.0f + static_cast<float>(visRows) * 66.0f + 42.0f;
+            const int count = (std::max)(1, (std::min)(16, static_cast<int>(trayItems_.size())));
+            const int cols = (std::min)(8, count);
+            const int rows = (count + 7) / 8;
+            const float cell = 34.0f;
+            const float gap = 6.0f;
+            const float pad = 10.0f;
+            popW = (std::max)(232.0f, pad * 2.0f + static_cast<float>(cols) * cell + static_cast<float>(cols - 1) * gap);
+            popH = 34.0f + static_cast<float>(rows) * cell + static_cast<float>(rows - 1) * gap + 12.0f;
             rightEdge = winW - 140.0f;
             break;
         }
@@ -691,6 +695,96 @@ void MenuBarWindow::OnRightButtonUp(int px, int py) {
         for (const auto& h : popupHits_) {
             if (h.trayIndex >= 0 && PointInRectF(h.rect, dipX, dipY)) {
                 HandlePopupClick(h, true);
+                return;
+            }
+        }
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Network) {
+        auto& ss = SystemStatus::Instance();
+        for (const auto& h : popupHits_) {
+            if (!PointInRectF(h.rect, dipX, dipY)) continue;
+
+            if ((h.id == "wifi-connected-card" || h.id == "wifi-disconnect") &&
+                network_.wifiConnected && !network_.wifiSsid.empty()) {
+                const std::wstring ssid = network_.wifiSsid;
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return;
+                AppendMenuW(menu, MF_STRING, 1, L"断开连接");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 2, L"忘记此网络");
+
+                POINT screenPt{px, py};
+                ClientToScreen(surface_.Handle(), &screenPt);
+                modalOpen_ = true;
+                SetForegroundWindow(surface_.Handle());
+                const UINT cmd = TrackPopupMenuEx(
+                    menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    screenPt.x, screenPt.y, surface_.Handle(), nullptr);
+                PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                modalOpen_ = false;
+
+                if (cmd == 1) {
+                    ss.DisconnectWifi();
+                    network_ = ss.GetNetworkState(true);
+                    wifiNetworks_ = ss.ListWifiNetworks(false);
+                    wifiStatusText_ = L"已断开连接";
+                    RenderFrame(true);
+                } else if (cmd == 2) {
+                    const bool ok = ss.ForgetWifiNetwork(ssid);
+                    network_ = ss.GetNetworkState(true);
+                    wifiNetworks_ = ss.ListWifiNetworks(false);
+                    wifiStatusText_ = ok ? (L"已忘记“" + ssid + L"”") : L"忘记网络失败";
+                    RenderFrame(true);
+                }
+                return;
+            }
+
+            if (h.wifiIndex >= 0 && h.wifiIndex < static_cast<int>(wifiNetworks_.size())) {
+                const WifiNetworkEntry wn = wifiNetworks_[static_cast<size_t>(h.wifiIndex)];
+                if (!wn.hasProfile && !wn.connected) return;
+
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return;
+                if (!wn.connected) {
+                    AppendMenuW(menu, MF_STRING, 1, L"连接");
+                } else {
+                    AppendMenuW(menu, MF_STRING, 2, L"断开连接");
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 3, L"忘记此网络");
+
+                POINT screenPt{px, py};
+                ClientToScreen(surface_.Handle(), &screenPt);
+                modalOpen_ = true;
+                SetForegroundWindow(surface_.Handle());
+                const UINT cmd = TrackPopupMenuEx(
+                    menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    screenPt.x, screenPt.y, surface_.Handle(), nullptr);
+                PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                modalOpen_ = false;
+
+                if (cmd == 1) {
+                    std::wstring err;
+                    wifiStatusText_ = ss.ConnectWifiSavedOrOpen(wn, &err) ? L"正在连接…" : (err.empty() ? L"连接失败" : err);
+                    RenderFrame(true);
+                    SetTimer(surface_.Handle(), kTimerWifiScan, 1800, nullptr);
+                } else if (cmd == 2) {
+                    ss.DisconnectWifi();
+                    network_ = ss.GetNetworkState(true);
+                    wifiNetworks_ = ss.ListWifiNetworks(false);
+                    wifiStatusText_ = L"已断开连接";
+                    RenderFrame(true);
+                } else if (cmd == 3) {
+                    const bool ok = ss.ForgetWifiNetwork(wn.ssid, wn.profileName);
+                    network_ = ss.GetNetworkState(true);
+                    wifiNetworks_ = ss.ListWifiNetworks(false);
+                    wifiStatusText_ = ok ? (L"已忘记“" + wn.ssid + L"”") : L"忘记网络失败";
+                    RenderFrame(true);
+                }
                 return;
             }
         }
@@ -1905,59 +1999,67 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
     }
 
     if (popup_ == MenuBarPopup::Tray) {
-        const float pad = 12.0f;
-        wchar_t head[64]{};
-        swprintf_s(head, L"后台与隐藏图标  (%zu)", trayItems_.size());
-        drawText(head, fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 10.0f, pr.right - pad, pr.top + 32.0f), fg);
+        const float pad = 10.0f;
+        const float cell = 34.0f;
+        const float gap = 6.0f;
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
 
-        const float cellW = (pr.right - pr.left - pad * 2.0f - 12.0f) / 3.0f;
-        const float cellH = 60.0f;
-        const float gridTop = pr.top + 38.0f;
-        const int maxItems = (std::min)(12, static_cast<int>(trayItems_.size()));
+        // Compact header: live hovered icon name (or total count) + right "系统托盘" pill button.
+        std::wstring headerText;
+        if (hoveredPopupId_.rfind("tray-", 0) == 0) {
+            const int hovIdx = std::atoi(hoveredPopupId_.c_str() + 5);
+            if (hovIdx >= 0 && hovIdx < static_cast<int>(trayItems_.size())) {
+                headerText = trayItems_[static_cast<size_t>(hovIdx)].entry.label + L" · 左键/右键";
+            }
+        }
+        if (headerText.empty()) {
+            wchar_t head[64]{};
+            swprintf_s(head, L"后台图标 (%zu)", trayItems_.size());
+            headerText = head;
+        }
+        const D2D1_RECT_F nativeBtn = D2D1::RectF(pr.right - pad - 62.0f, pr.top + 8.0f, pr.right - pad, pr.top + 28.0f);
+        drawText(headerText, fontSub_.Get(),
+                 D2D1::RectF(pr.left + pad, pr.top + 8.0f, nativeBtn.left - 8.0f, pr.top + 28.0f), muted);
+
+        DrawBentoCard(rt, nativeBtn, 7.0f, hoveredPopupId_ == "open-native-tray");
+        popupHits_.push_back({"open-native-tray", nativeBtn, -1, -1});
+        drawText(L"系统托盘", fontSmallCenter_.Get(), nativeBtn, fg);
+
+        // Compact horizontal uniform-size icon bar (max 8 per row, ALL icons strictly uniform 16 DIP).
+        const float gridTop = pr.top + 34.0f;
+        const int maxItems = (std::min)(16, static_cast<int>(trayItems_.size()));
+        const float uniformDip = 16.0f;
+        const float snappedSz = std::round(uniformDip * scale) / scale;
 
         for (int i = 0; i < maxItems; ++i) {
-            const int row = i / 3;
-            const int col = i % 3;
-            const float cx = pr.left + pad + static_cast<float>(col) * (cellW + 6.0f);
-            const float cy = gridTop + static_cast<float>(row) * (cellH + 6.0f);
-            const D2D1_RECT_F tile = D2D1::RectF(cx, cy, cx + cellW, cy + cellH);
+            const int row = i / 8;
+            const int col = i % 8;
+            const float cx = pr.left + pad + static_cast<float>(col) * (cell + gap);
+            const float cy = gridTop + static_cast<float>(row) * (cell + gap);
+            const D2D1_RECT_F tile = D2D1::RectF(cx, cy, cx + cell, cy + cell);
             const std::string hitId = "tray-" + std::to_string(i);
-            popupHits_.push_back({hitId, tile, i});
-            DrawBentoCard(rt, tile, 11.0f, hoveredPopupId_ == hitId);
+            popupHits_.push_back({hitId, tile, i, -1});
+
+            const bool isHov = (hoveredPopupId_ == hitId);
+            DrawBentoCard(rt, tile, 9.0f, isHov);
 
             const auto& tv = trayItems_[static_cast<size_t>(i)];
-            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+            const float ix = std::round((cx + (cell - snappedSz) * 0.5f) * scale) / scale;
+            const float iy = std::round((cy + (cell - snappedSz) * 0.5f) * scale) / scale;
+            const D2D1_RECT_F iconRect = D2D1::RectF(ix, iy, ix + snappedSz, iy + snappedSz);
+
             if (tv.entry.ownerPid == GetCurrentProcessId()) {
-                const float iconSz = 28.0f;
-                const float ix = cx + (cellW - iconSz) * 0.5f;
-                const float iy = cy + 8.0f;
-                DrawDeskGridLogoGlyph(rt, D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz));
+                DrawDeskGridLogoGlyph(rt, iconRect);
             } else if (tv.bitmap) {
-                // Universal anti-blur rendering: never upscale small native HICONs beyond 1:1 physical pixels.
-                // High-res icons (>= 48px) supersample smoothly down to 28x28 DIP.
                 const float nativePx = static_cast<float>(tv.entry.icon.width);
-                const float nativeDip = nativePx / scale;
-                const float iconSz = (nativePx >= 48.0f) ? 28.0f : (std::min)(28.0f, nativeDip);
-                // Snap draw position & size to physical pixel grid for exact 1:1 sharpness.
-                const float snappedSz = std::round(iconSz * scale) / scale;
-                const float ix = std::round((cx + (cellW - snappedSz) * 0.5f) * scale) / scale;
-                const float iy = std::round((cy + 8.0f + (28.0f - snappedSz) * 0.5f) * scale) / scale;
                 const bool isExact1to1 = (std::abs(snappedSz * scale - nativePx) < 0.5f);
-                rt->DrawBitmap(tv.bitmap.Get(), D2D1::RectF(ix, iy, ix + snappedSz, iy + snappedSz), 1.0f,
+                rt->DrawBitmap(tv.bitmap.Get(), iconRect, 1.0f,
                                isExact1to1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                                            : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
-                DrawCircleBadge(rt, cx + cellW * 0.5f, cy + 22.0f, 12.0f, appleBlue);
+                DrawCircleBadge(rt, cx + cell * 0.5f, cy + cell * 0.5f, 7.5f, appleBlue);
             }
-
-            drawText(tv.entry.label, fontSmallCenter_.Get(),
-                     D2D1::RectF(cx + 3.0f, cy + 37.0f, cx + cellW - 3.0f, cy + cellH - 3.0f), fg);
         }
-
-        const D2D1_RECT_F nativeBtn = D2D1::RectF(pr.left + pad, pr.bottom - 38.0f, pr.right - pad, pr.bottom - 10.0f);
-        DrawBentoCard(rt, nativeBtn, 9.0f, hoveredPopupId_ == "open-native-tray");
-        popupHits_.push_back({"open-native-tray", nativeBtn, -1});
-        drawText(L"打开系统原生托盘", fontSmallCenter_.Get(), nativeBtn, fg);
         return;
     }
 
@@ -2115,6 +2217,7 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             const D2D1_RECT_F discBtn = D2D1::RectF(curCard.right - 56.0f, curCard.top + 11.0f, curCard.right - 8.0f, curCard.bottom - 11.0f);
             DrawBentoCard(rt, discBtn, 7.0f, hoveredPopupId_ == "wifi-disconnect");
             popupHits_.push_back({"wifi-disconnect", discBtn, -1, -1});
+            popupHits_.push_back({"wifi-connected-card", curCard, -1, -1});
             drawText(L"断开", fontSmallCenter_.Get(), discBtn, fg);
             curY += 54.0f;
         }

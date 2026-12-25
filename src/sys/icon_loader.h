@@ -27,7 +27,7 @@ struct IconPixels {
 
 class IconLoader {
 public:
-    static constexpr int kDefaultIconSize = 96;
+    static constexpr int kDefaultIconSize = 256;
 
     static IconPixels LoadForDockItem(
         const std::string& id,
