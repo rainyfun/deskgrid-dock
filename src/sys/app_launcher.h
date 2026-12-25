@@ -28,10 +28,18 @@ struct DockItemTarget {
     std::wstring exeBaseNameLower;
 };
 
+struct AppWindowInfo {
+    HWND hwnd = nullptr;
+    std::wstring title;
+    bool minimized = false;
+    bool isForeground = false;
+};
+
 struct RunningEntry {
     RunningStatus status = RunningStatus::None;
     HWND hwnd = nullptr;
     bool isForeground = false;
+    std::vector<AppWindowInfo> windows;
 };
 
 class AppLauncher {
@@ -47,6 +55,9 @@ public:
     static void ActivateOrLaunchItem(
         const DockItemTarget& target,
         const RunningEntry* running);
+    static void LaunchNewInstance(const DockItemTarget& target);
+    static void FocusWindow(HWND hwnd);
+    static void CloseWindowGracefully(HWND hwnd);
 
     static void OpenFileLocation(const DockItemTarget& target);
     static void OpenRecycleBin();

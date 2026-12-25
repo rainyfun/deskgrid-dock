@@ -137,14 +137,23 @@ BOOL CALLBACK EnumAppWindowsProc(HWND hwnd, LPARAM lParam) {
 
         const bool minimized = (IsIconic(hwnd) != FALSE);
         const bool isFg = (hwnd == ctx->fgHwnd);
+        wchar_t titleBuf[256]{};
+        int tLen = GetWindowTextW(hwnd, titleBuf, static_cast<int>(std::size(titleBuf)));
+        std::wstring title = (tLen > 0) ? std::wstring(titleBuf, static_cast<size_t>(tLen)) : L"";
+        while (!title.empty() && std::iswspace(title.front())) title.erase(title.begin());
+        while (!title.empty() && std::iswspace(title.back())) title.pop_back();
+        if (title.empty()) title = baseLower;
+
         auto it = ctx->map->find(t.id);
         if (it == ctx->map->end()) {
             RunningEntry entry;
             entry.hwnd = hwnd;
             entry.status = minimized ? RunningStatus::Minimized : RunningStatus::Running;
             entry.isForeground = isFg;
-            (*ctx->map)[t.id] = entry;
+            entry.windows.push_back(AppWindowInfo{hwnd, std::move(title), minimized, isFg});
+            (*ctx->map)[t.id] = std::move(entry);
         } else {
+            it->second.windows.push_back(AppWindowInfo{hwnd, std::move(title), minimized, isFg});
             // Prefer foreground or non-minimized window as the primary target.
             if (isFg || (it->second.status == RunningStatus::Minimized && !minimized)) {
                 it->second.hwnd = hwnd;
@@ -193,6 +202,13 @@ std::unordered_map<std::string, RunningEntry> AppLauncher::RefreshRunningMap(
     ctx.targets = &targets;
     ctx.map = &map;
     EnumWindows(&EnumAppWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    for (auto& [id, entry] : map) {
+        (void)id;
+        std::sort(entry.windows.begin(), entry.windows.end(),
+                  [](const AppWindowInfo& a, const AppWindowInfo& b) {
+                      return reinterpret_cast<uintptr_t>(a.hwnd) < reinterpret_cast<uintptr_t>(b.hwnd);
+                  });
+    }
     return map;
 }
 
@@ -217,6 +233,26 @@ void AppLauncher::ActivateOrLaunchItem(const DockItemTarget& target, const Runni
 
     if (!target.launchPath.empty()) {
         ShellExecuteW(nullptr, L"open", target.launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+void AppLauncher::LaunchNewInstance(const DockItemTarget& target) {
+    if (target.id == "explorer") {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (!target.launchPath.empty()) {
+        ShellExecuteW(nullptr, L"open", target.launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+void AppLauncher::FocusWindow(HWND hwnd) {
+    ForceForeground(hwnd);
+}
+
+void AppLauncher::CloseWindowGracefully(HWND hwnd) {
+    if (hwnd && IsWindow(hwnd)) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
 }
 

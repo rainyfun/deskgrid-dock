@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <wrl/client.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,8 @@
 #include "ui/dock_magnify.h"
 
 namespace dg {
+
+struct WindowSwitcherPopup;
 
 class DockWindow {
 public:
@@ -113,10 +116,13 @@ private:
     void OnMouseLeave();
     void OnLeftButtonDown(int px, int py);
     void OnLeftButtonUp(int px, int py);
+    void OnMiddleButtonUp(int px, int py);
     void OnRightButtonUp(int px, int py);
     void OnDropFiles(HDROP hDrop);
     int HitTestSlot(double dipX, double dipY) const;
     void ShowSlotContextMenu(int slotIndex, POINT screenPt);
+    void UpdateWindowSwitcherForHover();
+    void HideWindowSwitcher();
 
     void AddSystemTrayIcon();
     void RemoveSystemTrayIcon();
@@ -155,6 +161,11 @@ private:
     bool trayAdded_ = false;
     bool trayMenuOpen_ = false;
     IDropTarget* dropTarget_ = nullptr;
+
+    // Modeless Liquid Glass multi-window hover switcher card (Scheme B)
+    std::unique_ptr<WindowSwitcherPopup> windowSwitcher_;
+    int switcherSlotIndex_ = -1;
+    ULONGLONG switcherHideDeadline_ = 0;
 
     // Pop-up / slide-down visibility animation (0.0 = hidden below screen, 1.0 = resting)
     double showProgress_ = 1.0;
@@ -205,6 +216,7 @@ private:
 
     static constexpr UINT_PTR kTimerPoll = 2;
     static constexpr UINT_PTR kTimerFgCheck = 3;
+    static constexpr UINT_PTR kTimerSwitcher = 4;
     static constexpr UINT kTrayCallbackMsg = WM_APP + 42;
     static constexpr UINT kTrayIconId = 1001;
 

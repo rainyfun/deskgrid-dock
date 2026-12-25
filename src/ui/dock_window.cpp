@@ -349,6 +349,7 @@ bool ShowTrashConfirmModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, bo
 constexpr int kDockActOpenLoc = 1;
 constexpr int kDockActRename = 2;
 constexpr int kDockActRemove = 3;
+constexpr int kDockActNewWin = 4;
 
 void DrawLiquidGlassMenuCard(
     ID2D1DCRenderTarget* rt,
@@ -647,11 +648,16 @@ int ShowDockItemGlassMenu(
     HWND owner,
     POINT screenPt,
     bool isDark,
+    bool canNewWindow,
     bool canOpenLocation,
     bool canRemove) {
     DockCtxMenuState st;
     st.ctx = &ctx;
     st.isDark = isDark;
+    if (canNewWindow) {
+        st.items.push_back({kDockActNewWin, L"新开窗口"});
+        st.items.push_back({0, L"", true});
+    }
     if (canOpenLocation) {
         st.items.push_back({kDockActOpenLoc, L"打开文件所在位置"});
     }
@@ -1108,6 +1114,505 @@ private:
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Modeless Pure-D2D Liquid Glass Multi-Window Hover Switcher Card (Scheme B)
+// Locked tokens: cardWidth=268, cardRadius=16, glassOpacity=0.90, showCloseBtn=true
+// ---------------------------------------------------------------------------
+
+struct WindowSwitcherPopup {
+    static constexpr float kShadowPad = 14.0f;
+    static constexpr float kCardW = 268.0f;
+    static constexpr float kCardRadius = 16.0f;
+    static constexpr float kGlassOpacity = 0.90f;
+    static constexpr float kArrowH = 6.0f;
+    static constexpr float kHeaderH = 36.0f;
+    static constexpr float kPad = 8.0f;
+    static constexpr float kRowH = 34.0f;
+    static constexpr size_t kMaxRows = 7;
+
+    D2DContext* ctx = nullptr;
+    HINSTANCE hInstance = nullptr;
+    LayeredSurface surface;
+    bool created = false;
+    bool visible = false;
+    bool isDark = false;
+    bool mouseInside = false;
+    bool trackingLeave = false;
+
+    std::wstring appName;
+    std::vector<AppWindowInfo> windows;
+    int hoverRow = -1;
+    bool hoverClose = false;
+    bool hoverNewBtn = false;
+
+    D2D1_RECT_F cardRect{};
+    D2D1_RECT_F newBtnRect{};
+    std::vector<D2D1_RECT_F> rowRects;
+    std::vector<D2D1_RECT_F> closeRects;
+    float arrowX = kShadowPad + kCardW * 0.5f;
+    float winW = kCardW + kShadowPad * 2.0f;
+    float winH = 160.0f;
+
+    std::function<void()> onNewWindow;
+    std::function<void()> onMouseEnter;
+    std::function<void()> onMouseLeave;
+    std::function<void()> onDismiss;
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontTitle;
+    ComPtr<IDWriteTextFormat> fontBadge;
+    ComPtr<IDWriteTextFormat> fontBtn;
+    ComPtr<IDWriteTextFormat> fontRow;
+    ComPtr<IDWriteTextFormat> fontTag;
+    ComPtr<IDWriteTextFormat> fontClose;
+
+    ~WindowSwitcherPopup() { Destroy(); }
+
+    void Destroy() {
+        visible = false;
+        mouseInside = false;
+        trackingLeave = false;
+        brush.Reset();
+        fontTitle.Reset();
+        fontBadge.Reset();
+        fontBtn.Reset();
+        fontRow.Reset();
+        fontTag.Reset();
+        fontClose.Reset();
+        if (created) {
+            surface.Destroy();
+            created = false;
+        }
+    }
+
+    void EnsureResources() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
+        if (!rt || !dw) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+
+        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w,
+                           DWRITE_TEXT_ALIGNMENT ha, bool ellipsis = false) {
+            if (out) return;
+            dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                 DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+            if (out) {
+                out->SetTextAlignment(ha);
+                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if (ellipsis) {
+                    DWRITE_TRIMMING trim{};
+                    trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                    ComPtr<IDWriteInlineObject> ell;
+                    if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(out.Get(), &ell)) && ell) {
+                        out->SetTrimming(&trim, ell.Get());
+                    }
+                }
+            }
+        };
+
+        makeFmt(fontTitle, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        makeFmt(fontBadge, 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontBtn, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontRow, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        makeFmt(fontTag, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontClose, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    void ComputeLayout() {
+        const size_t nRows = (std::min)(windows.size(), kMaxRows);
+        const float cardH = kPad + kHeaderH + 1.0f + 5.0f + static_cast<float>(nRows) * kRowH + kPad;
+        winW = kCardW + kShadowPad * 2.0f;
+        winH = cardH + kShadowPad * 2.0f + kArrowH;
+        cardRect = D2D1::RectF(kShadowPad, kShadowPad - 2.0f, kShadowPad + kCardW, kShadowPad - 2.0f + cardH);
+
+        newBtnRect = D2D1::RectF(cardRect.right - kPad - 52.0f, cardRect.top + kPad + 4.0f,
+                                 cardRect.right - kPad, cardRect.top + kPad + 28.0f);
+
+        rowRects.clear();
+        closeRects.clear();
+        rowRects.reserve(nRows);
+        closeRects.reserve(nRows);
+        float y = cardRect.top + kPad + kHeaderH + 6.0f;
+        for (size_t i = 0; i < nRows; ++i) {
+            D2D1_RECT_F rr = D2D1::RectF(cardRect.left + kPad, y, cardRect.right - kPad, y + kRowH - 2.0f);
+            rowRects.push_back(rr);
+            const float cy = (rr.top + rr.bottom) * 0.5f;
+            closeRects.push_back(D2D1::RectF(rr.right - 26.0f, cy - 11.0f, rr.right - 4.0f, cy + 11.0f));
+            y += kRowH;
+        }
+    }
+
+    void Render(bool updateWindow = true) {
+        if (!created) return;
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt) return;
+        EnsureResources();
+        rt = surface.BeginDraw();
+        if (!rt) return;
+
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        // 1. Soft multi-pass ambient drop shadow
+        struct ShadowLayer { float ex; float ey; float oy; float alpha; };
+        const ShadowLayer shadows[] = {
+            {11.0f, 10.0f, 7.0f, isDark ? 0.14f : 0.045f},
+            {7.0f,  6.5f,  5.0f, isDark ? 0.18f : 0.055f},
+            {3.5f,  3.5f,  3.0f, isDark ? 0.22f : 0.065f},
+            {1.0f,  1.2f,  1.5f, isDark ? 0.26f : 0.075f},
+        };
+        for (const auto& sh : shadows) {
+            brush->SetColor(D2D1::ColorF(0.03f, 0.06f, 0.13f, sh.alpha));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(cardRect.left - sh.ex, cardRect.top + sh.oy - sh.ey * 0.35f,
+                                cardRect.right + sh.ex, cardRect.bottom + sh.oy + sh.ey * 0.65f),
+                    kCardRadius + sh.ex * 0.4f, kCardRadius + sh.ey * 0.4f),
+                brush.Get());
+        }
+
+        // 2. Liquid Glass card body (opacity = 0.90)
+        const D2D1_COLOR_F glassBg = isDark
+            ? ColorFromRgba(22, 30, 46, kGlassOpacity)
+            : ColorFromRgba(248, 250, 252, kGlassOpacity);
+        const D2D1_COLOR_F borderCol = isDark
+            ? ColorFromRgba(255, 255, 255, 0.16f)
+            : ColorFromRgba(255, 255, 255, 0.85f);
+        const D2D1_COLOR_F outerEdgeCol = isDark
+            ? ColorFromRgba(0, 0, 0, 0.35f)
+            : ColorFromRgba(15, 23, 42, 0.10f);
+
+        const D2D1_ROUNDED_RECT bodyRR = D2D1::RoundedRect(cardRect, kCardRadius, kCardRadius);
+        brush->SetColor(glassBg);
+        rt->FillRoundedRectangle(bodyRR, brush.Get());
+
+        // Downward pointer triangle anchored at arrowX
+        const float clampedAx = std::clamp(arrowX, cardRect.left + 20.0f, cardRect.right - 20.0f);
+        if (ctx && ctx->D2DFactory()) {
+            ComPtr<ID2D1PathGeometry> tri;
+            if (SUCCEEDED(ctx->D2DFactory()->CreatePathGeometry(&tri))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(tri->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(clampedAx - 6.0f, cardRect.bottom - 0.5f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(clampedAx + 6.0f, cardRect.bottom - 0.5f));
+                    sink->AddLine(D2D1::Point2F(clampedAx, cardRect.bottom + kArrowH));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                }
+                brush->SetColor(glassBg);
+                rt->FillGeometry(tri.Get(), brush.Get());
+                brush->SetColor(outerEdgeCol);
+                rt->DrawLine(D2D1::Point2F(clampedAx - 6.0f, cardRect.bottom),
+                             D2D1::Point2F(clampedAx, cardRect.bottom + kArrowH), brush.Get(), 0.9f);
+                rt->DrawLine(D2D1::Point2F(clampedAx + 6.0f, cardRect.bottom),
+                             D2D1::Point2F(clampedAx, cardRect.bottom + kArrowH), brush.Get(), 0.9f);
+            }
+        }
+
+        // Crisp inner specular + outer subtle border
+        brush->SetColor(borderCol);
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(cardRect.left + 0.8f, cardRect.top + 0.8f,
+                                          cardRect.right - 0.8f, cardRect.bottom - 0.8f),
+                              kCardRadius - 0.8f, kCardRadius - 0.8f),
+            brush.Get(), 1.0f);
+        brush->SetColor(outerEdgeCol);
+        rt->DrawRoundedRectangle(bodyRR, brush.Get(), 0.9f);
+
+        // 3. Header: app name + window count pill + "+ 新建" button
+        const D2D1_COLOR_F fg = isDark ? ColorFromRgba(248, 250, 252, 0.96f) : ColorFromRgba(15, 23, 42, 0.95f);
+        const D2D1_COLOR_F muted = isDark ? ColorFromRgba(148, 163, 184, 0.92f) : ColorFromRgba(100, 116, 139, 0.92f);
+        const D2D1_COLOR_F sepCol = isDark ? ColorFromRgba(255, 255, 255, 0.11f) : ColorFromRgba(15, 23, 42, 0.08f);
+        const D2D1_COLOR_F appleBlue = isDark ? ColorFromRgba(96, 165, 250, 1.0f) : ColorFromRgba(0, 122, 255, 1.0f);
+
+        const float headerMidY = cardRect.top + kPad + kHeaderH * 0.5f - 2.0f;
+        const float titleLeft = cardRect.left + kPad + 6.0f;
+        const float badgeW = 20.0f;
+        const float titleMaxRight = newBtnRect.left - 8.0f - badgeW - 6.0f;
+        float titleTextW = 60.0f;
+        if (ctx && ctx->DWriteFactory() && fontTitle && !appName.empty()) {
+            ComPtr<IDWriteTextLayout> lay;
+            if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                    appName.c_str(), static_cast<UINT32>(appName.size()),
+                    fontTitle.Get(), (std::max)(40.0f, titleMaxRight - titleLeft), 24.0f, &lay)) && lay) {
+                DWRITE_TEXT_METRICS tm{};
+                lay->GetMetrics(&tm);
+                titleTextW = (std::min)(titleMaxRight - titleLeft, tm.widthIncludingTrailingWhitespace + 2.0f);
+            }
+        }
+        brush->SetColor(fg);
+        rt->DrawTextW(appName.c_str(), static_cast<UINT32>(appName.size()), fontTitle.Get(),
+                      D2D1::RectF(titleLeft, headerMidY - 12.0f, titleLeft + titleTextW + 4.0f, headerMidY + 12.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        const D2D1_RECT_F badgeRc = D2D1::RectF(
+            titleLeft + titleTextW + 6.0f, headerMidY - 9.0f,
+            titleLeft + titleTextW + 6.0f + badgeW, headerMidY + 9.0f);
+        brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.14f) : ColorFromRgba(15, 23, 42, 0.08f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 9.0f, 9.0f), brush.Get());
+        const std::wstring countStr = std::to_wstring(windows.size());
+        brush->SetColor(muted);
+        rt->DrawTextW(countStr.c_str(), static_cast<UINT32>(countStr.size()), fontBadge.Get(), badgeRc, brush.Get());
+
+        // "+ 新建" pill button
+        if (hoverNewBtn) {
+            brush->SetColor(isDark ? ColorFromRgba(59, 130, 246, 1.0f) : ColorFromRgba(0, 122, 255, 1.0f));
+        } else {
+            brush->SetColor(isDark ? ColorFromRgba(59, 130, 246, 0.24f) : ColorFromRgba(0, 122, 255, 0.13f));
+        }
+        rt->FillRoundedRectangle(D2D1::RoundedRect(newBtnRect, 7.0f, 7.0f), brush.Get());
+        brush->SetColor(hoverNewBtn ? D2D1::ColorF(1, 1, 1, 1) : (isDark ? ColorFromRgba(147, 197, 253, 1.0f) : ColorFromRgba(0, 102, 220, 1.0f)));
+        rt->DrawTextW(L"+ 新建", 4, fontBtn.Get(), newBtnRect, brush.Get());
+
+        // Hairline separator
+        const float sepY = std::round(cardRect.top + kPad + kHeaderH) + 0.5f;
+        brush->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(cardRect.left + kPad + 4.0f, sepY),
+                     D2D1::Point2F(cardRect.right - kPad - 4.0f, sepY), brush.Get(), 1.0f);
+
+        // 4. Window rows
+        for (size_t i = 0; i < rowRects.size() && i < windows.size(); ++i) {
+            const auto& w = windows[i];
+            const auto& rr = rowRects[i];
+            const auto& cr = closeRects[i];
+            const bool isHov = (static_cast<int>(i) == hoverRow);
+
+            if (isHov) {
+                brush->SetColor(isDark ? ColorFromRgba(96, 165, 250, 0.20f) : ColorFromRgba(0, 122, 255, 0.12f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f, 9.0f), brush.Get());
+            } else if (w.isForeground) {
+                brush->SetColor(isDark ? ColorFromRgba(59, 130, 246, 0.15f) : ColorFromRgba(0, 122, 255, 0.08f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f, 9.0f), brush.Get());
+            }
+
+            const float midY = (rr.top + rr.bottom) * 0.5f;
+            const float dotX = rr.left + 13.0f;
+            if (w.isForeground) {
+                brush->SetColor(ColorFromRgba(0, 122, 255, isDark ? 0.28f : 0.18f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 6.2f, 6.2f), brush.Get());
+                brush->SetColor(appleBlue);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.6f, 3.6f), brush.Get());
+            } else if (w.minimized) {
+                brush->SetColor(ColorFromRgba(100, 116, 139, 0.62f));
+                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.3f, 3.3f), brush.Get(), 1.4f);
+            } else {
+                brush->SetColor(ColorFromRgba(100, 116, 139, 0.42f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.3f, 3.3f), brush.Get());
+            }
+
+            float rightLimit = isHov ? (cr.left - 4.0f) : (rr.right - 8.0f);
+            if (w.minimized) {
+                const float tagW = 40.0f;
+                const D2D1_RECT_F tagRc = D2D1::RectF(rightLimit - tagW, midY - 9.0f, rightLimit, midY + 9.0f);
+                brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.10f) : ColorFromRgba(15, 23, 42, 0.06f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(tagRc, 5.0f, 5.0f), brush.Get());
+                brush->SetColor(muted);
+                rt->DrawTextW(L"最小化", 3, fontTag.Get(), tagRc, brush.Get());
+                rightLimit = tagRc.left - 6.0f;
+            }
+
+            brush->SetColor(w.minimized
+                ? (isDark ? ColorFromRgba(248, 250, 252, 0.62f) : ColorFromRgba(15, 23, 42, 0.58f))
+                : fg);
+            rt->DrawTextW(w.title.c_str(), static_cast<UINT32>(w.title.size()), fontRow.Get(),
+                          D2D1::RectF(dotX + 11.0f, rr.top, rightLimit, rr.bottom),
+                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            if (isHov) {
+                if (hoverClose) {
+                    brush->SetColor(ColorFromRgba(255, 59, 48, isDark ? 0.28f : 0.16f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 6.0f, 6.0f), brush.Get());
+                    brush->SetColor(ColorFromRgba(220, 38, 38, 1.0f));
+                } else {
+                    brush->SetColor(muted);
+                }
+                rt->DrawTextW(L"×", 1, fontClose.Get(), cr, brush.Get());
+            }
+        }
+
+        surface.EndDrawAndPresent(updateWindow);
+    }
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        auto* self = reinterpret_cast<WindowSwitcherPopup*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            self = static_cast<WindowSwitcherPopup*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            return TRUE;
+        }
+        if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        const float scale = self->surface.Scale() > 0.0f ? self->surface.Scale() : 1.0f;
+        switch (msg) {
+            case WM_MOUSEMOVE: {
+                if (!self->trackingLeave) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(&tme);
+                    self->trackingLeave = true;
+                }
+                if (!self->mouseInside) {
+                    self->mouseInside = true;
+                    if (self->onMouseEnter) self->onMouseEnter();
+                }
+                const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+                const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+                const bool hNew = HitRectF(self->newBtnRect, dx, dy);
+                int hRow = -1;
+                bool hClose = false;
+                for (size_t i = 0; i < self->rowRects.size(); ++i) {
+                    if (HitRectF(self->rowRects[i], dx, dy)) {
+                        hRow = static_cast<int>(i);
+                        hClose = HitRectF(self->closeRects[i], dx, dy);
+                        break;
+                    }
+                }
+                if (hNew != self->hoverNewBtn || hRow != self->hoverRow || hClose != self->hoverClose) {
+                    self->hoverNewBtn = hNew;
+                    self->hoverRow = hRow;
+                    self->hoverClose = hClose;
+                    self->Render(true);
+                }
+                return 0;
+            }
+            case WM_MOUSELEAVE:
+                self->trackingLeave = false;
+                self->mouseInside = false;
+                self->hoverNewBtn = false;
+                self->hoverRow = -1;
+                self->hoverClose = false;
+                self->Render(true);
+                if (self->onMouseLeave) self->onMouseLeave();
+                return 0;
+            case WM_LBUTTONDOWN: {
+                const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+                const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+                if (HitRectF(self->newBtnRect, dx, dy)) {
+                    auto cb = self->onNewWindow;
+                    self->Hide();
+                    if (self->onDismiss) self->onDismiss();
+                    if (cb) cb();
+                    return 0;
+                }
+                for (size_t i = 0; i < self->rowRects.size() && i < self->windows.size(); ++i) {
+                    if (!HitRectF(self->rowRects[i], dx, dy)) continue;
+                    HWND targetHwnd = self->windows[i].hwnd;
+                    if (HitRectF(self->closeRects[i], dx, dy)) {
+                        AppLauncher::CloseWindowGracefully(targetHwnd);
+                        self->windows.erase(self->windows.begin() + static_cast<ptrdiff_t>(i));
+                        self->hoverRow = -1;
+                        self->hoverClose = false;
+                        if (self->windows.size() < 2) {
+                            self->Hide();
+                            if (self->onDismiss) self->onDismiss();
+                        } else {
+                            self->ComputeLayout();
+                            self->Render(true);
+                        }
+                        return 0;
+                    }
+                    self->Hide();
+                    if (self->onDismiss) self->onDismiss();
+                    AppLauncher::FocusWindow(targetHwnd);
+                    return 0;
+                }
+                return 0;
+            }
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    void ShowAt(
+        D2DContext& d2d,
+        HINSTANCE hInst,
+        HWND owner,
+        bool dark,
+        const std::wstring& title,
+        const std::vector<AppWindowInfo>& wins,
+        POINT anchorScreenPt) {
+        if (wins.size() < 2) {
+            Hide();
+            return;
+        }
+        ctx = &d2d;
+        hInstance = hInst;
+        isDark = dark;
+        appName = title;
+        windows = wins;
+        hoverRow = -1;
+        hoverClose = false;
+        hoverNewBtn = false;
+        ComputeLayout();
+
+        HMONITOR mon = MonitorFromPoint(anchorScreenPt, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) {
+            mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        }
+        const UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+        const int pxW = static_cast<int>(std::ceil(winW * scale));
+        const int pxH = static_cast<int>(std::ceil(winH * scale));
+        const int shPad = static_cast<int>(std::round(kShadowPad * scale));
+        const int margin = static_cast<int>(std::round(8.0f * scale));
+
+        int x = anchorScreenPt.x - pxW / 2;
+        x = std::clamp(x, static_cast<int>(mi.rcMonitor.left) + margin - shPad,
+                       (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - pxW - margin + shPad));
+        const int y = anchorScreenPt.y - pxH + shPad;
+        arrowX = static_cast<float>(anchorScreenPt.x - x) / scale;
+
+        if (!created) {
+            if (FAILED(surface.Create(
+                    d2d, hInst,
+                    L"DeskGridNativeV2_WindowSwitcher",
+                    L"DeskGridWindowSwitcher",
+                    x, y, pxW, pxH,
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    &WindowSwitcherPopup::WndProc,
+                    this))) {
+                return;
+            }
+            created = true;
+        } else {
+            surface.SetBounds(x, y, pxW, pxH);
+        }
+        surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+        Render(true);
+        if (!visible) {
+            surface.Show(SW_SHOWNOACTIVATE);
+            SetWindowPos(surface.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            visible = true;
+        }
+    }
+
+    void Hide() {
+        if (!visible || !created) return;
+        ShowWindow(surface.Handle(), SW_HIDE);
+        visible = false;
+        mouseInside = false;
+        trackingLeave = false;
+        hoverRow = -1;
+        hoverClose = false;
+        hoverNewBtn = false;
+    }
+
+    bool ContainsScreenPoint(POINT pt) const {
+        if (!visible || !created || !surface.Handle()) return false;
+        RECT wr{};
+        if (!GetWindowRect(surface.Handle(), &wr)) return false;
+        return PtInRect(&wr, pt) != FALSE;
+    }
+};
+
 DockWindow::DockWindow(D2DContext& ctx)
     : ctx_(ctx) {}
 
@@ -1207,9 +1712,15 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
 
 void DockWindow::Destroy() {
     animRunning_ = false;
+    HideWindowSwitcher();
+    if (windowSwitcher_) {
+        windowSwitcher_->Destroy();
+        windowSwitcher_.reset();
+    }
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerPoll);
         KillTimer(surface_.Handle(), kTimerFgCheck);
+        KillTimer(surface_.Handle(), kTimerSwitcher);
         if (dropTarget_) {
             RevokeDragDrop(surface_.Handle());
             static_cast<DockDropTarget*>(dropTarget_)->Detach();
@@ -1906,6 +2417,9 @@ void DockWindow::StepFrame(double dtSeconds) {
         prevMouse.has_value() != mouseDipX_.has_value() || draggingSlot_) {
         visualChanged = true;
     }
+    if (hoveredIndex_ != prevHover) {
+        UpdateWindowSwitcherForHover();
+    }
 
     if (visualChanged && surfaceShown_) {
         const auto rt0 = std::chrono::steady_clock::now();
@@ -1973,6 +2487,7 @@ void DockWindow::OnForegroundCheckTick() {
     if (shouldHideDock != hiddenByFullscreen_) {
         hiddenByFullscreen_ = shouldHideDock;
         if (hiddenByFullscreen_) {
+            HideWindowSwitcher();
             mouseDipX_.reset();
             hoveredIndex_ = -1;
             forceRedraw_ = true;
@@ -2032,13 +2547,35 @@ void DockWindow::OnPollTick() {
             auto it = runningMap_.find(id);
             if (it == runningMap_.end() ||
                 it->second.status != entry.status ||
-                it->second.isForeground != entry.isForeground) {
+                it->second.isForeground != entry.isForeground ||
+                it->second.windows.size() != entry.windows.size()) {
                 dirty = true;
                 break;
             }
+            for (size_t wi = 0; wi < entry.windows.size(); ++wi) {
+                if (it->second.windows[wi].hwnd != entry.windows[wi].hwnd ||
+                    it->second.windows[wi].title != entry.windows[wi].title ||
+                    it->second.windows[wi].minimized != entry.windows[wi].minimized ||
+                    it->second.windows[wi].isForeground != entry.windows[wi].isForeground) {
+                    dirty = true;
+                    break;
+                }
+            }
+            if (dirty) break;
         }
     }
     runningMap_ = std::move(nextMap);
+
+    if (windowSwitcher_ && windowSwitcher_->visible &&
+        switcherSlotIndex_ >= 0 && switcherSlotIndex_ < static_cast<int>(slots_.size())) {
+        const auto& sl = slots_[static_cast<size_t>(switcherSlotIndex_)];
+        auto it = runningMap_.find(sl.id);
+        if (it == runningMap_.end() || it->second.windows.size() < 2) {
+            HideWindowSwitcher();
+        } else if (dirty) {
+            UpdateWindowSwitcherForHover();
+        }
+    }
 
     // Strictly forbid any desktop file/icon from overlapping the Dock shelf zone.
     if (!hiddenByFullscreen_) {
@@ -2085,6 +2622,7 @@ void DockWindow::OnMouseMove(int px, int py) {
 
     if (pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
+            HideWindowSwitcher();
             draggingSlot_ = true;
             dragSlotIndex_ = pressSlotIndex_;
             dragCursorDipX_ = curDipX - grabOffsetDipX_;
@@ -2197,6 +2735,108 @@ void DockWindow::OnMouseLeave() {
     mouseDipX_.reset();
     hoveredIndex_ = -1;
     animRunning_ = true;
+    if (windowSwitcher_ && windowSwitcher_->visible && surface_.Handle()) {
+        switcherHideDeadline_ = GetTickCount64() + 180;
+        SetTimer(surface_.Handle(), kTimerSwitcher, 40, nullptr);
+    }
+}
+
+void DockWindow::HideWindowSwitcher() {
+    if (surface_.Handle()) KillTimer(surface_.Handle(), kTimerSwitcher);
+    switcherHideDeadline_ = 0;
+    switcherSlotIndex_ = -1;
+    if (windowSwitcher_) windowSwitcher_->Hide();
+}
+
+void DockWindow::UpdateWindowSwitcherForHover() {
+    if (draggingSlot_ || hiddenByFullscreen_ || !surface_.Handle()) {
+        HideWindowSwitcher();
+        return;
+    }
+    if (hoveredIndex_ < 0 || hoveredIndex_ >= static_cast<int>(slots_.size())) {
+        if (windowSwitcher_ && windowSwitcher_->visible) {
+            switcherHideDeadline_ = GetTickCount64() + 180;
+            SetTimer(surface_.Handle(), kTimerSwitcher, 40, nullptr);
+        }
+        return;
+    }
+
+    const auto& slot = slots_[static_cast<size_t>(hoveredIndex_)];
+    if (slot.isTrash) {
+        HideWindowSwitcher();
+        return;
+    }
+    auto it = runningMap_.find(slot.id);
+    if (it == runningMap_.end() || it->second.windows.size() < 2) {
+        HideWindowSwitcher();
+        return;
+    }
+
+    if (!windowSwitcher_) {
+        windowSwitcher_ = std::make_unique<WindowSwitcherPopup>();
+        windowSwitcher_->onMouseEnter = [this]() {
+            switcherHideDeadline_ = 0;
+            if (surface_.Handle()) KillTimer(surface_.Handle(), kTimerSwitcher);
+        };
+        windowSwitcher_->onMouseLeave = [this]() {
+            switcherHideDeadline_ = GetTickCount64() + 180;
+            if (surface_.Handle()) SetTimer(surface_.Handle(), kTimerSwitcher, 40, nullptr);
+        };
+        windowSwitcher_->onDismiss = [this]() {
+            switcherHideDeadline_ = 0;
+            switcherSlotIndex_ = -1;
+            if (surface_.Handle()) KillTimer(surface_.Handle(), kTimerSwitcher);
+        };
+    }
+
+    const int targetSlot = hoveredIndex_;
+    const DockItemTarget targetCopy = slot.target;
+    windowSwitcher_->onNewWindow = [targetCopy]() {
+        AppLauncher::LaunchNewInstance(targetCopy);
+    };
+
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    const double winDipH = static_cast<double>(surface_.Height()) / scale;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> sizes;
+    sizes.reserve(slots_.size());
+    for (const auto& s : slots_) sizes.push_back(s.currentSize);
+    const auto centers = magnify::CentersFromSizes(sizes, winDipW * 0.5, divs);
+
+    const double slotCxDip = centers[static_cast<size_t>(targetSlot)];
+    const double shelfBottomDip = winDipH - dockBottomOffset_ - kShadowBottom;
+    const double iconBaselineDip = shelfBottomDip - kShelfPadV - kDotReserve;
+    const double maxIconTopDip = iconBaselineDip - fittedBaseSize_ * fittedMaxScale_;
+    const double anchorDipY = maxIconTopDip - 12.0;
+
+    POINT anchorPt{
+        static_cast<LONG>(std::round(slotCxDip * scale)),
+        static_cast<LONG>(std::round(anchorDipY * scale))
+    };
+    ClientToScreen(surface_.Handle(), &anchorPt);
+
+    switcherHideDeadline_ = 0;
+    KillTimer(surface_.Handle(), kTimerSwitcher);
+    switcherSlotIndex_ = targetSlot;
+    windowSwitcher_->ShowAt(ctx_, hInstance_, surface_.Handle(), isDark_,
+                            slot.displayName, it->second.windows, anchorPt);
+}
+
+void DockWindow::OnMiddleButtonUp(int px, int py) {
+    HideWindowSwitcher();
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double dipX = static_cast<double>(px) / scale;
+    const double dipY = static_cast<double>(py) / scale;
+    const int idx = HitTestSlot(dipX, dipY);
+    if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
+    auto& slot = slots_[static_cast<size_t>(idx)];
+    if (slot.isTrash) return;
+    slot.bounceVel = -7.5;
+    animRunning_ = true;
+    forceRedraw_ = true;
+    AppLauncher::LaunchNewInstance(slot.target);
 }
 
 void DockWindow::OnLeftButtonDown(int px, int py) {
@@ -2285,6 +2925,7 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     if (idx < 0 || idx >= static_cast<int>(slots_.size()) || idx != pressedIdx) return;
 
     auto& slot = slots_[static_cast<size_t>(idx)];
+    HideWindowSwitcher();
     // Subtle launch bounce feedback.
     slot.bounceVel = -7.5;
     animRunning_ = true;
@@ -2295,10 +2936,26 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        AppLauncher::LaunchNewInstance(slot.target);
+        return;
+    }
+
     const RunningEntry* running = nullptr;
     auto it = runningMap_.find(slot.id);
     if (it != runningMap_.end()) {
         running = &it->second;
+    }
+    if (running && running->windows.size() >= 2) {
+        size_t nextIdx = 0;
+        for (size_t i = 0; i < running->windows.size(); ++i) {
+            if (running->windows[i].isForeground && !running->windows[i].minimized) {
+                nextIdx = (i + 1) % running->windows.size();
+                break;
+            }
+        }
+        AppLauncher::FocusWindow(running->windows[nextIdx].hwnd);
+        return;
     }
     // If app is closed to tray (no visible window), wake directly from tray icon first!
     if (running && running->hwnd == nullptr && running->status == RunningStatus::Minimized) {
@@ -2359,10 +3016,12 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         return;
     }
 
+    HideWindowSwitcher();
     const std::string slotId = slots_[static_cast<size_t>(idx)].id;
     const std::wstring slotName = slots_[static_cast<size_t>(idx)].displayName;
     const DockItemTarget slotTarget = slots_[static_cast<size_t>(idx)].target;
     const bool isExplorer = (slotId == "explorer");
+    const bool canNewWindow = (!isExplorer && runningMap_.find(slotId) != runningMap_.end());
 
     POINT screenPt{px, py};
     ClientToScreen(surface_.Handle(), &screenPt);
@@ -2370,11 +3029,14 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     pressSlotIndex_ = -1;
     const int act = ShowDockItemGlassMenu(
         ctx_, hInstance_, surface_.Handle(), screenPt, isDark_,
+        canNewWindow,
         /*canOpenLocation=*/!isExplorer,
         /*canRemove=*/!isExplorer);
     pressSlotIndex_ = -1;
 
-    if (act == kDockActOpenLoc) {
+    if (act == kDockActNewWin) {
+        AppLauncher::LaunchNewInstance(slotTarget);
+    } else if (act == kDockActOpenLoc) {
         AppLauncher::OpenFileLocation(slotTarget);
     } else if (act == kDockActRename) {
         std::wstring newName;
@@ -2572,6 +3234,9 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_DROPFILES:
             OnDropFiles(reinterpret_cast<HDROP>(wParam));
             return 0;
+        case WM_MBUTTONUP:
+            OnMiddleButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
         case WM_RBUTTONUP:
             OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
@@ -2580,6 +3245,21 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 OnPollTick();
             } else if (wParam == kTimerFgCheck) {
                 OnForegroundCheckTick();
+            } else if (wParam == kTimerSwitcher) {
+                if (switcherHideDeadline_ > 0 && GetTickCount64() >= switcherHideDeadline_) {
+                    POINT curPt{};
+                    GetCursorPos(&curPt);
+                    double dipX = 0.0;
+                    double dipY = 0.0;
+                    const bool onSwitcher = (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt));
+                    const bool onDock = IsCursorInActiveDockRect(dipX, dipY);
+                    if (!onSwitcher && !onDock) {
+                        HideWindowSwitcher();
+                    } else if (onSwitcher) {
+                        switcherHideDeadline_ = 0;
+                        KillTimer(hwnd, kTimerSwitcher);
+                    }
+                }
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -2605,8 +3285,10 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_DESTROY:
             animRunning_ = false;
+            HideWindowSwitcher();
             KillTimer(hwnd, kTimerPoll);
             KillTimer(hwnd, kTimerFgCheck);
+            KillTimer(hwnd, kTimerSwitcher);
             if (dropTarget_) {
                 RevokeDragDrop(hwnd);
                 static_cast<DockDropTarget*>(dropTarget_)->Detach();
@@ -3108,7 +3790,8 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         drawOneSlot(di, static_cast<float>(dragCursorDipX_), static_cast<float>(slots_[di].liftOffset), true);
     }
 
-    if (!draggingSlot_ && !tipText.empty()) {
+    const bool switcherShowingForHover = (windowSwitcher_ && windowSwitcher_->visible && switcherSlotIndex_ == hoveredIndex_);
+    if (!draggingSlot_ && !tipText.empty() && !switcherShowingForHover) {
         DrawTooltip(rt, tipText, tipX, tipAnchorTop, winW);
     }
 
