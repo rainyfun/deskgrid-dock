@@ -15,6 +15,7 @@
 #include <mmdeviceapi.h>
 #include <powrprof.h>
 #include <shellapi.h>
+#include <wlanapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <functional>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "sys/app_launcher.h"
@@ -239,6 +241,101 @@ bool SameGuid(const GUID& a, const GUID& b) {
     return std::memcmp(&a, &b, sizeof(GUID)) == 0;
 }
 
+std::wstring XmlEscape(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + 8);
+    for (wchar_t ch : in) {
+        switch (ch) {
+            case L'&':  out += L"&amp;"; break;
+            case L'<':  out += L"&lt;"; break;
+            case L'>':  out += L"&gt;"; break;
+            case L'"':  out += L"&quot;"; break;
+            case L'\'': out += L"&apos;"; break;
+            default:    out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::wstring Utf8BytesToWide(const UCHAR* data, ULONG len) {
+    if (!data || len == 0) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), nullptr, 0);
+    if (needed > 0) {
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), out.data(), needed);
+        return out;
+    }
+    // Fallback to ACP if SSID bytes are non-UTF8.
+    const int acp = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), nullptr, 0);
+    if (acp > 0) {
+        std::wstring out(static_cast<size_t>(acp), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), out.data(), acp);
+        return out;
+    }
+    return {};
+}
+
+std::wstring BuildWlanProfileXml(const WifiNetworkEntry& net, const std::wstring& password) {
+    const std::wstring ssidEsc = XmlEscape(net.ssid);
+    const std::wstring passEsc = XmlEscape(password);
+
+    const bool isOpen = (!net.secured || net.authAlgo == DOT11_AUTH_ALGO_80211_OPEN);
+    if (isOpen) {
+        return L"<?xml version=\"1.0\"?>"
+               L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+               L"<name>" + ssidEsc + L"</name>"
+               L"<SSIDConfig><SSID><name>" + ssidEsc + L"</name></SSID></SSIDConfig>"
+               L"<connectionType>ESS</connectionType>"
+               L"<connectionMode>auto</connectionMode>"
+               L"<MSM><security><authEncryption>"
+               L"<authentication>open</authentication>"
+               L"<encryption>none</encryption>"
+               L"<useOneX>false</useOneX>"
+               L"</authEncryption></security></MSM></WLANProfile>";
+    }
+
+    std::wstring authStr = L"WPA2PSK";
+    if (net.authAlgo == DOT11_AUTH_ALGO_WPA3_SAE) authStr = L"WPA3SAE";
+    else if (net.authAlgo == DOT11_AUTH_ALGO_WPA_PSK) authStr = L"WPAPSK";
+
+    std::wstring encStr = (net.cipherAlgo == DOT11_CIPHER_ALGO_TKIP) ? L"TKIP" : L"AES";
+
+    return L"<?xml version=\"1.0\"?>"
+           L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+           L"<name>" + ssidEsc + L"</name>"
+           L"<SSIDConfig><SSID><name>" + ssidEsc + L"</name></SSID></SSIDConfig>"
+           L"<connectionType>ESS</connectionType>"
+           L"<connectionMode>auto</connectionMode>"
+           L"<MSM><security><authEncryption>"
+           L"<authentication>" + authStr + L"</authentication>"
+           L"<encryption>" + encStr + L"</encryption>"
+           L"<useOneX>false</useOneX>"
+           L"</authEncryption><sharedKey>"
+           L"<keyType>passPhrase</keyType>"
+           L"<protected>false</protected>"
+           L"<keyMaterial>" + passEsc + L"</keyMaterial>"
+           L"</sharedKey></security></MSM></WLANProfile>";
+}
+
+bool OpenFirstWlanInterface(HANDLE& hClientOut, GUID& guidOut, std::wstring* descOut = nullptr) {
+    hClientOut = nullptr;
+    DWORD negotiated = 0;
+    if (WlanOpenHandle(2, nullptr, &negotiated, &hClientOut) != ERROR_SUCCESS || !hClientOut) {
+        return false;
+    }
+    PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
+    if (WlanEnumInterfaces(hClientOut, nullptr, &pIfList) != ERROR_SUCCESS || !pIfList || pIfList->dwNumberOfItems == 0) {
+        if (pIfList) WlanFreeMemory(pIfList);
+        WlanCloseHandle(hClientOut, nullptr);
+        hClientOut = nullptr;
+        return false;
+    }
+    guidOut = pIfList->InterfaceInfo[0].InterfaceGuid;
+    if (descOut) *descOut = pIfList->InterfaceInfo[0].strInterfaceDescription;
+    WlanFreeMemory(pIfList);
+    return true;
+}
+
 } // namespace
 
 SystemStatus& SystemStatus::Instance() {
@@ -367,6 +464,8 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
     }
 
     NetworkState out{};
+
+    // 1. Inspect Ethernet & Wi-Fi IPv4 adapters via GetAdaptersAddresses (zero child process).
     ULONG bufLen = 16384;
     std::vector<BYTE> buf(bufLen);
     DWORD ret = GetAdaptersAddresses(
@@ -406,12 +505,18 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
                 }
                 if (!ipv4.empty() && ipv4.rfind(L"169.254.", 0) != 0) {
                     const bool isWifi = (addr->IfType == IF_TYPE_IEEE80211);
-                    if (!out.connected || (out.type != "ethernet" && !isWifi)) {
-                        out.connected = true;
-                        out.type = isWifi ? "wifi" : "ethernet";
-                        out.adapterName = addr->FriendlyName ? addr->FriendlyName : L"网络";
-                        out.ipv4 = ipv4;
-                        if (out.type == "ethernet") break;
+                    if (isWifi) {
+                        if (!out.wifiConnected) {
+                            out.wifiConnected = true;
+                            out.wifiAdapterName = addr->FriendlyName ? addr->FriendlyName : L"WLAN";
+                            out.wifiIpv4 = ipv4;
+                        }
+                    } else {
+                        if (!out.ethernetConnected) {
+                            out.ethernetConnected = true;
+                            out.ethernetAdapter = addr->FriendlyName ? addr->FriendlyName : L"以太网";
+                            out.ethernetIpv4 = ipv4;
+                        }
                     }
                 }
             }
@@ -419,9 +524,245 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
         }
     }
 
+    // 2. Dynamically detect real Wi-Fi hardware & radio state via Windows Native WLAN API.
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    std::wstring ifDesc;
+    if (OpenFirstWlanInterface(hWlan, ifGuid, &ifDesc)) {
+        out.hasWifiHardware = true;
+        out.wifiInterfaceGuid = ifGuid;
+        if (out.wifiAdapterName.empty()) out.wifiAdapterName = ifDesc;
+
+        // Query radio on/off state.
+        DWORD dataSize = 0;
+        PWLAN_RADIO_STATE pRadio = nullptr;
+        if (WlanQueryInterface(hWlan, &ifGuid, wlan_intf_opcode_radio_state, nullptr,
+                               &dataSize, reinterpret_cast<PVOID*>(&pRadio), nullptr) == ERROR_SUCCESS &&
+            pRadio) {
+            bool hwOn = true;
+            bool swOn = true;
+            if (pRadio->dwNumberOfPhys > 0) {
+                hwOn = (pRadio->PhyRadioState[0].dot11HardwareRadioState != dot11_radio_state_off);
+                swOn = (pRadio->PhyRadioState[0].dot11SoftwareRadioState != dot11_radio_state_off);
+            }
+            out.wifiRadioOn = hwOn && swOn;
+            WlanFreeMemory(pRadio);
+        }
+
+        // Query active SSID & signal if connected.
+        PWLAN_CONNECTION_ATTRIBUTES pConn = nullptr;
+        if (WlanQueryInterface(hWlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr,
+                               &dataSize, reinterpret_cast<PVOID*>(&pConn), nullptr) == ERROR_SUCCESS &&
+            pConn) {
+            if (pConn->isState == wlan_interface_state_connected) {
+                out.wifiConnected = true;
+                out.wifiSsid = Utf8BytesToWide(
+                    pConn->wlanAssociationAttributes.dot11Ssid.ucSSID,
+                    pConn->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
+                out.wifiSignal = static_cast<int>(pConn->wlanAssociationAttributes.wlanSignalQuality);
+            }
+            WlanFreeMemory(pConn);
+        }
+
+        WlanCloseHandle(hWlan, nullptr);
+    }
+
+    // 3. Populate primary summary fields (Ethernet preferred when both connected).
+    if (out.ethernetConnected) {
+        out.connected = true;
+        out.type = "ethernet";
+        out.adapterName = out.ethernetAdapter;
+        out.ipv4 = out.ethernetIpv4;
+    } else if (out.wifiConnected) {
+        out.connected = true;
+        out.type = "wifi";
+        out.adapterName = out.wifiSsid.empty() ? out.wifiAdapterName : out.wifiSsid;
+        out.ipv4 = out.wifiIpv4;
+    } else {
+        out.connected = false;
+        out.type = "offline";
+    }
+
     netCache_ = out;
     netCacheAt_ = now;
     return out;
+}
+
+std::vector<WifiNetworkEntry> SystemStatus::ListWifiNetworks(bool triggerScan) {
+    std::vector<WifiNetworkEntry> results;
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) {
+        return results;
+    }
+
+    if (triggerScan) {
+        WlanScan(hWlan, &ifGuid, nullptr, nullptr, nullptr);
+    }
+
+    PWLAN_AVAILABLE_NETWORK_LIST pList = nullptr;
+    const DWORD rc = WlanGetAvailableNetworkList(
+        hWlan,
+        &ifGuid,
+        WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+        nullptr,
+        &pList);
+
+    if (rc == ERROR_SUCCESS && pList) {
+        std::unordered_map<std::wstring, WifiNetworkEntry> dedup;
+        for (DWORD i = 0; i < pList->dwNumberOfItems; ++i) {
+            const WLAN_AVAILABLE_NETWORK& n = pList->Network[i];
+            if (n.dot11Ssid.uSSIDLength == 0) continue; // skip hidden blank SSIDs
+
+            WifiNetworkEntry entry;
+            entry.ssid = Utf8BytesToWide(n.dot11Ssid.ucSSID, n.dot11Ssid.uSSIDLength);
+            if (entry.ssid.empty()) continue;
+            entry.ssidUtf8 = AppLauncher::WideToUtf8(entry.ssid);
+            entry.profileName = n.strProfileName;
+            entry.signalQuality = std::clamp(static_cast<int>(n.wlanSignalQuality), 0, 100);
+            entry.secured = (n.bSecurityEnabled != FALSE);
+            entry.hasProfile = ((n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0);
+            entry.connected = ((n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0);
+            entry.authAlgo = static_cast<DWORD>(n.dot11DefaultAuthAlgorithm);
+            entry.cipherAlgo = static_cast<DWORD>(n.dot11DefaultCipherAlgorithm);
+
+            auto it = dedup.find(entry.ssid);
+            if (it == dedup.end()) {
+                dedup[entry.ssid] = std::move(entry);
+            } else {
+                auto& cur = it->second;
+                const bool replace =
+                    (entry.connected && !cur.connected) ||
+                    (entry.connected == cur.connected && entry.hasProfile && !cur.hasProfile) ||
+                    (entry.connected == cur.connected && entry.hasProfile == cur.hasProfile &&
+                     entry.signalQuality > cur.signalQuality);
+                if (replace) {
+                    cur = std::move(entry);
+                }
+            }
+        }
+        WlanFreeMemory(pList);
+
+        results.reserve(dedup.size());
+        for (auto& kv : dedup) {
+            results.push_back(std::move(kv.second));
+        }
+
+        std::sort(results.begin(), results.end(), [](const WifiNetworkEntry& a, const WifiNetworkEntry& b) {
+            if (a.connected != b.connected) return a.connected > b.connected;
+            if (a.hasProfile != b.hasProfile) return a.hasProfile > b.hasProfile;
+            if (a.signalQuality != b.signalQuality) return a.signalQuality > b.signalQuality;
+            return a.ssid < b.ssid;
+        });
+    }
+
+    WlanCloseHandle(hWlan, nullptr);
+    return results;
+}
+
+bool SystemStatus::SetWifiRadioEnabled(bool on) {
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) return false;
+
+    WLAN_PHY_RADIO_STATE state{};
+    state.dwPhyIndex = 0;
+    state.dot11SoftwareRadioState = on ? dot11_radio_state_on : dot11_radio_state_off;
+    const DWORD rc = WlanSetInterface(
+        hWlan,
+        &ifGuid,
+        wlan_intf_opcode_radio_state,
+        sizeof(state),
+        &state,
+        nullptr);
+    WlanCloseHandle(hWlan, nullptr);
+    netCacheAt_ = 0;
+    return (rc == ERROR_SUCCESS);
+}
+
+bool SystemStatus::ConnectWifiSavedOrOpen(const WifiNetworkEntry& net, std::wstring* errorOut) {
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) {
+        if (errorOut) *errorOut = L"未检测到 Wi-Fi 网卡";
+        return false;
+    }
+
+    std::wstring profileName = net.profileName;
+    if (!net.hasProfile) {
+        if (net.secured) {
+            WlanCloseHandle(hWlan, nullptr);
+            if (errorOut) *errorOut = L"需要密码";
+            return false;
+        }
+        const std::wstring xml = BuildWlanProfileXml(net, L"");
+        DWORD reason = 0;
+        const DWORD setRc = WlanSetProfile(hWlan, &ifGuid, 0, xml.c_str(), nullptr, TRUE, nullptr, &reason);
+        if (setRc != ERROR_SUCCESS) {
+            WlanCloseHandle(hWlan, nullptr);
+            if (errorOut) *errorOut = L"写入开放网络配置失败";
+            return false;
+        }
+        profileName = net.ssid;
+    }
+
+    WLAN_CONNECTION_PARAMETERS params{};
+    params.wlanConnectionMode = wlan_connection_mode_profile;
+    params.strProfile = profileName.c_str();
+    params.dot11BssType = dot11_BSS_type_infrastructure;
+
+    const DWORD rc = WlanConnect(hWlan, &ifGuid, &params, nullptr);
+    WlanCloseHandle(hWlan, nullptr);
+    netCacheAt_ = 0;
+    if (rc != ERROR_SUCCESS && errorOut) {
+        *errorOut = L"连接请求失败";
+    }
+    return (rc == ERROR_SUCCESS);
+}
+
+bool SystemStatus::ConnectWifiWithPassword(const WifiNetworkEntry& net, const std::wstring& password, std::wstring* errorOut) {
+    if (password.empty()) {
+        if (errorOut) *errorOut = L"密码不能为空";
+        return false;
+    }
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) {
+        if (errorOut) *errorOut = L"未检测到 Wi-Fi 网卡";
+        return false;
+    }
+
+    const std::wstring xml = BuildWlanProfileXml(net, password);
+    DWORD reason = 0;
+    const DWORD setRc = WlanSetProfile(hWlan, &ifGuid, 0, xml.c_str(), nullptr, TRUE, nullptr, &reason);
+    if (setRc != ERROR_SUCCESS) {
+        WlanCloseHandle(hWlan, nullptr);
+        if (errorOut) *errorOut = L"密码或加密配置无效";
+        return false;
+    }
+
+    WLAN_CONNECTION_PARAMETERS params{};
+    params.wlanConnectionMode = wlan_connection_mode_profile;
+    params.strProfile = net.ssid.c_str();
+    params.dot11BssType = dot11_BSS_type_infrastructure;
+
+    const DWORD rc = WlanConnect(hWlan, &ifGuid, &params, nullptr);
+    WlanCloseHandle(hWlan, nullptr);
+    netCacheAt_ = 0;
+    if (rc != ERROR_SUCCESS && errorOut) {
+        *errorOut = L"连接请求失败";
+    }
+    return (rc == ERROR_SUCCESS);
+}
+
+bool SystemStatus::DisconnectWifi() {
+    HANDLE hWlan = nullptr;
+    GUID ifGuid{};
+    if (!OpenFirstWlanInterface(hWlan, ifGuid)) return false;
+    const DWORD rc = WlanDisconnect(hWlan, &ifGuid, nullptr);
+    WlanCloseHandle(hWlan, nullptr);
+    netCacheAt_ = 0;
+    return (rc == ERROR_SUCCESS);
 }
 
 ImeState SystemStatus::GetImeState(HWND externalFgHwnd) {

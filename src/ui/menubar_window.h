@@ -76,6 +76,7 @@ private:
         std::string id;
         D2D1_RECT_F rect{};
         int trayIndex = -1;
+        int wifiIndex = -1;
     };
 
     struct TrayVisual {
@@ -117,7 +118,10 @@ private:
     void DrawGlassPanel(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, float radius);
     void DrawBentoCard(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, float radius, bool active = false);
     void DrawCircleBadge(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
-    void DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color, bool connected);
+    void DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color, bool connected, int bars = 3);
+    void DrawLockGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color);
+    void DrawToggleSwitch(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool on);
+    bool PromptWifiPassword(const std::wstring& ssid, std::wstring& outPassword);
     void DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
     void DrawBatteryGlyph(ID2D1DCRenderTarget* rt, float x, float y, float w, float h, int pct, bool charging, D2D1_COLOR_F fg);
     void DrawVolumeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int vol, bool muted, D2D1_COLOR_F color);
@@ -141,6 +145,7 @@ private:
     bool trackingLeave_ = false;
     bool draggingVolume_ = false;
     bool wasOutsideDown_ = false;
+    bool modalOpen_ = false;
     ULONGLONG popupOpenedAt_ = 0;
 
     MenuBarPopup popup_ = MenuBarPopup::None;
@@ -155,6 +160,8 @@ private:
     NetworkState network_{};
     ImeState ime_{};
     std::vector<TrayVisual> trayItems_;
+    std::vector<WifiNetworkEntry> wifiNetworks_;
+    std::wstring wifiStatusText_;
     std::string lastSig_;
 
     std::vector<BarHitItem> barHits_;
@@ -173,9 +180,10 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIme_;
 
     static constexpr float kBarHeightDip = 30.0f;
-    static constexpr float kExpandedHeightDip = 392.0f;
+    static constexpr float kExpandedHeightDip = 456.0f;
     static constexpr UINT_PTR kTimerPoll = 10;
     static constexpr UINT_PTR kTimerOutside = 11;
+    static constexpr UINT_PTR kTimerWifiScan = 12;
 };
 
 } // namespace dg

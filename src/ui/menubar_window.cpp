@@ -387,10 +387,21 @@ void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
         RefreshSystemSnapshot(true);
     } else if (popup_ == MenuBarPopup::Volume || popup_ == MenuBarPopup::ControlCenter) {
         volume_ = SystemStatus::Instance().GetVolumeState(true);
+        if (popup_ == MenuBarPopup::ControlCenter) {
+            network_ = SystemStatus::Instance().GetNetworkState(true);
+        }
     } else if (popup_ == MenuBarPopup::Battery) {
         battery_ = SystemStatus::Instance().GetBatteryState();
     } else if (popup_ == MenuBarPopup::Network) {
         network_ = SystemStatus::Instance().GetNetworkState(true);
+        wifiStatusText_.clear();
+        if (network_.hasWifiHardware && network_.wifiRadioOn) {
+            wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(true);
+            wifiStatusText_ = L"正在扫描…";
+            SetTimer(surface_.Handle(), kTimerWifiScan, 1200, nullptr);
+        } else {
+            wifiNetworks_.clear();
+        }
     }
 
     UpdateWindowBounds();
@@ -405,6 +416,10 @@ void MenuBarWindow::ClosePopup() {
     popup_ = MenuBarPopup::None;
     draggingVolume_ = false;
     hoveredPopupId_.clear();
+    wifiStatusText_.clear();
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerWifiScan);
+    }
     StopOutsideClickWatch();
     UpdateWindowBounds();
     RenderFrame(!hiddenByFullscreen_);
@@ -429,7 +444,7 @@ void MenuBarWindow::OnOutsideClickTick() {
         StopOutsideClickWatch();
         return;
     }
-    if (draggingVolume_) return;
+    if (draggingVolume_ || modalOpen_) return;
 
     const bool down = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
                       ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
@@ -505,9 +520,27 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             break;
         }
         case MenuBarPopup::Network:
-            popW = 268.0f;
-            popH = 148.0f;
-            rightEdge = winW - 120.0f;
+            if (!network_.hasWifiHardware) {
+                popW = 268.0f;
+                popH = 148.0f;
+                rightEdge = winW - 120.0f;
+            } else {
+                popW = 304.0f;
+                const float ethH = network_.ethernetConnected ? 44.0f : 0.0f;
+                const float curWifiH = (network_.wifiRadioOn && network_.wifiConnected) ? 54.0f : 0.0f;
+                int nearbyCount = 0;
+                if (network_.wifiRadioOn) {
+                    for (const auto& wn : wifiNetworks_) {
+                        if (!wn.connected) ++nearbyCount;
+                    }
+                }
+                const int visNearby = (std::min)(6, nearbyCount);
+                const float listH = network_.wifiRadioOn
+                    ? (28.0f + (visNearby > 0 ? static_cast<float>(visNearby) * 34.0f : 32.0f))
+                    : 38.0f;
+                popH = 44.0f + ethH + curWifiH + listH + 46.0f;
+                rightEdge = winW - 120.0f;
+            }
             break;
         case MenuBarPopup::Battery:
             popW = 276.0f;
@@ -669,12 +702,63 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
         return;
     }
 
+    if (hit.wifiIndex >= 0 && hit.wifiIndex < static_cast<int>(wifiNetworks_.size())) {
+        const WifiNetworkEntry target = wifiNetworks_[static_cast<size_t>(hit.wifiIndex)];
+        if (target.connected) return;
+        std::wstring err;
+        if (target.hasProfile || !target.secured) {
+            wifiStatusText_ = ss.ConnectWifiSavedOrOpen(target, &err) ? L"正在连接…" : (err.empty() ? L"连接失败" : err);
+            RenderFrame(true);
+            SetTimer(surface_.Handle(), kTimerWifiScan, 1800, nullptr);
+        } else {
+            std::wstring password;
+            const bool confirmed = PromptWifiPassword(target.ssid, password);
+            if (confirmed) {
+                wifiStatusText_ = ss.ConnectWifiWithPassword(target, password, &err)
+                    ? L"正在连接…"
+                    : (err.empty() ? L"连接失败" : err);
+                RenderFrame(true);
+                SetTimer(surface_.Handle(), kTimerWifiScan, 2200, nullptr);
+            }
+        }
+        return;
+    }
+
     if (hit.id == "open-native-tray") {
         ClosePopup();
         ss.OpenNativeTrayOverflow();
     } else if (hit.id == "open-net-settings") {
         ClosePopup();
-        ss.OpenMsSettings(L"ms-settings:network");
+        ss.OpenMsSettings(network_.hasWifiHardware ? L"ms-settings:network-wifi" : L"ms-settings:network");
+    } else if (hit.id == "wifi-toggle") {
+        const bool nextOn = !network_.wifiRadioOn;
+        if (ss.SetWifiRadioEnabled(nextOn)) {
+            network_ = ss.GetNetworkState(true);
+            if (network_.wifiRadioOn) {
+                wifiNetworks_ = ss.ListWifiNetworks(true);
+                wifiStatusText_ = L"正在扫描…";
+                SetTimer(surface_.Handle(), kTimerWifiScan, 1500, nullptr);
+            } else {
+                wifiNetworks_.clear();
+                wifiStatusText_.clear();
+            }
+        } else {
+            wifiStatusText_ = L"请检查硬件开关";
+        }
+        RenderFrame(true);
+    } else if (hit.id == "wifi-rescan") {
+        if (network_.wifiRadioOn) {
+            wifiNetworks_ = ss.ListWifiNetworks(true);
+            wifiStatusText_ = L"正在扫描…";
+            SetTimer(surface_.Handle(), kTimerWifiScan, 1200, nullptr);
+            RenderFrame(true);
+        }
+    } else if (hit.id == "wifi-disconnect") {
+        ss.DisconnectWifi();
+        network_ = ss.GetNetworkState(true);
+        wifiNetworks_ = ss.ListWifiNetworks(false);
+        wifiStatusText_ = L"已断开连接";
+        RenderFrame(true);
     } else if (hit.id == "open-power-settings") {
         ClosePopup();
         ss.OpenMsSettings(L"ms-settings:powersleep");
@@ -745,6 +829,17 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_TIMER:
             if (wParam == kTimerPoll) OnPollTick();
             else if (wParam == kTimerOutside) OnOutsideClickTick();
+            else if (wParam == kTimerWifiScan) {
+                KillTimer(hwnd, kTimerWifiScan);
+                if (popup_ == MenuBarPopup::Network) {
+                    network_ = SystemStatus::Instance().GetNetworkState(true);
+                    if (network_.hasWifiHardware && network_.wifiRadioOn) {
+                        wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(false);
+                    }
+                    wifiStatusText_.clear();
+                    RenderFrame(true);
+                }
+            }
             return 0;
         case WM_DISPLAYCHANGE:
             UpdateWindowBounds();
@@ -757,6 +852,7 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_DESTROY:
             StopOutsideClickWatch();
             KillTimer(hwnd, kTimerPoll);
+            KillTimer(hwnd, kTimerWifiScan);
             UnregisterTopAppBar();
             return 0;
         default:
@@ -836,13 +932,17 @@ void MenuBarWindow::DrawCircleBadge(ID2D1DCRenderTarget* rt, float cx, float cy,
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush_.Get());
 }
 
-void MenuBarWindow::DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color, bool connected) {
-    brush_->SetColor(connected ? color : D2D1::ColorF(color.r, color.g, color.b, 0.38f));
-    const float by = cy + size * 0.30f;
+void MenuBarWindow::DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color, bool connected, int bars) {
+    const float by = cy + size * 0.32f;
+    const D2D1_COLOR_F dim(color.r, color.g, color.b, 0.25f);
+    brush_->SetColor(connected && bars >= 1 ? color : dim);
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, by), size * 0.10f, size * 0.10f), brush_.Get());
 
     const float radii[] = {size * 0.30f, size * 0.50f, size * 0.70f};
-    for (float r : radii) {
+    for (int i = 0; i < 3; ++i) {
+        const float r = radii[i];
+        const bool lit = connected && (i + 1 <= bars);
+        brush_->SetColor(lit ? color : dim);
         ComPtr<ID2D1PathGeometry> geo;
         if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&geo))) {
             ComPtr<ID2D1GeometrySink> sink;
@@ -867,6 +967,186 @@ void MenuBarWindow::DrawWifiGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, f
                      D2D1::Point2F(cx + size * 0.36f, cy + size * 0.36f),
                      brush_.Get(), 1.4f);
     }
+}
+
+void MenuBarWindow::DrawLockGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    // Shackle arch
+    ComPtr<ID2D1PathGeometry> shackle;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&shackle))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(shackle->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 2.6f, cy - 0.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx - 2.6f, cy - 3.0f));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(cx + 2.6f, cy - 3.0f),
+                D2D1::SizeF(2.6f, 2.6f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(cx + 2.6f, cy - 0.5f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+        }
+        rt->DrawGeometry(shackle.Get(), brush_.Get(), 1.15f);
+    }
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - 4.0f, cy - 0.8f, cx + 4.0f, cy + 4.6f), 1.4f, 1.4f),
+        brush_.Get());
+}
+
+void MenuBarWindow::DrawToggleSwitch(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool on) {
+    const float h = rect.bottom - rect.top;
+    const float r = h * 0.5f;
+    brush_->SetColor(on ? Rgba(0, 122, 255, 1.0f)
+                        : (isDark_ ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.16f)));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rect, r, r), brush_.Get());
+
+    const float knobR = r - 2.0f;
+    const float knobX = on ? (rect.right - r) : (rect.left + r);
+    const float knobY = (rect.top + rect.bottom) * 0.5f;
+    brush_->SetColor(Rgba(0, 0, 0, 0.16f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY + 0.8f), knobR, knobR), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 1.0f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY), knobR, knobR), brush_.Get());
+}
+
+namespace {
+
+struct PasswordDlgState {
+    HWND hwnd = nullptr;
+    HWND edit = nullptr;
+    std::wstring password;
+    bool accepted = false;
+    bool done = false;
+};
+
+LRESULT CALLBACK PasswordDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PasswordDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<PasswordDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        st->hwnd = hwnd;
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_COMMAND: {
+            const WORD id = LOWORD(wParam);
+            if (id == IDOK) {
+                wchar_t buf[256]{};
+                GetWindowTextW(st->edit, buf, static_cast<int>(std::size(buf)));
+                st->password = buf;
+                st->accepted = !st->password.empty();
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->accepted = false;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            st->accepted = false;
+            st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+bool MenuBarWindow::PromptWifiPassword(const std::wstring& ssid, std::wstring& outPassword) {
+    modalOpen_ = true;
+
+    const wchar_t* cls = L"DeskGridNativeV2_WifiPasswordDlg";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &PasswordDlgProc;
+    wc.hInstance = hInstance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.lpszClassName = cls;
+    RegisterClassExW(&wc);
+
+    const int w = 360;
+    const int h = 166;
+    const int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    const int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+
+    PasswordDlgState st;
+    HWND dlg = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        cls,
+        L"加入 Wi-Fi 网络",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, w, h,
+        nullptr, nullptr, hInstance_, &st);
+    if (!dlg) {
+        modalOpen_ = false;
+        return false;
+    }
+
+    HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+    const std::wstring prompt = L"请输入 \"" + ssid + L"\" 的 Wi-Fi 密码：";
+    HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(),
+                               WS_CHILD | WS_VISIBLE | SS_LEFT,
+                               20, 18, w - 48, 24, dlg, nullptr, hInstance_, nullptr);
+    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                              20, 48, w - 56, 28, dlg, reinterpret_cast<HMENU>(1001), hInstance_, nullptr);
+    HWND btnOk = CreateWindowExW(0, L"BUTTON", L"连接",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 w - 208, 88, 84, 30, dlg, reinterpret_cast<HMENU>(IDOK), hInstance_, nullptr);
+    HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     w - 114, 88, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hInstance_, nullptr);
+
+    if (font) {
+        SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    SetFocus(st.edit);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_RETURN) {
+                SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+                continue;
+            }
+            if (msg.wParam == VK_ESCAPE) {
+                SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (font) DeleteObject(font);
+    modalOpen_ = false;
+    if (st.accepted) {
+        outPassword = std::move(st.password);
+        return true;
+    }
+    return false;
 }
 
 void MenuBarWindow::DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
@@ -1091,10 +1371,18 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         DrawBentoCard(rt, leftCard, 14.0f);
 
         const bool tbHidden = callbacks_.getTaskbarHidden ? callbacks_.getTaskbarHidden() : false;
+        std::wstring netSub = L"未连接";
+        if (network_.wifiConnected && !network_.wifiSsid.empty()) {
+            netSub = network_.wifiSsid;
+        } else if (network_.ethernetConnected) {
+            netSub = network_.hasWifiHardware ? L"以太网 · Wi-Fi 可用" : L"以太网已连接";
+        } else if (network_.hasWifiHardware && network_.wifiRadioOn) {
+            netSub = L"Wi-Fi 已开启";
+        }
         struct RowInfo { const char* id; std::wstring title; std::wstring sub; bool on; D2D1_COLOR_F col; int kind; };
         const RowInfo rows[3] = {
-            {"cc-network", L"网络", network_.connected ? (network_.type == "wifi" ? L"Wi-Fi 已连接" : L"以太网已连接") : L"未连接",
-             network_.connected, appleBlue, 0},
+            {"cc-network", L"网络", netSub,
+             network_.connected || network_.wifiRadioOn, appleBlue, 0},
             {"cc-taskbar", L"原生任务栏", tbHidden ? L"已强制隐藏" : L"已正常显示",
              tbHidden, appleBlue, 1},
             {"cc-theme", L"外观模式", isDark_ ? L"深色毛玻璃" : L"浅色毛玻璃",
@@ -1296,32 +1584,157 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
     if (popup_ == MenuBarPopup::Network) {
         const float pad = 14.0f;
-        const float cx = pr.left + pad + 16.0f;
-        const float cy = pr.top + 38.0f;
-        DrawCircleBadge(rt, cx, cy, 16.0f, network_.connected ? appleBlue : offBadge);
-        if (network_.type == "ethernet") DrawEthernetGlyph(rt, cx, cy, 15.0f, D2D1::ColorF(1, 1, 1, 1));
-        else DrawWifiGlyph(rt, cx, cy, 15.0f, D2D1::ColorF(1, 1, 1, 1), network_.connected);
 
-        drawText(network_.connected ? (network_.type == "wifi" ? L"Wi-Fi 已连接" : L"以太网已连接") : L"网络未连接",
-                 fontTitle_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 18.0f, pr.right - pad, pr.top + 40.0f), fg);
-        drawText(network_.adapterName.empty() ? L"无活跃网络适配器" : network_.adapterName,
-                 fontSub_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 38.0f, pr.right - pad, pr.top + 56.0f), muted);
+        // Desktop PC without Wi-Fi hardware: keep clean compact Ethernet card.
+        if (!network_.hasWifiHardware) {
+            const float cx = pr.left + pad + 16.0f;
+            const float cy = pr.top + 38.0f;
+            DrawCircleBadge(rt, cx, cy, 16.0f, network_.connected ? appleBlue : offBadge);
+            DrawEthernetGlyph(rt, cx, cy, 15.0f, D2D1::ColorF(1, 1, 1, 1));
 
-        const D2D1_RECT_F ipCard = D2D1::RectF(pr.left + pad, pr.top + 66.0f, pr.right - pad, pr.top + 96.0f);
-        DrawBentoCard(rt, ipCard, 9.0f);
-        drawText(L"IPv4 地址", fontSub_.Get(), D2D1::RectF(ipCard.left + 10.0f, ipCard.top, ipCard.left + 90.0f, ipCard.bottom), muted);
-        drawText(network_.ipv4.empty() ? L"—" : network_.ipv4, fontBody_.Get(),
-                 D2D1::RectF(ipCard.left + 84.0f, ipCard.top, ipCard.right - 10.0f, ipCard.bottom), fg);
+            drawText(network_.connected ? L"以太网已连接" : L"网络未连接",
+                     fontTitle_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 18.0f, pr.right - pad, pr.top + 40.0f), fg);
+            drawText(network_.adapterName.empty() ? L"未检测到 Wi-Fi 网卡" : network_.adapterName,
+                     fontSub_.Get(), D2D1::RectF(pr.left + 58.0f, pr.top + 38.0f, pr.right - pad, pr.top + 56.0f), muted);
+
+            const D2D1_RECT_F ipCard = D2D1::RectF(pr.left + pad, pr.top + 66.0f, pr.right - pad, pr.top + 96.0f);
+            DrawBentoCard(rt, ipCard, 9.0f);
+            drawText(L"IPv4 地址", fontSub_.Get(), D2D1::RectF(ipCard.left + 10.0f, ipCard.top, ipCard.left + 90.0f, ipCard.bottom), muted);
+            drawText(network_.ipv4.empty() ? L"—" : network_.ipv4, fontBody_.Get(),
+                     D2D1::RectF(ipCard.left + 84.0f, ipCard.top, ipCard.right - 10.0f, ipCard.bottom), fg);
+
+            brush_->SetColor(sepCol);
+            rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.top + 106.0f), D2D1::Point2F(pr.right - pad, pr.top + 106.0f), brush_.Get(), 1.0f);
+            const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.top + 112.0f, pr.right - 8.0f, pr.bottom - 8.0f);
+            popupHits_.push_back({"open-net-settings", setRow, -1, -1});
+            if (hoveredPopupId_ == "open-net-settings") {
+                brush_->SetColor(hoverBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(setRow, 8.0f, 8.0f), brush_.Get());
+            }
+            drawText(L"网络设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
+            return;
+        }
+
+        // Laptop / PC WITH Wi-Fi hardware: full macOS Wi-Fi & Network panel!
+        float curY = pr.top + 10.0f;
+        drawText(L"Wi-Fi", fontTitle_.Get(), D2D1::RectF(pr.left + pad, curY, pr.left + 90.0f, curY + 26.0f), fg);
+
+        // Rescan pill button
+        if (network_.wifiRadioOn) {
+            const D2D1_RECT_F scanBtn = D2D1::RectF(pr.right - pad - 96.0f, curY + 2.0f, pr.right - pad - 50.0f, curY + 24.0f);
+            DrawBentoCard(rt, scanBtn, 7.0f, hoveredPopupId_ == "wifi-rescan");
+            popupHits_.push_back({"wifi-rescan", scanBtn, -1, -1});
+            drawText(L"刷新", fontSmallCenter_.Get(), scanBtn, fg);
+        }
+
+        // macOS capsule toggle switch
+        const D2D1_RECT_F swRect = D2D1::RectF(pr.right - pad - 42.0f, curY + 2.0f, pr.right - pad, curY + 24.0f);
+        DrawToggleSwitch(rt, swRect, network_.wifiRadioOn);
+        popupHits_.push_back({"wifi-toggle", swRect, -1, -1});
+        curY += 34.0f;
+
+        // Compact Ethernet status strip (when cable is plugged in alongside Wi-Fi!)
+        if (network_.ethernetConnected) {
+            const D2D1_RECT_F ethCard = D2D1::RectF(pr.left + pad, curY, pr.right - pad, curY + 36.0f);
+            DrawBentoCard(rt, ethCard, 10.0f, false);
+            DrawCircleBadge(rt, ethCard.left + 19.0f, (ethCard.top + ethCard.bottom) * 0.5f, 11.0f, Rgba(52, 199, 89, 1.0f));
+            DrawEthernetGlyph(rt, ethCard.left + 19.0f, (ethCard.top + ethCard.bottom) * 0.5f, 11.0f, D2D1::ColorF(1, 1, 1, 1));
+            drawText(L"以太网已连接", fontBody_.Get(),
+                     D2D1::RectF(ethCard.left + 38.0f, ethCard.top, ethCard.left + 138.0f, ethCard.bottom), fg);
+            if (fontSub_ && !network_.ethernetIpv4.empty()) {
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                drawText(network_.ethernetIpv4, fontSub_.Get(),
+                         D2D1::RectF(ethCard.left + 130.0f, ethCard.top, ethCard.right - 10.0f, ethCard.bottom), muted);
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            curY += 44.0f;
+        }
+
+        // Connected Wi-Fi card
+        if (network_.wifiRadioOn && network_.wifiConnected) {
+            const D2D1_RECT_F curCard = D2D1::RectF(pr.left + pad, curY, pr.right - pad, curY + 46.0f);
+            DrawBentoCard(rt, curCard, 11.0f, true);
+            const int bars = network_.wifiSignal >= 66 ? 3 : (network_.wifiSignal >= 33 ? 2 : 1);
+            DrawCircleBadge(rt, curCard.left + 21.0f, (curCard.top + curCard.bottom) * 0.5f, 13.0f, appleBlue);
+            DrawWifiGlyph(rt, curCard.left + 21.0f, (curCard.top + curCard.bottom) * 0.5f, 12.0f, D2D1::ColorF(1, 1, 1, 1), true, bars);
+            drawText(network_.wifiSsid.empty() ? L"Wi-Fi" : network_.wifiSsid, fontBody_.Get(),
+                     D2D1::RectF(curCard.left + 42.0f, curCard.top + 5.0f, curCard.right - 64.0f, curCard.top + 25.0f), fg);
+            wchar_t sigTxt[32]{};
+            swprintf_s(sigTxt, L"已连接 · %d%%", network_.wifiSignal);
+            drawText(sigTxt, fontSub_.Get(),
+                     D2D1::RectF(curCard.left + 42.0f, curCard.top + 23.0f, curCard.right - 64.0f, curCard.bottom - 4.0f), muted);
+
+            const D2D1_RECT_F discBtn = D2D1::RectF(curCard.right - 56.0f, curCard.top + 11.0f, curCard.right - 8.0f, curCard.bottom - 11.0f);
+            DrawBentoCard(rt, discBtn, 7.0f, hoveredPopupId_ == "wifi-disconnect");
+            popupHits_.push_back({"wifi-disconnect", discBtn, -1, -1});
+            drawText(L"断开", fontSmallCenter_.Get(), discBtn, fg);
+            curY += 54.0f;
+        }
+
+        // Nearby Wi-Fi list
+        if (network_.wifiRadioOn) {
+            drawText(L"附近网络", fontSub_.Get(), D2D1::RectF(pr.left + pad, curY, pr.left + 120.0f, curY + 22.0f), muted);
+            if (!wifiStatusText_.empty() && fontSub_) {
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                drawText(wifiStatusText_, fontSub_.Get(), D2D1::RectF(pr.left + 120.0f, curY, pr.right - pad, curY + 22.0f), appleBlue);
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            curY += 24.0f;
+
+            int shown = 0;
+            for (int i = 0; i < static_cast<int>(wifiNetworks_.size()) && shown < 6; ++i) {
+                const auto& wn = wifiNetworks_[static_cast<size_t>(i)];
+                if (wn.connected) continue;
+
+                const D2D1_RECT_F row = D2D1::RectF(pr.left + 8.0f, curY, pr.right - 8.0f, curY + 32.0f);
+                const std::string hitId = "wifi-" + std::to_string(i);
+                popupHits_.push_back({hitId, row, -1, i});
+                if (hoveredPopupId_ == hitId) {
+                    brush_->SetColor(hoverBg);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(row, 8.0f, 8.0f), brush_.Get());
+                }
+
+                const int bars = wn.signalQuality >= 66 ? 3 : (wn.signalQuality >= 33 ? 2 : 1);
+                DrawCircleBadge(rt, row.left + 20.0f, (row.top + row.bottom) * 0.5f, 11.0f, offBadge);
+                DrawWifiGlyph(rt, row.left + 20.0f, (row.top + row.bottom) * 0.5f, 11.0f, fg, true, bars);
+
+                const float rightReserve = (wn.hasProfile ? 52.0f : 12.0f) + (wn.secured ? 18.0f : 0.0f);
+                drawText(wn.ssid, fontBody_.Get(),
+                         D2D1::RectF(row.left + 38.0f, row.top, row.right - rightReserve, row.bottom), fg);
+
+                if (wn.hasProfile && fontSub_) {
+                    fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    drawText(L"已保存", fontSub_.Get(),
+                             D2D1::RectF(row.right - 66.0f, row.top, row.right - (wn.secured ? 24.0f : 8.0f), row.bottom), muted);
+                    fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+                if (wn.secured) {
+                    DrawLockGlyph(rt, row.right - 14.0f, (row.top + row.bottom) * 0.5f, muted);
+                }
+
+                curY += 34.0f;
+                ++shown;
+            }
+            if (shown == 0) {
+                drawText(L"未发现其他 Wi-Fi 网络", fontSub_.Get(),
+                         D2D1::RectF(pr.left + pad, curY, pr.right - pad, curY + 26.0f), muted);
+                curY += 30.0f;
+            }
+        } else {
+            drawText(L"Wi-Fi 已关闭", fontSub_.Get(),
+                     D2D1::RectF(pr.left + pad, curY + 4.0f, pr.right - pad, curY + 30.0f), muted);
+            curY += 36.0f;
+        }
 
         brush_->SetColor(sepCol);
-        rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.top + 106.0f), D2D1::Point2F(pr.right - pad, pr.top + 106.0f), brush_.Get(), 1.0f);
-        const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.top + 112.0f, pr.right - 8.0f, pr.bottom - 8.0f);
-        popupHits_.push_back({"open-net-settings", setRow, -1});
+        rt->DrawLine(D2D1::Point2F(pr.left + pad, pr.bottom - 40.0f), D2D1::Point2F(pr.right - pad, pr.bottom - 40.0f), brush_.Get(), 1.0f);
+        const D2D1_RECT_F setRow = D2D1::RectF(pr.left + 8.0f, pr.bottom - 35.0f, pr.right - 8.0f, pr.bottom - 6.0f);
+        popupHits_.push_back({"open-net-settings", setRow, -1, -1});
         if (hoveredPopupId_ == "open-net-settings") {
             brush_->SetColor(hoverBg);
             rt->FillRoundedRectangle(D2D1::RoundedRect(setRow, 8.0f, 8.0f), brush_.Get());
         }
-        drawText(L"网络设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
+        drawText(L"Wi-Fi 设置…", fontBody_.Get(), D2D1::RectF(setRow.left + 10.0f, setRow.top, setRow.right - 10.0f, setRow.bottom), fg);
     }
 }
 
@@ -1382,8 +1795,16 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
                 rt->DrawTextW(ime_.label.c_str(), static_cast<UINT32>(ime_.label.size()), fontIme_.Get(), box, brush_.Get());
             }
         } else if (h.id == "network") {
-            if (network_.type == "ethernet") DrawEthernetGlyph(rt, cx, cy, 14.0f, fg);
-            else DrawWifiGlyph(rt, cx, cy, 14.0f, fg, network_.connected);
+            if (network_.wifiConnected) {
+                const int bars = network_.wifiSignal >= 66 ? 3 : (network_.wifiSignal >= 33 ? 2 : 1);
+                DrawWifiGlyph(rt, cx, cy, 14.0f, fg, true, bars);
+            } else if (network_.ethernetConnected) {
+                DrawEthernetGlyph(rt, cx, cy, 14.0f, fg);
+            } else if (network_.hasWifiHardware) {
+                DrawWifiGlyph(rt, cx, cy, 14.0f, fg, network_.wifiRadioOn, network_.wifiRadioOn ? 2 : 0);
+            } else {
+                DrawEthernetGlyph(rt, cx, cy, 14.0f, D2D1::ColorF(fg.r, fg.g, fg.b, 0.45f));
+            }
         } else if (h.id == "battery") {
             wchar_t pct[16]{};
             swprintf_s(pct, L"%d%%", battery_.percent);
@@ -1419,6 +1840,9 @@ bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std:
     popup_ = popup;
     activeAppName_ = L"Google Chrome";
     RefreshSystemSnapshot(popup == MenuBarPopup::Tray);
+    if (popup == MenuBarPopup::Network && network_.hasWifiHardware && network_.wifiRadioOn) {
+        wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(false);
+    }
     UpdateWindowBounds();
     const bool ok = RenderFrame(false);
     if (!ok) return false;

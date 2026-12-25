@@ -25,11 +25,36 @@ struct BatteryState {
     std::string powerPlan = "balanced"; // "saver" | "balanced" | "performance"
 };
 
+struct WifiNetworkEntry {
+    std::wstring ssid;
+    std::string ssidUtf8;
+    std::wstring profileName;
+    int signalQuality = 0; // 0..100
+    bool secured = false;
+    bool hasProfile = false;
+    bool connected = false;
+    DWORD authAlgo = 0;   // DOT11_AUTH_ALGORITHM
+    DWORD cipherAlgo = 0; // DOT11_CIPHER_ALGORITHM
+};
+
 struct NetworkState {
     bool connected = false;
     std::string type = "offline"; // "wifi" | "ethernet" | "offline"
     std::wstring adapterName;
     std::wstring ipv4;
+
+    bool ethernetConnected = false;
+    std::wstring ethernetAdapter;
+    std::wstring ethernetIpv4;
+
+    bool hasWifiHardware = false;
+    bool wifiRadioOn = false;
+    bool wifiConnected = false;
+    std::wstring wifiSsid;
+    int wifiSignal = 0;
+    std::wstring wifiAdapterName;
+    std::wstring wifiIpv4;
+    GUID wifiInterfaceGuid{};
 };
 
 struct ImeState {
@@ -64,6 +89,11 @@ public:
     bool SetPowerPlan(const std::string& plan);
 
     NetworkState GetNetworkState(bool force = false);
+    std::vector<WifiNetworkEntry> ListWifiNetworks(bool triggerScan = false);
+    bool SetWifiRadioEnabled(bool on);
+    bool ConnectWifiSavedOrOpen(const WifiNetworkEntry& net, std::wstring* errorOut = nullptr);
+    bool ConnectWifiWithPassword(const WifiNetworkEntry& net, const std::wstring& password, std::wstring* errorOut = nullptr);
+    bool DisconnectWifi();
 
     ImeState GetImeState(HWND externalFgHwnd);
     bool ToggleIme(HWND externalFgHwnd);

@@ -76,6 +76,7 @@ int RunSmoke(HINSTANCE hInstance) {
     const auto vol = ss.GetVolumeState(true);
     const auto bat = ss.GetBatteryState();
     const auto net = ss.GetNetworkState(true);
+    const auto wifiNets = net.hasWifiHardware ? ss.ListWifiNetworks(false) : std::vector<dg::WifiNetworkEntry>{};
     const auto ime = ss.GetImeState(nullptr);
     const auto trays = ss.ListTrayIcons(true, true);
 
@@ -119,6 +120,10 @@ int RunSmoke(HINSTANCE hInstance) {
         {"batteryPct", bat.percent},
         {"hasBattery", bat.hasBattery},
         {"networkType", net.type},
+        {"hasWifiHardware", net.hasWifiHardware},
+        {"wifiRadioOn", net.wifiRadioOn},
+        {"wifiConnected", net.wifiConnected},
+        {"wifiNetworksCount", wifiNets.size()},
         {"imeLabel", dg::AppLauncher::WideToUtf8(ime.label)},
     };
     menubar.Destroy();

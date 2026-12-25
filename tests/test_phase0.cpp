@@ -235,12 +235,23 @@ void TestSystemStatusAndTray() {
     CHECK(bat.percent >= 0 && bat.percent <= 100);
     const auto net = ss.GetNetworkState(true);
     CHECK(!net.type.empty());
+    CHECK(net.hasWifiHardware == true);
+    const auto wifiNets = ss.ListWifiNetworks(false);
     const auto ime = ss.GetImeState(nullptr);
     CHECK(!ime.label.empty());
     const auto trays = ss.ListTrayIcons(true, false);
     std::cout << "[PASS] TestSystemStatusAndTray (vol=" << vol.volume
               << "%, bat=" << bat.percent << "%, net=" << net.type
+              << ", wifiHw=" << (net.hasWifiHardware ? "true" : "false")
+              << ", wifiRadio=" << (net.wifiRadioOn ? "on" : "off")
+              << ", wifiCount=" << wifiNets.size()
               << ", trays=" << trays.size() << ")" << std::endl;
+    for (size_t i = 0; i < wifiNets.size() && i < 3; ++i) {
+        std::cout << "  - Wi-Fi[" << i << "]: " << wifiNets[i].ssidUtf8
+                  << " (" << wifiNets[i].signalQuality << "%"
+                  << (wifiNets[i].secured ? ", secured" : ", open")
+                  << (wifiNets[i].hasProfile ? ", saved" : "") << ")" << std::endl;
+    }
 }
 
 void TestMenuBarSurface() {

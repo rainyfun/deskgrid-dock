@@ -54,6 +54,7 @@ target_link_libraries(deskgrid_core PUBLIC
     version
     advapi32
     powrprof
+    wlanapi
 )
 
 add_executable(deskgrid_native WIN32
