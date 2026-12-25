@@ -1,6 +1,7 @@
 #include "sys/app_launcher.h"
 #include "sys/icon_loader.h"
 
+#include <CommCtrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 
@@ -265,39 +266,243 @@ void AppLauncher::EmptyRecycleBinSilent(HWND owner) {
     SHEmptyRecycleBinW(owner, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
 }
 
-bool AppLauncher::IsForegroundFullscreen(HWND dockHwnd) {
+bool AppLauncher::MoveFilesToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return false;
+    std::wstring multiNull;
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        multiNull.append(p);
+        multiNull.push_back(L'\0');
+    }
+    if (multiNull.empty()) return false;
+    multiNull.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = owner;
+    op.wFunc = FO_DELETE;
+    op.pFrom = multiNull.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+ForegroundHideMode AppLauncher::QueryForegroundHideMode(HWND dockHwnd) {
     HWND fg = GetForegroundWindow();
-    if (!fg || fg == dockHwnd) return false;
+    if (!fg || fg == dockHwnd) return ForegroundHideMode::Normal;
+
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == GetCurrentProcessId()) return ForegroundHideMode::SelfWindow;
+
+    if (!IsWindowVisible(fg) || IsIconic(fg)) return ForegroundHideMode::Normal;
 
     wchar_t cls[128]{};
     if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
         if (wcscmp(cls, L"Progman") == 0 ||
             wcscmp(cls, L"WorkerW") == 0 ||
             wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-            return false;
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+            wcscmp(cls, L"TaskListThumbnailWnd") == 0) {
+            return ForegroundHideMode::Normal;
         }
     }
 
-    // Maximized window with a caption bar is NOT exclusive fullscreen.
-    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    if (IsZoomed(fg) && (style & WS_CAPTION) == WS_CAPTION) {
-        return false;
-    }
+    HMONITOR dockMon = MonitorFromWindow(dockHwnd ? dockHwnd : fg, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (fgMon != dockMon) return ForegroundHideMode::Normal;
 
     RECT wr{};
-    if (!GetWindowRect(fg, &wr)) return false;
+    if (!GetWindowRect(fg, &wr)) return ForegroundHideMode::Normal;
 
-    HMONITOR mon = MonitorFromWindow(dockHwnd ? dockHwnd : fg, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return false;
+    if (!GetMonitorInfoW(dockMon, &mi)) return ForegroundHideMode::Normal;
 
     const RECT& mr = mi.rcMonitor;
-    return wr.left <= mr.left + 1 &&
-           wr.top <= mr.top + 1 &&
-           wr.right >= mr.right - 1 &&
-           wr.bottom >= mr.bottom - 1;
+    const RECT& wk = mi.rcWork;
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    const bool isCaptionedZoomed = (IsZoomed(fg) && (style & WS_CAPTION) == WS_CAPTION);
+
+    const bool coversFullMonitor =
+        wr.left <= mr.left + 1 &&
+        wr.top <= mr.top + 1 &&
+        wr.right >= mr.right - 1 &&
+        wr.bottom >= mr.bottom - 1;
+    if (coversFullMonitor && !isCaptionedZoomed) {
+        return ForegroundHideMode::TrueFullscreen;
+    }
+
+    if (IsZoomed(fg)) {
+        return ForegroundHideMode::Maximized;
+    }
+
+    const int wkW = (std::max)(1L, wk.right - wk.left);
+    const int wkH = (std::max)(1L, wk.bottom - wk.top);
+    const int winW = wr.right - wr.left;
+    const int winH = wr.bottom - wr.top;
+    if (winW >= static_cast<int>(wkW * 0.96) &&
+        winH >= static_cast<int>(wkH * 0.96) &&
+        wr.bottom >= wk.bottom - 8) {
+        return ForegroundHideMode::Maximized;
+    }
+
+    return ForegroundHideMode::Normal;
+}
+
+bool AppLauncher::IsForegroundFullscreen(HWND dockHwnd) {
+    return QueryForegroundHideMode(dockHwnd) == ForegroundHideMode::TrueFullscreen;
+}
+
+namespace {
+
+HWND FindDesktopSysListView() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman) {
+        HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView) {
+            HWND lv = FindWindowExW(defView, nullptr, L"SysListView32", nullptr);
+            if (lv) return lv;
+        }
+    }
+    HWND found = nullptr;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        HWND defView = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView) {
+            HWND lv = FindWindowExW(defView, nullptr, L"SysListView32", nullptr);
+            if (lv) {
+                *reinterpret_cast<HWND*>(lp) = lv;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+} // namespace
+
+int AppLauncher::PushDesktopIconsOutOfRect(const RECT& forbiddenScreenRect) {
+    // Never fight the user while dragging a desktop icon.
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return 0;
+    if (forbiddenScreenRect.right <= forbiddenScreenRect.left ||
+        forbiddenScreenRect.bottom <= forbiddenScreenRect.top) {
+        return 0;
+    }
+
+    HWND lv = FindDesktopSysListView();
+    if (!lv || !IsWindow(lv)) return 0;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(lv, &pid);
+    if (!pid) return 0;
+
+    const int count = static_cast<int>(SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0));
+    if (count <= 0 || count > 512) return 0;
+
+    HANDLE hProc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
+    if (!hProc) return 0;
+
+    POINT* remotePt = static_cast<POINT*>(
+        VirtualAllocEx(hProc, nullptr, sizeof(POINT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!remotePt) {
+        CloseHandle(hProc);
+        return 0;
+    }
+
+    const UINT dpi = GetDpiForWindow(lv);
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    const int tileW = static_cast<int>(std::round(76.0f * scale));
+    const int tileH = static_cast<int>(std::round(96.0f * scale));
+    const int stepX = static_cast<int>(std::round(92.0f * scale));
+    const int stepY = static_cast<int>(std::round(104.0f * scale));
+    const int pad = static_cast<int>(std::round(10.0f * scale));
+
+    const RECT zone{
+        forbiddenScreenRect.left - pad,
+        forbiddenScreenRect.top - pad,
+        forbiddenScreenRect.right + pad,
+        forbiddenScreenRect.bottom + pad
+    };
+
+    HMONITOR mon = MonitorFromRect(&forbiddenScreenRect, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+
+    std::vector<POINT> screenPts(static_cast<size_t>(count));
+    std::vector<bool> valid(static_cast<size_t>(count), false);
+    for (int i = 0; i < count; ++i) {
+        SendMessageW(lv, LVM_GETITEMPOSITION, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(remotePt));
+        POINT clientPt{};
+        SIZE_T br = 0;
+        if (ReadProcessMemory(hProc, remotePt, &clientPt, sizeof(clientPt), &br) && br == sizeof(clientPt)) {
+            POINT sp = clientPt;
+            ClientToScreen(lv, &sp);
+            screenPts[static_cast<size_t>(i)] = sp;
+            valid[static_cast<size_t>(i)] = true;
+        }
+    }
+
+    auto collidesOther = [&](int selfIdx, int sx, int sy) -> bool {
+        const RECT r{sx, sy, sx + tileW, sy + tileH};
+        for (int j = 0; j < count; ++j) {
+            if (j == selfIdx || !valid[static_cast<size_t>(j)]) continue;
+            const POINT& o = screenPts[static_cast<size_t>(j)];
+            const RECT orct{o.x, o.y, o.x + tileW - 8, o.y + tileH - 8};
+            RECT inter{};
+            if (IntersectRect(&inter, &r, &orct)) return true;
+        }
+        return false;
+    };
+
+    int moved = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!valid[static_cast<size_t>(i)]) continue;
+        const POINT sp = screenPts[static_cast<size_t>(i)];
+        const RECT iconRc{sp.x, sp.y, sp.x + tileW, sp.y + tileH};
+        RECT inter{};
+        if (!IntersectRect(&inter, &iconRc, &zone)) continue;
+
+        // Find nearest free slot strictly above the Dock forbidden zone.
+        int bestX = sp.x;
+        int bestY = (std::max)(static_cast<int>(mi.rcWork.top + 8), static_cast<int>(zone.top - tileH - 8));
+        bool foundSlot = false;
+
+        for (int row = 0; row < 12 && !foundSlot; ++row) {
+            const int candY = static_cast<int>(zone.top - tileH - 8) - row * stepY;
+            if (candY < mi.rcWork.top + 8) break;
+            for (int colOffset = 0; colOffset < 16 && !foundSlot; ++colOffset) {
+                const int tries[2] = {sp.x + colOffset * stepX, sp.x - colOffset * stepX};
+                const int nTries = (colOffset == 0) ? 1 : 2;
+                for (int t = 0; t < nTries; ++t) {
+                    const int cx = tries[t];
+                    if (cx < mi.rcWork.left + 6 || cx + tileW > mi.rcWork.right - 6) continue;
+                    if (!collidesOther(i, cx, candY)) {
+                        bestX = cx;
+                        bestY = candY;
+                        foundSlot = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        POINT newScreen{bestX, bestY};
+        POINT newClient = newScreen;
+        ScreenToClient(lv, &newClient);
+        SIZE_T bw = 0;
+        if (WriteProcessMemory(hProc, remotePt, &newClient, sizeof(newClient), &bw) && bw == sizeof(newClient)) {
+            SendMessageW(lv, LVM_SETITEMPOSITION32, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(remotePt));
+            screenPts[static_cast<size_t>(i)] = newScreen;
+            ++moved;
+        }
+    }
+
+    VirtualFreeEx(hProc, remotePt, 0, MEM_RELEASE);
+    CloseHandle(hProc);
+    return moved;
 }
 
 } // namespace dg

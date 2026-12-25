@@ -14,6 +14,13 @@ enum class RunningStatus {
     Minimized,
 };
 
+enum class ForegroundHideMode {
+    Normal,         // Desktop or fixed-size/normal window -> show Dock & MenuBar
+    Maximized,      // Maximized window on Dock monitor -> hide Dock, keep MenuBar
+    TrueFullscreen, // Exclusive/borderless fullscreen covering full monitor -> hide Dock & MenuBar
+    SelfWindow,     // DeskGrid's own window is foreground -> keep prior state (no flicker)
+};
+
 struct DockItemTarget {
     std::string id;
     std::wstring launchPath;
@@ -45,8 +52,11 @@ public:
     static void OpenRecycleBin();
     static void EmptyRecycleBin(HWND owner);
     static void EmptyRecycleBinSilent(HWND owner);
+    static bool MoveFilesToRecycleBin(HWND owner, const std::vector<std::wstring>& paths);
 
+    static ForegroundHideMode QueryForegroundHideMode(HWND dockHwnd);
     static bool IsForegroundFullscreen(HWND dockHwnd);
+    static int PushDesktopIconsOutOfRect(const RECT& forbiddenScreenRect);
 };
 
 } // namespace dg

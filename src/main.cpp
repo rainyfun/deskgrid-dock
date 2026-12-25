@@ -313,6 +313,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dock.SetThemeChangedCallback([&](bool isDark) {
         menubar.SetDarkTheme(isDark, true);
     });
+    dock.SetFullscreenChangedCallback([&](bool hideMenuBar) {
+        menubar.SetVisibleForFullscreen(hideMenuBar);
+    });
     dock.SetReloadCallback(reloadAll);
 
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {

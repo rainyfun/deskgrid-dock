@@ -1084,8 +1084,10 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
     RenderFrame(showWindow);
 
     if (showWindow) {
+        DragAcceptFiles(surface_.Handle(), TRUE);
         surface_.Show(SW_SHOWNOACTIVATE);
         SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
+        SetTimer(surface_.Handle(), kTimerFgCheck, 150, nullptr);
     }
 
     return true;
@@ -1095,6 +1097,7 @@ void DockWindow::Destroy() {
     animRunning_ = false;
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerPoll);
+        KillTimer(surface_.Handle(), kTimerFgCheck);
     }
     RemoveSystemTrayIcon();
     ReleaseResources();
@@ -1710,11 +1713,82 @@ void DockWindow::StepFrame(double dtSeconds) {
     }
 }
 
+RECT DockWindow::ComputeDockShelfScreenRect() const {
+    if (!surface_.Handle() || slots_.empty()) return RECT{0, 0, 0, 0};
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    const double winDipH = static_cast<double>(surface_.Height()) / scale;
+
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto restSizes = magnify::LayoutSizes(
+        static_cast<int>(slots_.size()),
+        std::nullopt,
+        winDipW * 0.5,
+        divs,
+        fittedBaseSize_,
+        fittedMaxScale_,
+        maxOuterSpan_);
+    const double outerSpan = magnify::DockOuterSpan(restSizes, divs);
+
+    const float shelfW = static_cast<float>(outerSpan);
+    const float shelfLeft = static_cast<float>((winDipW - shelfW) * 0.5);
+    const float shelfH = static_cast<float>(fittedBaseSize_) + kShelfPadV * 2.0f + kDotReserve;
+    const float shelfBottom = static_cast<float>(winDipH) - static_cast<float>(dockBottomOffset_) - kShadowBottom;
+    const float shelfTop = shelfBottom - shelfH;
+
+    POINT tl{
+        static_cast<LONG>(std::floor(shelfLeft * scale)),
+        static_cast<LONG>(std::floor(shelfTop * scale))
+    };
+    POINT br{
+        static_cast<LONG>(std::ceil((shelfLeft + shelfW) * scale)),
+        static_cast<LONG>(std::ceil(shelfBottom * scale))
+    };
+    ClientToScreen(surface_.Handle(), &tl);
+    ClientToScreen(surface_.Handle(), &br);
+    return RECT{tl.x, tl.y, br.x, br.y};
+}
+
+void DockWindow::OnForegroundCheckTick() {
+    if (!surface_.Handle() || draggingSlot_) return;
+    const ForegroundHideMode mode = AppLauncher::QueryForegroundHideMode(surface_.Handle());
+    if (mode == ForegroundHideMode::SelfWindow) {
+        return; // Keep current state when DeskGrid's own popups/modals are active.
+    }
+
+    const bool shouldHideDock =
+        (mode == ForegroundHideMode::Maximized || mode == ForegroundHideMode::TrueFullscreen);
+    const bool shouldHideMenuBar = (mode == ForegroundHideMode::TrueFullscreen);
+
+    if (shouldHideDock != hiddenByFullscreen_) {
+        hiddenByFullscreen_ = shouldHideDock;
+        if (hiddenByFullscreen_) {
+            mouseDipX_.reset();
+            hoveredIndex_ = -1;
+            animRunning_ = false;
+            surface_.Hide();
+        } else {
+            surface_.Show(SW_SHOWNOACTIVATE);
+            SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            RenderFrame(true);
+        }
+    }
+
+    if (shouldHideMenuBar != menuBarHiddenByFs_) {
+        menuBarHiddenByFs_ = shouldHideMenuBar;
+        if (onFullscreenChanged_) {
+            onFullscreenChanged_(menuBarHiddenByFs_);
+        }
+    }
+}
+
 void DockWindow::OnPollTick() {
     TaskbarShield::Instance().GuardTick();
+    OnForegroundCheckTick();
 
     const bool newTrashEmpty = IconLoader::IsRecycleBinEmpty();
-    const bool fsNow = AppLauncher::IsForegroundFullscreen(surface_.Handle());
     auto nextMap = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
 
     // Mark tray-resident apps (e.g. QQ, WeChat, QQMusic) as minimized running dot (skip explorer.exe!).
@@ -1745,16 +1819,10 @@ void DockWindow::OnPollTick() {
     }
     runningMap_ = std::move(nextMap);
 
-    if (fsNow != hiddenByFullscreen_) {
-        hiddenByFullscreen_ = fsNow;
-        if (hiddenByFullscreen_) {
-            surface_.Hide();
-        } else {
-            surface_.Show(SW_SHOWNOACTIVATE);
-            SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            dirty = true;
-        }
+    // Strictly forbid any desktop file/icon from overlapping the Dock shelf zone.
+    if (!hiddenByFullscreen_) {
+        const RECT shelfRc = ComputeDockShelfScreenRect();
+        AppLauncher::PushDesktopIconsOutOfRect(shelfRc);
     }
 
     if (dirty && !hiddenByFullscreen_) {
@@ -2020,6 +2088,35 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     AppLauncher::ActivateOrLaunchItem(slot.target, running);
 }
 
+void DockWindow::OnDropFiles(HDROP hDrop) {
+    if (!hDrop) return;
+    POINT dropPt{};
+    DragQueryPoint(hDrop, &dropPt);
+    const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring buf(len + 1, L'\0');
+        DragQueryFileW(hDrop, i, buf.data(), len + 1);
+        buf.resize(len);
+        paths.push_back(std::move(buf));
+    }
+    DragFinish(hDrop);
+    if (paths.empty()) return;
+
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int hitIdx = HitTestSlot(static_cast<double>(dropPt.x) / scale, static_cast<double>(dropPt.y) / scale);
+    // Only allow dropping files directly onto the Recycle Bin slot (no arbitrary file overlap on Dock).
+    if (hitIdx >= 0 && hitIdx < static_cast<int>(slots_.size()) && slots_[static_cast<size_t>(hitIdx)].isTrash) {
+        if (AppLauncher::MoveFilesToRecycleBin(surface_.Handle(), paths)) {
+            trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+            RenderFrame(true);
+        }
+    }
+}
+
 void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipX = static_cast<double>(px) / surface_.Scale();
     const double dipY = static_cast<double>(py) / surface_.Scale();
@@ -2251,12 +2348,17 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 animRunning_ = true;
             }
             return 0;
+        case WM_DROPFILES:
+            OnDropFiles(reinterpret_cast<HDROP>(wParam));
+            return 0;
         case WM_RBUTTONUP:
             OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
         case WM_TIMER:
             if (wParam == kTimerPoll) {
                 OnPollTick();
+            } else if (wParam == kTimerFgCheck) {
+                OnForegroundCheckTick();
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -2283,6 +2385,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_DESTROY:
             animRunning_ = false;
             KillTimer(hwnd, kTimerPoll);
+            KillTimer(hwnd, kTimerFgCheck);
             RemoveSystemTrayIcon();
             return 0;
         default:

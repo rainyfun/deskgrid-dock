@@ -41,6 +41,7 @@ public:
     void SetDarkTheme(bool isDark);
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
+    void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
     void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
 
     bool RenderFrame(bool updateWindow = true);
@@ -98,6 +99,8 @@ private:
 
     void UpdateTargetsAndStartAnim();
     void OnPollTick();
+    void OnForegroundCheckTick();
+    RECT ComputeDockShelfScreenRect() const;
     void SaveNativeConfig();
     bool IsCursorInActiveDockRect(double& outDipX, double& outDipY) const;
     void EnsureShelfGradients();
@@ -107,6 +110,7 @@ private:
     void OnLeftButtonDown(int px, int py);
     void OnLeftButtonUp(int px, int py);
     void OnRightButtonUp(int px, int py);
+    void OnDropFiles(HDROP hDrop);
     int HitTestSlot(double dipX, double dipY) const;
     void ShowSlotContextMenu(int slotIndex, POINT screenPt);
 
@@ -140,6 +144,7 @@ private:
     bool themeOverrideDark_ = false;
     bool trashEmpty_ = true;
     bool hiddenByFullscreen_ = false;
+    bool menuBarHiddenByFs_ = false;
     bool trackingLeave_ = false;
     bool animRunning_ = false;
     bool trayAdded_ = false;
@@ -161,6 +166,7 @@ private:
     size_t loadedIconCount_ = 0;
     std::function<void(bool isDark)> onThemeChanged_;
     std::function<void()> onReloadCallback_;
+    std::function<void(bool hideMenuBar)> onFullscreenChanged_;
 
     // Cached DirectWrite format & brushes for zero-allocation steady-state drawing.
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltipFont_;
@@ -183,6 +189,7 @@ private:
     int recoverStreak_ = 0;
 
     static constexpr UINT_PTR kTimerPoll = 2;
+    static constexpr UINT_PTR kTimerFgCheck = 3;
     static constexpr UINT kTrayCallbackMsg = WM_APP + 42;
     static constexpr UINT kTrayIconId = 1001;
 
