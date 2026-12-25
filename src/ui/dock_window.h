@@ -153,6 +153,8 @@ private:
     int dragSlotIndex_ = -1;
     double dragCursorDipX_ = 0.0;
     bool dragOrderChanged_ = false;
+    bool hoverSuppressedUntilMove_ = false;
+    POINT hoverSuppressCursorPt_{};
 
     std::optional<double> mouseDipX_;
     int hoveredIndex_ = -1;

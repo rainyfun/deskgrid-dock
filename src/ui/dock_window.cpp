@@ -1570,9 +1570,18 @@ void DockWindow::StepFrame(double dtSeconds) {
     const double dt = std::clamp(dtSeconds, 0.001, 0.05);
 
     // Always sample real cursor position so 1000Hz mice & gaps between magnified icons never glitch!
+    if (hoverSuppressedUntilMove_) {
+        POINT curPt{};
+        if (GetCursorPos(&curPt)) {
+            if (std::abs(curPt.x - hoverSuppressCursorPt_.x) + std::abs(curPt.y - hoverSuppressCursorPt_.y) >= 6) {
+                hoverSuppressedUntilMove_ = false;
+            }
+        }
+    }
+
     double dipX = 0.0;
     double dipY = 0.0;
-    const bool inActive = !hiddenByFullscreen_ && !draggingSlot_ && IsCursorInActiveDockRect(dipX, dipY);
+    const bool inActive = !hiddenByFullscreen_ && !draggingSlot_ && !hoverSuppressedUntilMove_ && IsCursorInActiveDockRect(dipX, dipY);
 
     const std::optional<double> prevMouse = mouseDipX_;
     const int prevHover = hoveredIndex_;
@@ -1855,6 +1864,16 @@ void DockWindow::OnMouseMove(int px, int py) {
         }
     }
 
+    if (hoverSuppressedUntilMove_) {
+        POINT curPt{};
+        if (GetCursorPos(&curPt)) {
+            if (std::abs(curPt.x - hoverSuppressCursorPt_.x) + std::abs(curPt.y - hoverSuppressCursorPt_.y) < 6) {
+                return;
+            }
+            hoverSuppressedUntilMove_ = false;
+        }
+    }
+
     if (!trackingLeave_ && surface_.Handle()) {
         TRACKMOUSEEVENT tme{};
         tme.cbSize = sizeof(tme);
@@ -2056,6 +2075,12 @@ void DockWindow::OnRightButtonUp(int px, int py) {
             config_.items.erase(config_.items.begin() + idx);
             SaveNativeConfig();
             ReloadConfig(config_);
+            GetCursorPos(&hoverSuppressCursorPt_);
+            hoverSuppressedUntilMove_ = true;
+            mouseDipX_.reset();
+            hoveredIndex_ = -1;
+            animRunning_ = false;
+            RenderFrame(true);
         }
     }
 }
