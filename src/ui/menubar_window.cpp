@@ -963,7 +963,7 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
             }, reinterpret_cast<LPARAM>(&pendingPreExistingHwnds_));
 
             popupOpenedAt_ = GetTickCount64();
-            pendingMenuTries_ = 35; // 20ms * 35 = 700ms watch
+            pendingMenuTries_ = 70; // 20ms * 70 = 1400ms watch (catches slow driver menus like NVIDIA)
             pendingMenuSettleTicks_ = 0;
             if (surface_.Handle()) {
                 SetTimer(surface_.Handle(), kTimerMenuPos, 20, nullptr);
@@ -1161,31 +1161,18 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     if (!GetWindowRect(w, &rc)) return TRUE;
                     const int ww = rc.right - rc.left;
                     const int hh = rc.bottom - rc.top;
-                    if (ww < 50 || ww > 520 || hh < 32 || hh > 760) return TRUE;
+                    if (ww < 40 || ww > 640 || hh < 24 || hh > 840) return TRUE;
 
-                    const bool overlapsTrayX = (rc.right > c->trayRc.left - 60 && rc.left < c->trayRc.right + 60);
-                    const bool coversTrayY = (rc.top >= 0 && rc.top < c->minY && rc.bottom > c->trayRc.top);
+                    const bool overlapsTrayX = (rc.right > c->trayRc.left - 120 && rc.left < c->trayRc.right + 120);
+                    const bool coversTrayY = (rc.top >= -40 && rc.top < c->minY && rc.bottom > c->trayRc.top);
                     if (overlapsTrayX && coversTrayY) {
                         SetWindowPos(w, nullptr, rc.left, c->minY, 0, 0,
-                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                         c->movedAny = true;
                     }
                     return TRUE;
                 }, reinterpret_cast<LPARAM>(&dctx));
-
-                if (dctx.movedAny) {
-                    if (pendingMenuSettleTicks_ == 0) {
-                        pendingMenuSettleTicks_ = 3; // allow ~60ms settle in case app repositions on WM_SHOWWINDOW
-                    }
-                }
-                if (pendingMenuSettleTicks_ > 0) {
-                    --pendingMenuSettleTicks_;
-                    if (pendingMenuSettleTicks_ == 0) {
-                        pendingMenuTries_ = 0;
-                        pendingPreExistingHwnds_.clear();
-                        KillTimer(hwnd, kTimerMenuPos);
-                    }
-                }
+                (void)dctx.movedAny;
             }
             else if (wParam == kTimerClockSec) {
                 if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
