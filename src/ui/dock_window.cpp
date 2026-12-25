@@ -1839,27 +1839,6 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                 std::round(bottom * scale) / scale);
         }
 
-        if (isDraggedTop) {
-            // Soft floating shadow beneath lifted icon (zero distracting border ring)
-            struct DS { float ex; float oy; float a; };
-            const DS ds[] = {
-                {8.0f, 12.0f, isDark_ ? 0.14f : 0.06f},
-                {5.5f,  9.0f, isDark_ ? 0.16f : 0.08f},
-                {3.5f,  6.5f, isDark_ ? 0.18f : 0.09f},
-                {1.5f,  4.0f, isDark_ ? 0.16f : 0.08f},
-            };
-            const float sr = sz * 0.22f;
-            for (const auto& l : ds) {
-                solidBrush_->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, l.a));
-                rt->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(iconRect.left - l.ex, iconRect.top + l.oy - l.ex * 0.3f,
-                                    iconRect.right + l.ex, iconRect.bottom + l.oy + l.ex * 0.5f),
-                        sr + l.ex * 0.35f, sr + l.ex * 0.35f),
-                    solidBrush_.Get());
-            }
-        }
-
         if (s.isTrash) {
             DrawRecycleBinVector(rt, iconRect, trashEmpty_);
         } else if (s.hasBitmap && s.bitmap) {
