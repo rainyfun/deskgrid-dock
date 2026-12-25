@@ -1,10 +1,14 @@
 #include "sys/calendar_weather.h"
 
+#include <ShlObj.h>
 #include <winhttp.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -148,6 +152,39 @@ double JsonToDouble(const nlohmann::json& obj, const char* key, double fallback 
     return fallback;
 }
 
+std::string UrlEncodeUtf8(const std::string& s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+std::wstring FormatIsoDayLabel(const std::string& iso, int idx) {
+    if (idx == 0) return L"今天";
+    int y = 0, m = 0, d = 0;
+    if (sscanf_s(iso.c_str(), "%d-%d-%d", &y, &m, &d) == 3 && y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        std::tm tmDay{};
+        tmDay.tm_year = y - 1900;
+        tmDay.tm_mon = m - 1;
+        tmDay.tm_mday = d;
+        tmDay.tm_hour = 12;
+        std::mktime(&tmDay);
+        static const wchar_t* kWk[] = {L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"};
+        return kWk[tmDay.tm_wday % 7];
+    }
+    return AppLauncher::Utf8ToWide(iso);
+}
+
 } // namespace
 
 CalendarWeather& CalendarWeather::Instance() {
@@ -277,8 +314,131 @@ std::wstring CalendarWeather::WmoConditionText(int wmoCode) {
     return L"多云";
 }
 
+std::wstring CalendarWeather::LocationConfigPath() {
+    PWSTR appData = nullptr;
+    std::filesystem::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
+        dir = std::filesystem::path(appData) / L"deskgrid-dock-native";
+        CoTaskMemFree(appData);
+    } else {
+        dir = std::filesystem::temp_directory_path() / L"deskgrid-dock-native";
+    }
+    return (dir / L"weather-location.json").wstring();
+}
+
+void CalendarWeather::LoadSavedLocationLocked() {
+    if (locLoaded_) return;
+    locLoaded_ = true;
+    hasCustomLoc_ = false;
+    const std::filesystem::path fp(LocationConfigPath());
+    std::error_code ec;
+    if (!std::filesystem::exists(fp, ec)) return;
+    try {
+        std::ifstream in(fp, std::ios::binary);
+        nlohmann::json j;
+        in >> j;
+        if (j.value("mode", "auto") == "custom") {
+            const double lat = JsonToDouble(j, "lat", 0.0);
+            const double lon = JsonToDouble(j, "lon", 0.0);
+            if (lat != 0.0 || lon != 0.0) {
+                hasCustomLoc_ = true;
+                customLoc_.name = AppLauncher::Utf8ToWide(j.value("name", ""));
+                customLoc_.admin = AppLauncher::Utf8ToWide(j.value("admin", ""));
+                customLoc_.countryCode = j.value("countryCode", "");
+                customLoc_.lat = lat;
+                customLoc_.lon = lon;
+            }
+        }
+    } catch (...) {}
+}
+
+void CalendarWeather::SaveLocationLocked() const {
+    const std::filesystem::path fp(LocationConfigPath());
+    std::error_code ec;
+    std::filesystem::create_directories(fp.parent_path(), ec);
+    nlohmann::json j;
+    if (hasCustomLoc_) {
+        j = {
+            {"mode", "custom"},
+            {"name", AppLauncher::WideToUtf8(customLoc_.name)},
+            {"admin", AppLauncher::WideToUtf8(customLoc_.admin)},
+            {"countryCode", customLoc_.countryCode},
+            {"lat", customLoc_.lat},
+            {"lon", customLoc_.lon},
+        };
+    } else {
+        j = {{"mode", "auto"}};
+    }
+    std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        const std::string s = j.dump(2);
+        out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    }
+}
+
+bool CalendarWeather::HasCustomLocation() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const_cast<CalendarWeather*>(this)->LoadSavedLocationLocked();
+    return hasCustomLoc_;
+}
+
+void CalendarWeather::SetCustomLocation(const GeoLocationOption& loc) {
+    std::lock_guard<std::mutex> lock(mu_);
+    locLoaded_ = true;
+    hasCustomLoc_ = true;
+    customLoc_ = loc;
+    SaveLocationLocked();
+    cacheAt_ = 0;
+    cache_.city = loc.name;
+    cache_.countryCode = loc.countryCode;
+    cache_.isCustomLocation = true;
+}
+
+void CalendarWeather::ClearCustomLocation() {
+    std::lock_guard<std::mutex> lock(mu_);
+    locLoaded_ = true;
+    hasCustomLoc_ = false;
+    customLoc_ = {};
+    SaveLocationLocked();
+    cacheAt_ = 0;
+    cache_.isCustomLocation = false;
+}
+
+std::vector<GeoLocationOption> CalendarWeather::SearchCities(const std::wstring& query) {
+    std::vector<GeoLocationOption> results;
+    std::wstring trimmed = query;
+    while (!trimmed.empty() && trimmed.front() == L' ') trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && trimmed.back() == L' ') trimmed.pop_back();
+    if (trimmed.empty()) return results;
+
+    const std::string utf8 = AppLauncher::WideToUtf8(trimmed);
+    const std::string encoded = UrlEncodeUtf8(utf8);
+    const std::wstring path = L"/v1/search?name=" + AppLauncher::Utf8ToWide(encoded) + L"&count=5&language=zh&format=json";
+    const std::string body = HttpGetUtf8(L"geocoding-api.open-meteo.com", path.c_str(), 4500);
+    if (body.empty()) return results;
+
+    try {
+        const auto j = nlohmann::json::parse(body);
+        if (j.contains("results") && j["results"].is_array()) {
+            for (const auto& item : j["results"]) {
+                GeoLocationOption opt;
+                opt.name = AppLauncher::Utf8ToWide(item.value("name", ""));
+                opt.admin = AppLauncher::Utf8ToWide(item.value("admin1", ""));
+                opt.countryCode = item.value("country_code", "");
+                opt.lat = JsonToDouble(item, "latitude", 0.0);
+                opt.lon = JsonToDouble(item, "longitude", 0.0);
+                if (!opt.name.empty() && (opt.lat != 0.0 || opt.lon != 0.0)) {
+                    results.push_back(std::move(opt));
+                }
+            }
+        }
+    } catch (...) {}
+    return results;
+}
+
 WeatherSnapshot CalendarWeather::GetCachedWeather() const {
     std::lock_guard<std::mutex> lock(mu_);
+    const_cast<CalendarWeather*>(this)->LoadSavedLocationLocked();
     return cache_;
 }
 
@@ -288,31 +448,29 @@ WeatherSnapshot CalendarWeather::FetchWeatherSync() {
     snap.loaded = true;
     snap.countryCode = DetectFallbackCountryCode();
 
-    // 1. Resolve location via open IP geolocation (GeoJS -> fallback ipwho.is).
-    bool gotGeo = false;
-    const std::string geo1 = HttpGetUtf8(L"get.geojs.io", L"/v1/ip/geo.json", 4000);
-    if (!geo1.empty()) {
-        try {
-            const auto j = nlohmann::json::parse(geo1);
-            const std::string city = j.value("city", "");
-            const std::string cc = j.value("country_code", "");
-            const double lat = JsonToDouble(j, "latitude", 0.0);
-            const double lon = JsonToDouble(j, "longitude", 0.0);
-            if (!cc.empty() && (lat != 0.0 || lon != 0.0)) {
-                snap.countryCode = cc;
-                snap.city = city.empty() ? RegionDisplayName(cc) : AppLauncher::Utf8ToWide(city);
-                snap.lat = lat;
-                snap.lon = lon;
-                gotGeo = true;
-            }
-        } catch (...) {}
+    bool useCustom = false;
+    GeoLocationOption custom{};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        LoadSavedLocationLocked();
+        useCustom = hasCustomLoc_;
+        custom = customLoc_;
     }
 
-    if (!gotGeo) {
-        const std::string geo2 = HttpGetUtf8(L"ipwho.is", L"/", 4000);
-        if (!geo2.empty()) {
+    bool gotGeo = false;
+    if (useCustom) {
+        snap.isCustomLocation = true;
+        snap.city = custom.name;
+        snap.countryCode = custom.countryCode.empty() ? DetectFallbackCountryCode() : custom.countryCode;
+        snap.lat = custom.lat;
+        snap.lon = custom.lon;
+        gotGeo = true;
+    } else {
+        // 1. Resolve location via open IP geolocation (GeoJS -> fallback ipwho.is).
+        const std::string geo1 = HttpGetUtf8(L"get.geojs.io", L"/v1/ip/geo.json", 4000);
+        if (!geo1.empty()) {
             try {
-                const auto j = nlohmann::json::parse(geo2);
+                const auto j = nlohmann::json::parse(geo1);
                 const std::string city = j.value("city", "");
                 const std::string cc = j.value("country_code", "");
                 const double lat = JsonToDouble(j, "latitude", 0.0);
@@ -326,6 +484,26 @@ WeatherSnapshot CalendarWeather::FetchWeatherSync() {
                 }
             } catch (...) {}
         }
+
+        if (!gotGeo) {
+            const std::string geo2 = HttpGetUtf8(L"ipwho.is", L"/", 4000);
+            if (!geo2.empty()) {
+                try {
+                    const auto j = nlohmann::json::parse(geo2);
+                    const std::string city = j.value("city", "");
+                    const std::string cc = j.value("country_code", "");
+                    const double lat = JsonToDouble(j, "latitude", 0.0);
+                    const double lon = JsonToDouble(j, "longitude", 0.0);
+                    if (!cc.empty() && (lat != 0.0 || lon != 0.0)) {
+                        snap.countryCode = cc;
+                        snap.city = city.empty() ? RegionDisplayName(cc) : AppLauncher::Utf8ToWide(city);
+                        snap.lat = lat;
+                        snap.lon = lon;
+                        gotGeo = true;
+                    }
+                } catch (...) {}
+            }
+        }
     }
 
     if (!gotGeo) {
@@ -333,12 +511,12 @@ WeatherSnapshot CalendarWeather::FetchWeatherSync() {
         return snap;
     }
 
-    // 2. Fetch live weather from open-source Open-Meteo API (zero API key required).
-    wchar_t query[256]{};
+    // 2. Fetch live weather + 5-day forecast from open-source Open-Meteo API (zero API key required).
+    wchar_t query[320]{};
     swprintf_s(query,
                L"/v1/forecast?latitude=%.4f&longitude=%.4f"
                L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
-               L"&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+               L"&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5",
                snap.lat, snap.lon);
     const std::string meteo = HttpGetUtf8(L"api.open-meteo.com", query, 4500);
     if (meteo.empty()) {
@@ -361,11 +539,25 @@ WeatherSnapshot CalendarWeather::FetchWeatherSync() {
         }
         if (j.contains("daily") && j["daily"].is_object()) {
             const auto& daily = j["daily"];
-            if (daily.contains("temperature_2m_max") && daily["temperature_2m_max"].is_array() && !daily["temperature_2m_max"].empty()) {
-                snap.tempMaxC = daily["temperature_2m_max"][0].get<double>();
-            }
-            if (daily.contains("temperature_2m_min") && daily["temperature_2m_min"].is_array() && !daily["temperature_2m_min"].empty()) {
-                snap.tempMinC = daily["temperature_2m_min"][0].get<double>();
+            const auto* times = (daily.contains("time") && daily["time"].is_array()) ? &daily["time"] : nullptr;
+            const auto* codes = (daily.contains("weather_code") && daily["weather_code"].is_array()) ? &daily["weather_code"] : nullptr;
+            const auto* maxs = (daily.contains("temperature_2m_max") && daily["temperature_2m_max"].is_array()) ? &daily["temperature_2m_max"] : nullptr;
+            const auto* mins = (daily.contains("temperature_2m_min") && daily["temperature_2m_min"].is_array()) ? &daily["temperature_2m_min"] : nullptr;
+
+            if (maxs && !maxs->empty()) snap.tempMaxC = (*maxs)[0].get<double>();
+            if (mins && !mins->empty()) snap.tempMinC = (*mins)[0].get<double>();
+
+            if (times && maxs && mins) {
+                const size_t n = (std::min)({size_t{5}, times->size(), maxs->size(), mins->size()});
+                snap.daily.reserve(n);
+                for (size_t i = 0; i < n; ++i) {
+                    DailyForecast df;
+                    df.dayLabel = FormatIsoDayLabel((*times)[i].get<std::string>(), static_cast<int>(i));
+                    df.wmoCode = (codes && i < codes->size()) ? (*codes)[i].get<int>() : snap.wmoCode;
+                    df.tempMinC = (*mins)[i].get<double>();
+                    df.tempMaxC = (*maxs)[i].get<double>();
+                    snap.daily.push_back(std::move(df));
+                }
             }
         }
     } catch (...) {

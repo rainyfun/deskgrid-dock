@@ -129,6 +129,7 @@ private:
     void DrawDeskGridLogoGlyph(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect);
     void DrawEyeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool slashed);
     bool PromptWifiPassword(const WifiNetworkEntry& net);
+    bool PromptWeatherLocation();
     void DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
     void DrawBatteryGlyph(ID2D1DCRenderTarget* rt, float x, float y, float w, float h, int pct, bool charging, D2D1_COLOR_F fg);
     void DrawVolumeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int vol, bool muted, D2D1_COLOR_F color);
