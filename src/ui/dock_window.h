@@ -162,10 +162,8 @@ private:
 
     // Recycle Bin drag-hover glow & drop-in confirmation animation
     bool trashDragHover_ = false;
+    double trashHoverPhase_ = 0.0;
     double trashDropAnim_ = 0.0;
-
-    // Cached Dock shelf rect in DIPs (updated every RenderFrame) for WM_NCHITTEST
-    D2D1_RECT_F lastShelfRectDip_{};
 
     // Magnetic-glide drag-to-reorder state (lift=10 DIP, scale=1.20x, tilt=0, medium glide)
     int pressSlotIndex_ = -1;

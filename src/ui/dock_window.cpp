@@ -1514,7 +1514,7 @@ void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& path
         trashEmpty_ = IconLoader::IsRecycleBinEmpty();
         trashDropAnim_ = 1.0;
         if (!slots_.empty() && slots_.back().isTrash) {
-            slots_.back().bounceVel = -10.5;
+            slots_.back().bounceVel = -7.5;
         }
         forceRedraw_ = true;
         animRunning_ = true;
@@ -1787,8 +1787,15 @@ void DockWindow::StepFrame(double dtSeconds) {
     bool visualChanged = forceRedraw_;
     forceRedraw_ = false;
 
+    if (trashDragHover_) {
+        trashHoverPhase_ += dt;
+        visualChanged = true;
+    } else {
+        trashHoverPhase_ = 0.0;
+    }
+
     if (trashDropAnim_ > 0.0) {
-        trashDropAnim_ = (std::max)(0.0, trashDropAnim_ - dt / 0.48);
+        trashDropAnim_ = (std::max)(0.0, trashDropAnim_ - dt / 0.78);
         trashAnimMoving = (trashDropAnim_ > 0.0);
         visualChanged = true;
     }
@@ -2540,31 +2547,6 @@ void DockWindow::RemoveSystemTrayIcon() {
 
 LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_NCHITTEST: {
-            if (hiddenByFullscreen_ || showProgress_ <= 0.05 ||
-                lastShelfRectDip_.right <= lastShelfRectDip_.left ||
-                lastShelfRectDip_.bottom <= lastShelfRectDip_.top) {
-                return HTTRANSPARENT;
-            }
-            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            ScreenToClient(hwnd, &pt);
-            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
-            const float dipX = static_cast<float>(pt.x) / scale;
-            const float dipY = static_cast<float>(pt.y) / scale;
-            const float padTop = (hoveredIndex_ >= 0 || draggingSlot_)
-                ? static_cast<float>(fittedBaseSize_ * 0.95)
-                : 10.0f;
-            if (dipX >= lastShelfRectDip_.left - 8.0f &&
-                dipX <= lastShelfRectDip_.right + 8.0f &&
-                dipY >= lastShelfRectDip_.top - padTop &&
-                dipY <= lastShelfRectDip_.bottom + 12.0f) {
-                return HTCLIENT;
-            }
-            const bool dragBtnHeld =
-                ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-            return dragBtnHeld ? HTCLIENT : HTTRANSPARENT;
-        }
         case WM_MOUSEMOVE:
             OnMouseMove(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
@@ -2887,19 +2869,14 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     const float shelfBottom = winH - static_cast<float>(dockBottomOffset_) - kShadowBottom + hideSlideY;
     const float shelfTop = shelfBottom - shelfH;
     const float iconBaselineY = shelfBottom - kShelfPadV - kDotReserve;
-    lastShelfRectDip_ = D2D1::RectF(shelfLeft, shelfTop, shelfLeft + shelfW, shelfBottom);
 
-    // Invisible 1/255 alpha hit-guard halo around the entire Dock zone (88 DIP + full bottom)
-    // so OLE IDropTarget catches drag-over even at edge positions and forbids drops at the source.
+    // Invisible 1/255 alpha hit-guard around the entire Dock zone so OLE IDropTarget catches
+    // drag-over even on the outer translucent edge and immediately shows prohibited cursor (no drop!).
     solidBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.004f));
     rt->FillRoundedRectangle(
         D2D1::RoundedRect(
-            D2D1::RectF(
-                (std::max)(0.0f, shelfLeft - 88.0f),
-                (std::max)(0.0f, shelfTop - 88.0f),
-                (std::min)(winW, shelfLeft + shelfW + 88.0f),
-                winH),
-            kShelfRadius + 16.0f, kShelfRadius + 16.0f),
+            D2D1::RectF(shelfLeft - 12.0f, shelfTop - 10.0f, shelfLeft + shelfW + 12.0f, shelfBottom + 10.0f),
+            kShelfRadius + 8.0f, kShelfRadius + 8.0f),
         solidBrush_.Get());
 
     DrawDockShelf(rt, shelfLeft, shelfTop, shelfW, shelfH);
@@ -2943,57 +2920,138 @@ bool DockWindow::RenderFrame(bool updateWindow) {
 
         if (s.isTrash) {
             if (trashDragHover_) {
+                const float pulse = static_cast<float>(std::sin(trashHoverPhase_ * 7.5));
                 const D2D1_POINT_2F tCenter = D2D1::Point2F(cx, (top + bottom) * 0.5f);
-                // Outer soft red aura
-                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, isDark_ ? 0.24f : 0.18f));
-                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * 0.74f, sz * 0.74f), solidBrush_.Get());
-                // Inner vivid red fill
-                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, isDark_ ? 0.42f : 0.32f));
-                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * 0.60f, sz * 0.60f), solidBrush_.Get());
-                // Bold red ring
-                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.95f));
-                rt->DrawEllipse(D2D1::Ellipse(tCenter, sz * 0.62f, sz * 0.62f), solidBrush_.Get(), 2.4f);
+                // Breathing outer soft red aura
+                solidBrush_->SetColor(ColorFromRgba(
+                    255, 59, 48,
+                    isDark_ ? (0.24f + 0.06f * pulse) : (0.17f + 0.05f * pulse)));
+                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * (0.74f + 0.06f * pulse), sz * (0.74f + 0.06f * pulse)),
+                                solidBrush_.Get());
+                // Inner vivid red glow
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, isDark_ ? 0.40f : 0.30f));
+                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * (0.58f + 0.03f * pulse), sz * (0.58f + 0.03f * pulse)),
+                                solidBrush_.Get());
+                // Crisp pulsing red ring
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.94f));
+                rt->DrawEllipse(D2D1::Ellipse(tCenter, sz * (0.61f + 0.04f * pulse), sz * (0.61f + 0.04f * pulse)),
+                                solidBrush_.Get(), 2.4f);
             }
+
+            // Elastic squash-and-stretch + playful wiggle around bottom center
+            const float pDrop = (trashDropAnim_ > 0.0) ? static_cast<float>(1.0 - trashDropAnim_) : -1.0f;
+            const D2D1_POINT_2F binPivot = D2D1::Point2F(cx, bottom);
+            float binScaleX = 1.0f;
+            float binScaleY = 1.0f;
+            float binAngleDeg = 0.0f;
+            if (trashDragHover_ && trashDropAnim_ <= 0.0) {
+                binAngleDeg = static_cast<float>(std::sin(trashHoverPhase_ * 6.5) * 4.5);
+                binScaleX = 0.97f;
+                binScaleY = 1.04f;
+            } else if (pDrop >= 0.22f && pDrop < 0.94f) {
+                const float u = (pDrop - 0.22f) / 0.72f;
+                const float env = std::exp(-u * 4.2f);
+                const float squash = -std::sin(u * 3.14159265f * 2.5f) * env;
+                binScaleX = 1.0f - squash * 0.20f;
+                binScaleY = 1.0f + squash * 0.20f;
+                binAngleDeg = std::sin(u * 3.14159265f * 3.5f) * std::exp(-u * 4.0f) * 11.0f;
+            }
+
+            D2D1_MATRIX_3X2_F prevXform{};
+            rt->GetTransform(&prevXform);
+            rt->SetTransform(
+                D2D1::Matrix3x2F::Scale(binScaleX, binScaleY, binPivot) *
+                D2D1::Matrix3x2F::Rotation(binAngleDeg, binPivot) *
+                prevXform);
             DrawRecycleBinVector(rt, iconRect, trashEmpty_);
+            rt->SetTransform(prevXform);
+
             if (trashDropAnim_ > 0.0) {
-                const float p = static_cast<float>(1.0 - trashDropAnim_);
-                // 1. Mini white document sucked down into the bin mouth (first 55% of animation)
-                if (p < 0.55f) {
-                    const float t = p / 0.55f;
-                    const float easeIn = t * t;
-                    const float docSz = 14.0f - 9.0f * t;
-                    const float docY = (top - 34.0f) + ((top + sz * 0.22f) - (top - 34.0f)) * easeIn;
-                    const float docAlpha = (t < 0.75f) ? 0.96f : (0.96f * (1.0f - (t - 0.75f) / 0.25f));
-                    const D2D1_RECT_F docRc = D2D1::RectF(cx - docSz * 0.42f, docY - docSz * 0.5f,
-                                                          cx + docSz * 0.42f, docY + docSz * 0.5f);
-                    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, docAlpha));
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get());
-                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, docAlpha * 0.95f));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get(), 1.1f);
-                    if (docSz > 7.5f) {
-                        rt->DrawLine(D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.35f),
-                                     D2D1::Point2F(docRc.right - 2.0f, docRc.top + docSz * 0.35f),
-                                     solidBrush_.Get(), 1.0f);
-                        rt->DrawLine(D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.62f),
-                                     D2D1::Point2F(docRc.right - 2.8f, docRc.top + docSz * 0.62f),
-                                     solidBrush_.Get(), 1.0f);
+                const float p = pDrop;
+                // 1. Parabolic tumbling document + motion ghost (p < 0.42)
+                if (p < 0.42f) {
+                    const float t = p / 0.42f;
+                    auto drawDoc = [&](float tt, float alphaMul) {
+                        const float easeIn = tt * tt;
+                        const float docX = cx - 16.0f * (1.0f - tt);
+                        const float docY = (top - 30.0f) - 10.0f * std::sin(tt * 3.14159265f)
+                            + ((top + sz * 0.24f) - (top - 30.0f)) * easeIn;
+                        const float docSz = 16.0f - 10.5f * easeIn;
+                        const float angleDeg = -24.0f + 58.0f * tt;
+                        const float fade = (tt < 0.78f) ? 0.98f : (0.98f * (1.0f - (tt - 0.78f) / 0.22f));
+                        const float docAlpha = fade * alphaMul;
+                        const D2D1_RECT_F docRc = D2D1::RectF(
+                            docX - docSz * 0.42f, docY - docSz * 0.5f,
+                            docX + docSz * 0.42f, docY + docSz * 0.5f);
+
+                        rt->SetTransform(
+                            D2D1::Matrix3x2F::Rotation(angleDeg, D2D1::Point2F(docX, docY)) *
+                            prevXform);
+                        solidBrush_->SetColor(ColorFromRgba(255, 255, 255, docAlpha));
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get());
+                        solidBrush_->SetColor(ColorFromRgba(255, 59, 48, docAlpha * 0.95f));
+                        rt->DrawRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get(), 1.2f);
+                        if (docSz > 7.5f) {
+                            rt->DrawLine(
+                                D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.35f),
+                                D2D1::Point2F(docRc.right - 2.0f, docRc.top + docSz * 0.35f),
+                                solidBrush_.Get(), 1.0f);
+                            rt->DrawLine(
+                                D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.62f),
+                                D2D1::Point2F(docRc.right - 2.8f, docRc.top + docSz * 0.62f),
+                                solidBrush_.Get(), 1.0f);
+                        }
+                        rt->SetTransform(prevXform);
+                    };
+
+                    if (t > 0.10f) {
+                        drawDoc(t - 0.10f, 0.32f);
+                    }
+                    drawDoc(t, 1.0f);
+                }
+
+                // 2. Soft crimson gulp flash at bin mouth (p in [0.22, 0.46))
+                if (p >= 0.22f && p < 0.46f) {
+                    const float f = (p - 0.22f) / 0.24f;
+                    const float flashAlpha = std::sin(f * 3.14159265f) * 0.55f;
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, flashAlpha));
+                    rt->FillEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(cx, top + sz * 0.24f), sz * 0.34f, sz * 0.14f),
+                        solidBrush_.Get());
+                }
+
+                // 3. 7 playful burst spark particles (p in [0.24, 0.94))
+                if (p >= 0.24f && p < 0.94f) {
+                    const float u = (p - 0.24f) / 0.70f;
+                    const float easeOut = 1.0f - (1.0f - u) * (1.0f - u);
+                    const float pRad = 3.2f + (0.6f - 3.2f) * u;
+                    const float pAlpha = 1.0f - u;
+                    const float angles[7] = {-2.55f, -2.20f, -1.85f, -1.57f, -1.28f, -0.94f, -0.58f};
+                    const float speeds[7] = {34.0f, 44.0f, 38.0f, 48.0f, 40.0f, 43.0f, 33.0f};
+                    const float mouthY = top + sz * 0.22f;
+                    for (int k = 0; k < 7; ++k) {
+                        const float px = cx + std::cos(angles[k]) * speeds[k] * easeOut;
+                        const float py = mouthY + std::sin(angles[k]) * speeds[k] * easeOut + 24.0f * u * u;
+                        if (k % 3 == 0) {
+                            solidBrush_->SetColor(ColorFromRgba(255, 59, 48, pAlpha));
+                        } else if (k % 3 == 1) {
+                            solidBrush_->SetColor(ColorFromRgba(255, 105, 97, pAlpha));
+                        } else {
+                            solidBrush_->SetColor(ColorFromRgba(255, 255, 255, pAlpha));
+                        }
+                        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), pRad, pRad), solidBrush_.Get());
                     }
                 }
-                // 2. Vivid double concentric red confirmation ripples expanding from bin
-                const D2D1_POINT_2F tCenter = D2D1::Point2F(cx, (top + bottom) * 0.5f);
-                if (p >= 0.15f) {
-                    const float r = (p - 0.15f) / 0.85f;
-                    const float ringRad = sz * (0.35f + 0.65f * r);
-                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, (1.0f - r) * 0.92f));
+
+                // 4. Silky crimson shockwave ring (p in [0.24, 0.85))
+                if (p >= 0.24f && p < 0.85f) {
+                    const float r = (p - 0.24f) / 0.61f;
+                    const float easeOut = 1.0f - (1.0f - r) * (1.0f - r);
+                    const float ringRad = sz * (0.34f + (0.92f - 0.34f) * easeOut);
+                    const D2D1_POINT_2F tCenter = D2D1::Point2F(cx, (top + bottom) * 0.5f);
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, (1.0f - r) * 0.88f));
                     rt->DrawEllipse(D2D1::Ellipse(tCenter, ringRad, ringRad),
-                                    solidBrush_.Get(), 3.0f * (1.0f - r * 0.45f));
-                }
-                if (p >= 0.30f) {
-                    const float r2 = (p - 0.30f) / 0.70f;
-                    const float ringRad2 = sz * (0.28f + 0.50f * r2);
-                    solidBrush_->SetColor(ColorFromRgba(255, 69, 58, (1.0f - r2) * 0.80f));
-                    rt->DrawEllipse(D2D1::Ellipse(tCenter, ringRad2, ringRad2),
-                                    solidBrush_.Get(), 2.0f * (1.0f - r2 * 0.4f));
+                                    solidBrush_.Get(), 2.8f * (1.0f - r * 0.55f));
                 }
             }
         } else if (s.hasBitmap && s.bitmap) {
