@@ -180,7 +180,10 @@ bool MenuBarWindow::Initialize(
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
         SetTimer(surface_.Handle(), kTimerFgWatch, 300, nullptr);
-        CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
+        if (weather_.locationMode != LocationMode::Unset) {
+            CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
+        }
     }
     return true;
 }
@@ -353,117 +356,8 @@ void MenuBarWindow::UploadTrayBitmaps() {
     }
 }
 
-void MenuBarWindow::SampleAdaptiveBarColor(bool force) {
-    if (popup_ != MenuBarPopup::None) return;
-    const ULONGLONG now = GetTickCount64();
-    if (!force && lastExternalFgHwnd_ == lastSampledFgHwnd_ && (now - lastColorSampleAt_ < 1500)) {
-        return;
-    }
-    lastSampledFgHwnd_ = lastExternalFgHwnd_;
-    lastColorSampleAt_ = now;
-
-    HWND fg = lastExternalFgHwnd_;
-    bool isDockedApp = false;
-    int scrW = GetSystemMetrics(SM_CXSCREEN);
-    int barH = BarHeightPx();
-    RECT rc{0, 0, scrW, GetSystemMetrics(SM_CYSCREEN)};
-
-    if (fg && IsWindow(fg) && !IsIconic(fg)) {
-        wchar_t cls[128]{};
-        bool isDesktop = false;
-        if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
-            if (wcscmp(cls, L"Progman") == 0 ||
-                wcscmp(cls, L"WorkerW") == 0 ||
-                wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-                wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-                isDesktop = true;
-            }
-        }
-        if (!isDesktop) {
-            RECT wrc{};
-            if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &wrc, sizeof(wrc))) ||
-                GetWindowRect(fg, &wrc)) {
-                const int winW = wrc.right - wrc.left;
-                if (wrc.top <= barH + 14 && winW >= (scrW * 55) / 100) {
-                    isDockedApp = true;
-                    rc = wrc;
-                }
-            }
-        }
-    }
-
-    const int sampleY = barH + 4;
-    const int x0 = isDockedApp ? (std::max)(static_cast<int>(rc.left + 80), scrW / 8) : (scrW / 8);
-    const int x1 = isDockedApp ? (std::min)(static_cast<int>(rc.right - 180), (scrW * 4) / 5) : ((scrW * 4) / 5);
-    const int stripW = x1 - x0;
-    if (stripW < 48) {
-        hasAdaptiveBarColor_ = false;
-        return;
-    }
-
-    HDC screenDC = GetDC(nullptr);
-    if (!screenDC) return;
-    HDC memDC = CreateCompatibleDC(screenDC);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = stripW;
-    bmi.bmiHeader.biHeight = -1;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP hbm = memDC ? CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    if (memDC && hbm && bits) {
-        HGDIOBJ old = SelectObject(memDC, hbm);
-        if (BitBlt(memDC, 0, 0, stripW, 1, screenDC, x0, sampleY, SRCCOPY)) {
-            const auto* px = static_cast<const uint8_t*>(bits);
-            constexpr int kSamples = 24;
-            std::vector<uint8_t> rs, gs, bs;
-            rs.reserve(kSamples);
-            gs.reserve(kSamples);
-            bs.reserve(kSamples);
-            for (int i = 0; i < kSamples; ++i) {
-                const int sx = (i * (stripW - 1)) / (kSamples - 1);
-                const int off = sx * 4;
-                bs.push_back(px[off + 0]);
-                gs.push_back(px[off + 1]);
-                rs.push_back(px[off + 2]);
-            }
-            std::sort(rs.begin(), rs.end());
-            std::sort(gs.begin(), gs.end());
-            std::sort(bs.begin(), bs.end());
-            const uint8_t medR = rs[rs.size() / 2];
-            const uint8_t medG = gs[gs.size() / 2];
-            const uint8_t medB = bs[bs.size() / 2];
-            const float lum = 0.2126f * medR + 0.7152f * medG + 0.0722f * medB;
-
-            if (isDockedApp) {
-                if (!hasAdaptiveBarColor_ ||
-                    std::abs(static_cast<int>(medR) - static_cast<int>(adaptiveR_)) >= 4 ||
-                    std::abs(static_cast<int>(medG) - static_cast<int>(adaptiveG_)) >= 4 ||
-                    std::abs(static_cast<int>(medB) - static_cast<int>(adaptiveB_)) >= 4) {
-                    adaptiveR_ = medR;
-                    adaptiveG_ = medG;
-                    adaptiveB_ = medB;
-                    adaptiveUseLightFg_ = (lum < 140.0f);
-                }
-                hasAdaptiveBarColor_ = true;
-            } else {
-                // On Desktop / floating window: restore clean previous-version frosted bar following isDark_.
-                hasAdaptiveBarColor_ = false;
-            }
-        }
-        SelectObject(memDC, old);
-    }
-    if (hbm) DeleteObject(hbm);
-    if (memDC) DeleteDC(memDC);
-    ReleaseDC(nullptr, screenDC);
-}
-
 void MenuBarWindow::RefreshSystemSnapshot(bool forceTray) {
     SampleExternalForeground();
-    SampleAdaptiveBarColor(false);
     auto& ss = SystemStatus::Instance();
     volume_ = ss.GetVolumeState(false);
     battery_ = ss.GetBatteryState();
@@ -495,9 +389,7 @@ void MenuBarWindow::RefreshStateAndDraw(bool force) {
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(activeAppName_))) + "|" +
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(clockText_))) + "|" +
                             std::to_string(trayItems_.size()) + "|" +
-                            (hasAdaptiveBarColor_ ? ("A" + std::to_string(adaptiveR_ / 4) + "," +
-                                                     std::to_string(adaptiveG_ / 4) + "," +
-                                                     std::to_string(adaptiveB_ / 4)) : "N") + "|" +
+                            (weather_.ok ? std::to_string(static_cast<int>(std::lround(weather_.tempC))) : "W0") + "|" +
                             (isDark_ ? "D" : "L");
 
     if (force || sig != lastSig_) {
@@ -506,6 +398,26 @@ void MenuBarWindow::RefreshStateAndDraw(bool force) {
             RenderFrame(true);
         }
     }
+}
+
+void MenuBarWindow::StepCalendarMonth(int delta) {
+    if (calViewYear_ <= 0 || calViewMonth_ <= 0) {
+        std::time_t now = std::time(nullptr);
+        std::tm tmLocal{};
+        localtime_s(&tmLocal, &now);
+        calViewYear_ = tmLocal.tm_year + 1900;
+        calViewMonth_ = tmLocal.tm_mon + 1;
+    }
+    calViewMonth_ += delta;
+    while (calViewMonth_ > 12) {
+        calViewMonth_ -= 12;
+        ++calViewYear_;
+    }
+    while (calViewMonth_ < 1) {
+        calViewMonth_ += 12;
+        --calViewYear_;
+    }
+    calViewYear_ = std::clamp(calViewYear_, 2000, 2099);
 }
 
 void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
@@ -528,9 +440,18 @@ void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
     } else if (popup_ == MenuBarPopup::Battery) {
         battery_ = SystemStatus::Instance().GetBatteryState();
     } else if (popup_ == MenuBarPopup::Clock) {
+        std::time_t now = std::time(nullptr);
+        std::tm tmLocal{};
+        localtime_s(&tmLocal, &now);
+        calViewYear_ = tmLocal.tm_year + 1900;
+        calViewMonth_ = tmLocal.tm_mon + 1;
         weather_ = CalendarWeather::Instance().GetCachedWeather();
         if (surface_.Handle()) {
             SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+        }
+    } else if (popup_ == MenuBarPopup::Weather) {
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
+        if (surface_.Handle() && weather_.locationMode != LocationMode::Unset) {
             CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
         }
     } else if (popup_ == MenuBarPopup::Network) {
@@ -613,7 +534,7 @@ void MenuBarWindow::OnOutsideClickTick() {
 
 void MenuBarWindow::OnPollTick() {
     if (hiddenByFullscreen_) return;
-    if (surface_.Handle()) {
+    if (surface_.Handle() && CalendarWeather::Instance().GetLocationMode() != LocationMode::Unset) {
         CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
     }
     RefreshStateAndDraw(false);
@@ -644,21 +565,26 @@ void MenuBarWindow::BuildBarHitLayout(float winW) {
         }
     }
     pushRight("clock", clockW);
-    if (weather_.ok) {
-        wchar_t tBuf[16]{};
-        swprintf_s(tBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
-        float tempW = 24.0f;
+    // Always display external weather pill beside date/time (shows "天气" before consent, live temp after).
+    {
+        float labelW = 26.0f;
+        std::wstring pillTxt = L"天气";
+        if (weather_.ok) {
+            wchar_t tBuf[16]{};
+            swprintf_s(tBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
+            pillTxt = tBuf;
+        }
         if (fontBar_ && ctx_.DWriteFactory()) {
             ComPtr<IDWriteTextLayout> layout;
             if (SUCCEEDED(ctx_.DWriteFactory()->CreateTextLayout(
-                    tBuf, static_cast<UINT32>(wcslen(tBuf)),
+                    pillTxt.c_str(), static_cast<UINT32>(pillTxt.size()),
                     fontBar_.Get(), 100.0f, kBarHeightDip, &layout)) && layout) {
                 DWRITE_TEXT_METRICS tm{};
                 layout->GetMetrics(&tm);
-                tempW = (std::max)(20.0f, tm.widthIncludingTrailingWhitespace);
+                labelW = (std::max)(20.0f, tm.widthIncludingTrailingWhitespace);
             }
         }
-        pushRight("weather", 22.0f + tempW + 8.0f);
+        pushRight("weather", 22.0f + labelW + 8.0f);
     }
     pushRight("control", 28.0f);
     pushRight("volume", 28.0f);
@@ -727,9 +653,19 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             rightEdge = winW - 14.0f;
             break;
         case MenuBarPopup::Clock:
-            popW = 508.0f;
-            popH = 342.0f;
+            popW = 296.0f;
+            popH = 346.0f;
             rightEdge = winW - 14.0f;
+            break;
+        case MenuBarPopup::Weather:
+            if (weather_.locationMode == LocationMode::Unset && !weather_.ok) {
+                popW = 276.0f;
+                popH = 222.0f;
+            } else {
+                popW = 264.0f;
+                popH = 342.0f;
+            }
+            rightEdge = winW - 96.0f;
             break;
         default:
             return D2D1::RectF(0, 0, 0, 0);
@@ -831,7 +767,8 @@ void MenuBarWindow::OnLeftButtonUp(int px, int py) {
             else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
             else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
             else if (h.id == "control") OpenPopup(MenuBarPopup::ControlCenter);
-            else if (h.id == "clock" || h.id == "weather") OpenPopup(MenuBarPopup::Clock);
+            else if (h.id == "clock") OpenPopup(MenuBarPopup::Clock);
+            else if (h.id == "weather") OpenPopup(MenuBarPopup::Weather);
             else if (h.id == "ime") {
                 SystemStatus::Instance().ToggleIme(lastExternalFgHwnd_);
                 ime_ = SystemStatus::Instance().GetImeState(lastExternalFgHwnd_);
@@ -1070,16 +1007,44 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
                 PostMessageW(hwnd, kWmWifiAsyncDone, 2, 1);
             }
         }).detach();
-    } else if (hit.id == "weather-refresh") {
+    } else if (hit.id == "cal-prev") {
+        StepCalendarMonth(-1);
+        RenderFrame(true);
+    } else if (hit.id == "cal-next") {
+        StepCalendarMonth(1);
+        RenderFrame(true);
+    } else if (hit.id == "cal-today") {
+        std::time_t now = std::time(nullptr);
+        std::tm tmLocal{};
+        localtime_s(&tmLocal, &now);
+        calViewYear_ = tmLocal.tm_year + 1900;
+        calViewMonth_ = tmLocal.tm_mon + 1;
+        RenderFrame(true);
+    } else if (hit.id == "weather-consent-auto") {
+        CalendarWeather::Instance().EnableAutoLocationWithConsent();
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
         weather_.loading = true;
+        UpdateWindowBounds();
         RenderFrame(true);
         CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, true);
-    } else if (hit.id == "weather-location") {
-        if (PromptWeatherLocation()) {
-            weather_ = CalendarWeather::Instance().GetCachedWeather();
+    } else if (hit.id == "weather-refresh") {
+        if (CalendarWeather::Instance().GetLocationMode() != LocationMode::Unset) {
             weather_.loading = true;
             RenderFrame(true);
             CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, true);
+        }
+    } else if (hit.id == "weather-location") {
+        if (PromptWeatherLocation()) {
+            weather_ = CalendarWeather::Instance().GetCachedWeather();
+            if (weather_.locationMode != LocationMode::Unset) {
+                weather_.loading = true;
+                UpdateWindowBounds();
+                RenderFrame(true);
+                CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, true);
+            } else {
+                UpdateWindowBounds();
+                RenderFrame(true);
+            }
         }
     } else if (hit.id == "open-power-settings") {
         ClosePopup();
@@ -1170,8 +1135,22 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
             return 0;
         }
+        case WM_MOUSEWHEEL: {
+            if (popup_ == MenuBarPopup::Clock) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (delta != 0) {
+                    StepCalendarMonth(delta > 0 ? -1 : 1);
+                    RenderFrame(true);
+                }
+                return 0;
+            }
+            break;
+        }
         case kWmWeatherDone: {
             weather_ = CalendarWeather::Instance().GetCachedWeather();
+            if (popup_ == MenuBarPopup::Weather) {
+                UpdateWindowBounds();
+            }
             if (!hiddenByFullscreen_) {
                 RenderFrame(true);
             }
@@ -1183,20 +1162,11 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             else if (wParam == kTimerFgWatch) {
                 if (hiddenByFullscreen_ || popup_ != MenuBarPopup::None) return 0;
                 const HWND prevFg = lastExternalFgHwnd_;
-                const bool prevHas = hasAdaptiveBarColor_;
-                const uint8_t prevR = adaptiveR_;
-                const uint8_t prevG = adaptiveG_;
-                const uint8_t prevB = adaptiveB_;
                 SampleExternalForeground();
-                if (lastExternalFgHwnd_ != prevFg || (GetTickCount64() - lastColorSampleAt_ > 1500)) {
+                if (lastExternalFgHwnd_ != prevFg) {
                     const std::wstring prevName = activeAppName_;
-                    if (lastExternalFgHwnd_ != prevFg) {
-                        activeAppName_ = SystemStatus::Instance().GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
-                    }
-                    SampleAdaptiveBarColor(lastExternalFgHwnd_ != prevFg);
-                    if (activeAppName_ != prevName ||
-                        hasAdaptiveBarColor_ != prevHas ||
-                        adaptiveR_ != prevR || adaptiveG_ != prevG || adaptiveB_ != prevB) {
+                    activeAppName_ = SystemStatus::Instance().GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
+                    if (activeAppName_ != prevName) {
                         RenderFrame(true);
                     }
                 }
@@ -2275,7 +2245,7 @@ struct CityModalState {
         brush->SetColor(hoveredId == "auto" ? rowHov : rowBg);
         rt->FillRoundedRectangle(D2D1::RoundedRect(autoBtnRect, 9.0f, 9.0f), brush.Get());
         brush->SetColor(appleBlue);
-        rt->DrawTextW(L"恢复自动定位", 6, fontBtn.Get(), autoBtnRect, brush.Get());
+        rt->DrawTextW(L"允许自动定位", 6, fontBtn.Get(), autoBtnRect, brush.Get());
 
         brush->SetColor(hoveredId == "cancel"
             ? (isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f))
@@ -2366,7 +2336,7 @@ LRESULT CALLBACK CityModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 return 0;
             }
             if (PointInRectF(st->autoBtnRect, dx, dy)) {
-                CalendarWeather::Instance().ClearCustomLocation();
+                CalendarWeather::Instance().EnableAutoLocationWithConsent();
                 st->changed = true;
                 st->done = true;
                 return 0;
@@ -2909,8 +2879,16 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         std::time_t now = std::time(nullptr);
         std::tm tmLocal{};
         localtime_s(&tmLocal, &now);
-        const int year = tmLocal.tm_year + 1900;
-        const int mon = tmLocal.tm_mon + 1;
+        const int todayYear = tmLocal.tm_year + 1900;
+        const int todayMon = tmLocal.tm_mon + 1;
+        const int todayDay = tmLocal.tm_mday;
+        if (calViewYear_ <= 0 || calViewMonth_ <= 0) {
+            calViewYear_ = todayYear;
+            calViewMonth_ = todayMon;
+        }
+        const int viewYear = calViewYear_;
+        const int viewMon = calViewMonth_;
+        const bool isCurrentMonth = (viewYear == todayYear && viewMon == todayMon);
         const std::string cc = weather_.countryCode.empty()
             ? CalendarWeather::DetectFallbackCountryCode()
             : weather_.countryCode;
@@ -2920,12 +2898,8 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         };
         static const wchar_t* kWeekShort[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
 
-        const float leftColW = 266.0f;
-        const float rightX = pr.left + pad + leftColW + 10.0f;
-        const float rightW = pr.right - pad - rightX;
-
-        // ===== Left Top: Hero Time & Date Bento Card =====
-        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.left + pad + leftColW, pr.top + 80.0f);
+        // Top: Hero Time & Date Bento Card
+        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.top + 80.0f);
         DrawBentoCard(rt, heroCard, 14.0f);
 
         wchar_t timeBuf[32]{};
@@ -2934,14 +2908,14 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                  D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 4.0f, heroCard.right - 8.0f, heroCard.top + 42.0f),
                  fg);
 
-        const DayTag todayTag = CalendarWeather::GetDayTag(year, mon, tmLocal.tm_mday, cc);
+        const DayTag todayTag = CalendarWeather::GetDayTag(todayYear, todayMon, todayDay, cc);
         wchar_t dateBuf[96]{};
         if (todayTag.kind != DayTagKind::None) {
             swprintf_s(dateBuf, L"%d年%d月%d日 · %s · %s",
-                       year, mon, tmLocal.tm_mday, kWeekFull[tmLocal.tm_wday % 7], todayTag.label.c_str());
+                       todayYear, todayMon, todayDay, kWeekFull[tmLocal.tm_wday % 7], todayTag.label.c_str());
         } else {
             swprintf_s(dateBuf, L"%d年%d月%d日 · %s",
-                       year, mon, tmLocal.tm_mday, kWeekFull[tmLocal.tm_wday % 7]);
+                       todayYear, todayMon, todayDay, kWeekFull[tmLocal.tm_wday % 7]);
         }
         if (fontSub_) {
             fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2951,22 +2925,30 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        // ===== Left Bottom: Region-Aware Monthly Calendar (Holidays + 24 Solar Terms) =====
-        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 90.0f, pr.left + pad + leftColW, pr.bottom - pad);
+        // Bottom: Standalone Interactive Monthly Calendar Card (‹ 今天 › + Holidays & 24 Solar Terms)
+        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 90.0f, pr.right - pad, pr.bottom - pad);
         DrawBentoCard(rt, calCard, 14.0f);
 
         wchar_t monthBuf[32]{};
-        swprintf_s(monthBuf, L"%d年 %d月", year, mon);
+        swprintf_s(monthBuf, L"%d年 %d月", viewYear, viewMon);
         drawText(monthBuf, fontTitle_.Get(),
-                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 6.0f, calCard.left + 150.0f, calCard.top + 26.0f),
+                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 7.0f, calCard.left + 132.0f, calCard.top + 27.0f),
                  fg);
-        const std::wstring regName = CalendarWeather::RegionDisplayName(cc);
-        if (fontSub_) {
-            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            drawText(regName, fontSub_.Get(),
-                     D2D1::RectF(calCard.right - 90.0f, calCard.top + 6.0f, calCard.right - 12.0f, calCard.top + 26.0f),
-                     muted);
-            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        const D2D1_RECT_F nextBtn = D2D1::RectF(calCard.right - 34.0f, calCard.top + 7.0f, calCard.right - 10.0f, calCard.top + 27.0f);
+        const D2D1_RECT_F prevBtn = D2D1::RectF(nextBtn.left - 28.0f, calCard.top + 7.0f, nextBtn.left - 4.0f, calCard.top + 27.0f);
+        DrawBentoCard(rt, prevBtn, 6.0f, hoveredPopupId_ == "cal-prev");
+        DrawBentoCard(rt, nextBtn, 6.0f, hoveredPopupId_ == "cal-next");
+        popupHits_.push_back({"cal-prev", prevBtn, -1, -1});
+        popupHits_.push_back({"cal-next", nextBtn, -1, -1});
+        drawText(L"‹", fontTitle_.Get(), D2D1::RectF(prevBtn.left + 7.0f, prevBtn.top - 1.0f, prevBtn.right, prevBtn.bottom - 1.0f), fg);
+        drawText(L"›", fontTitle_.Get(), D2D1::RectF(nextBtn.left + 8.0f, nextBtn.top - 1.0f, nextBtn.right, nextBtn.bottom - 1.0f), fg);
+
+        if (!isCurrentMonth) {
+            const D2D1_RECT_F todayBtn = D2D1::RectF(prevBtn.left - 40.0f, calCard.top + 7.0f, prevBtn.left - 4.0f, calCard.top + 27.0f);
+            DrawBentoCard(rt, todayBtn, 6.0f, hoveredPopupId_ == "cal-today");
+            popupHits_.push_back({"cal-today", todayBtn, -1, -1});
+            drawText(L"今天", fontSmallCenter_.Get(), todayBtn, appleBlue);
         }
 
         const float gridLeft = calCard.left + 8.0f;
@@ -2976,22 +2958,22 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         for (int c = 0; c < 7; ++c) {
             const float cx0 = gridLeft + static_cast<float>(c) * colW;
             drawText(kWeekShort[c], fontSmallCenter_.Get(),
-                     D2D1::RectF(cx0, calCard.top + 26.0f, cx0 + colW, calCard.top + 43.0f),
+                     D2D1::RectF(cx0, calCard.top + 29.0f, cx0 + colW, calCard.top + 46.0f),
                      muted);
         }
 
         std::tm firstDay{};
-        firstDay.tm_year = tmLocal.tm_year;
-        firstDay.tm_mon = tmLocal.tm_mon;
+        firstDay.tm_year = viewYear - 1900;
+        firstDay.tm_mon = viewMon - 1;
         firstDay.tm_mday = 1;
         firstDay.tm_hour = 12;
         std::mktime(&firstDay);
         const int startCol = firstDay.tm_wday;
-        const bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        const bool isLeap = (viewYear % 4 == 0 && viewYear % 100 != 0) || (viewYear % 400 == 0);
         static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-        const int totalDays = (mon == 2 && isLeap) ? 29 : kDaysInMonth[(mon - 1) % 12];
+        const int totalDays = (viewMon == 2 && isLeap) ? 29 : kDaysInMonth[(viewMon - 1) % 12];
 
-        const float rowTop = calCard.top + 45.0f;
+        const float rowTop = calCard.top + 48.0f;
         const float rowH = 31.0f;
         const D2D1_COLOR_F holidayCol = Rgba(255, 59, 48, 0.96f);
         const D2D1_COLOR_F termCol = isDark_ ? Rgba(56, 189, 248, 0.95f) : Rgba(2, 132, 199, 0.95f);
@@ -3004,8 +2986,8 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
             const float cx0 = gridLeft + static_cast<float>(c) * colW;
             const float cy0 = rowTop + static_cast<float>(r) * rowH;
-            const DayTag tag = CalendarWeather::GetDayTag(year, mon, d, cc);
-            const bool isToday = (d == tmLocal.tm_mday);
+            const DayTag tag = CalendarWeather::GetDayTag(viewYear, viewMon, d, cc);
+            const bool isToday = (isCurrentMonth && d == todayDay);
 
             if (isToday) {
                 const float badgeY = tag.kind != DayTagKind::None ? (cy0 + 9.5f) : (cy0 + rowH * 0.44f);
@@ -3026,9 +3008,12 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                          tCol);
             }
         }
+        return;
+    }
 
-        // ===== Right Column: Live Open-Meteo 5-Day Weather Bento Card =====
-        const D2D1_RECT_F wCard = D2D1::RectF(rightX, pr.top + pad, rightX + rightW, pr.bottom - pad);
+    if (popup_ == MenuBarPopup::Weather) {
+        const float pad = 12.0f;
+        const D2D1_RECT_F wCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.bottom - pad);
         {
             D2D1_GRADIENT_STOP wStops[2] = {
                 {0.0f, isDark_ ? Rgba(36, 54, 82, 0.72f) : Rgba(224, 240, 255, 0.78f)},
@@ -3047,7 +3032,44 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             rt->DrawRoundedRectangle(D2D1::RoundedRect(wCard, 14.0f, 14.0f), brush_.Get(), 0.8f);
         }
 
-        // Top row: city + 切换 + 刷新 buttons
+        // Strict Privacy Gate: Ask user consent before ever touching IP geolocation!
+        if (weather_.locationMode == LocationMode::Unset && !weather_.ok) {
+            const float wcx = (wCard.left + wCard.right) * 0.5f;
+            DrawWeatherGlyph(rt, wcx, wCard.top + 38.0f, 38.0f, 2, true);
+            if (fontTitle_) {
+                fontTitle_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                drawText(L"天气位置授权", fontTitle_.Get(),
+                         D2D1::RectF(wCard.left + 12.0f, wCard.top + 60.0f, wCard.right - 12.0f, wCard.top + 84.0f),
+                         fg);
+                fontTitle_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            drawText(L"为保护隐私，不会擅自获取您的位置", fontSmallCenter_.Get(),
+                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 84.0f, wCard.right - 10.0f, wCard.top + 102.0f),
+                     muted);
+            drawText(L"请手动添加城市，或授权自动定位", fontSmallCenter_.Get(),
+                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 101.0f, wCard.right - 10.0f, wCard.top + 119.0f),
+                     muted);
+
+            const D2D1_RECT_F manualBtn = D2D1::RectF(wCard.left + 18.0f, wCard.top + 128.0f, wCard.right - 18.0f, wCard.top + 158.0f);
+            const D2D1_RECT_F autoBtn = D2D1::RectF(wCard.left + 18.0f, wCard.top + 166.0f, wCard.right - 18.0f, wCard.top + 194.0f);
+            popupHits_.push_back({"weather-location", manualBtn, -1, -1});
+            popupHits_.push_back({"weather-consent-auto", autoBtn, -1, -1});
+
+            brush_->SetColor(hoveredPopupId_ == "weather-location" ? Rgba(0, 108, 232, 1.0f) : appleBlue);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(manualBtn, 9.0f, 9.0f), brush_.Get());
+            drawText(L"手动选择城市", fontSmallCenter_.Get(), manualBtn, D2D1::ColorF(1, 1, 1, 1));
+
+            DrawBentoCard(rt, autoBtn, 9.0f, hoveredPopupId_ == "weather-consent-auto");
+            drawText(L"允许自动定位", fontSmallCenter_.Get(), autoBtn, fg);
+            return;
+        }
+
+        // Dedicated 5-day live Weather view
+        const std::string cc = weather_.countryCode.empty()
+            ? CalendarWeather::DetectFallbackCountryCode()
+            : weather_.countryCode;
+        const std::wstring regName = CalendarWeather::RegionDisplayName(cc);
+
         const D2D1_RECT_F refBtn = D2D1::RectF(wCard.right - 44.0f, wCard.top + 10.0f, wCard.right - 10.0f, wCard.top + 30.0f);
         const D2D1_RECT_F locBtn = D2D1::RectF(refBtn.left - 38.0f, wCard.top + 10.0f, refBtn.left - 4.0f, wCard.top + 30.0f);
         DrawBentoCard(rt, locBtn, 7.0f, hoveredPopupId_ == "weather-location");
@@ -3063,24 +3085,23 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                  fg);
 
         if (weather_.ok) {
-            // Compact current weather header
-            DrawWeatherGlyph(rt, wCard.left + 38.0f, wCard.top + 64.0f, 38.0f, weather_.wmoCode, weather_.isDay);
+            DrawWeatherGlyph(rt, wCard.left + 44.0f, wCard.top + 64.0f, 38.0f, weather_.wmoCode, weather_.isDay);
 
             wchar_t tempBuf[24]{};
             swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
             drawText(tempBuf, fontWeatherTemp_.Get(),
-                     D2D1::RectF(wCard.left + 64.0f, wCard.top + 40.0f, wCard.left + 132.0f, wCard.top + 82.0f),
+                     D2D1::RectF(wCard.left + 72.0f, wCard.top + 40.0f, wCard.left + 144.0f, wCard.top + 82.0f),
                      fg);
 
             drawText(weather_.conditionText, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 126.0f, wCard.top + 48.0f, wCard.right - 10.0f, wCard.top + 66.0f),
+                     D2D1::RectF(wCard.left + 140.0f, wCard.top + 48.0f, wCard.right - 10.0f, wCard.top + 66.0f),
                      fg);
             wchar_t hlBuf[32]{};
             swprintf_s(hlBuf, L"%d°/%d°",
                        static_cast<int>(std::lround(weather_.tempMinC)),
                        static_cast<int>(std::lround(weather_.tempMaxC)));
             drawText(hlBuf, fontSmallCenter_.Get(),
-                     D2D1::RectF(wCard.left + 126.0f, wCard.top + 65.0f, wCard.right - 10.0f, wCard.top + 83.0f),
+                     D2D1::RectF(wCard.left + 140.0f, wCard.top + 65.0f, wCard.right - 10.0f, wCard.top + 83.0f),
                      muted);
 
             wchar_t metaBuf[64]{};
@@ -3100,7 +3121,6 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                      D2D1::RectF(wCard.left + 14.0f, wCard.top + 122.0f, wCard.right - 14.0f, wCard.top + 140.0f),
                      muted);
 
-            // 5-day forecast rows
             const float fTop = wCard.top + 144.0f;
             const float fRowH = 29.0f;
             const size_t nDays = (std::min)(size_t{5}, weather_.daily.size());
@@ -3108,9 +3128,9 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                 const auto& df = weather_.daily[i];
                 const float ry = fTop + static_cast<float>(i) * fRowH;
                 drawText(df.dayLabel, fontBody_.Get(),
-                         D2D1::RectF(wCard.left + 14.0f, ry, wCard.left + 72.0f, ry + fRowH),
+                         D2D1::RectF(wCard.left + 14.0f, ry, wCard.left + 76.0f, ry + fRowH),
                          (i == 0) ? fg : muted);
-                DrawWeatherGlyph(rt, (wCard.left + wCard.right) * 0.5f - 4.0f, ry + fRowH * 0.5f, 18.0f, df.wmoCode, true);
+                DrawWeatherGlyph(rt, (wCard.left + wCard.right) * 0.5f - 2.0f, ry + fRowH * 0.5f, 18.0f, df.wmoCode, true);
                 wchar_t rangeBuf[32]{};
                 swprintf_s(rangeBuf, L"%d°  /  %d°",
                            static_cast<int>(std::lround(df.tempMinC)),
@@ -3118,7 +3138,7 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                 if (fontBody_) {
                     fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                     drawText(rangeBuf, fontBody_.Get(),
-                             D2D1::RectF(wCard.left + 114.0f, ry, wCard.right - 14.0f, ry + fRowH),
+                             D2D1::RectF(wCard.left + 122.0f, ry, wCard.right - 14.0f, ry + fRowH),
                              fg);
                     fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
@@ -3131,10 +3151,9 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
                      muted);
         }
 
-        // Source & location mode footer
         if (fontMicroCenter_) {
             const std::wstring footer = std::wstring(L"Open-Meteo · ") +
-                (weather_.isCustomLocation ? L"已手动指定地区" : L"自动 IP 定位");
+                (weather_.isCustomLocation ? L"已手动指定地区" : L"已授权自动定位");
             drawText(footer, fontMicroCenter_.Get(),
                      D2D1::RectF(wCard.left + 8.0f, wCard.bottom - 22.0f, wCard.right - 8.0f, wCard.bottom - 6.0f),
                      muted);
@@ -3388,22 +3407,15 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
     const float winW = static_cast<float>(surface_.Width()) / surface_.Scale();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    // Clean frosted top bar:
-    // - On Desktop / floating windows: restore the crisp previous-version frosted strip following isDark_.
-    // - On maximized / top-docked apps: blend seamlessly with the active app header's median color.
-    const bool useLightBarFg = hasAdaptiveBarColor_ ? adaptiveUseLightFg_ : isDark_;
-    if (hasAdaptiveBarColor_) {
-        brush_->SetColor(Rgba(adaptiveR_, adaptiveG_, adaptiveB_, 0.95f));
-    } else {
-        brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
-    }
+    // 100% uniform frosted top bar across Desktop and ALL applications (consistent visual identity).
+    brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
     rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, winW, kBarHeightDip), brush_.Get());
-    brush_->SetColor(useLightBarFg ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.08f));
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.08f));
     rt->DrawLine(D2D1::Point2F(0.0f, kBarHeightDip - 0.5f), D2D1::Point2F(winW, kBarHeightDip - 0.5f), brush_.Get(), 1.0f);
 
-    const D2D1_COLOR_F fg = useLightBarFg ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
-    const D2D1_COLOR_F hoverBg = useLightBarFg ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.08f);
-    const D2D1_COLOR_F activeBg = useLightBarFg ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.14f);
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
+    const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f);
+    const D2D1_COLOR_F activeBg = isDark_ ? Rgba(255, 255, 255, 0.20f) : Rgba(15, 23, 42, 0.13f);
 
     // Left: Active app name ONLY.
     if (fontBarBold_ && !activeAppName_.empty()) {
@@ -3423,7 +3435,8 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
             (h.id == "battery" && popup_ == MenuBarPopup::Battery) ||
             (h.id == "volume" && popup_ == MenuBarPopup::Volume) ||
             (h.id == "control" && popup_ == MenuBarPopup::ControlCenter) ||
-            ((h.id == "clock" || h.id == "weather") && popup_ == MenuBarPopup::Clock);
+            (h.id == "clock" && popup_ == MenuBarPopup::Clock) ||
+            (h.id == "weather" && popup_ == MenuBarPopup::Weather);
         if (isActive || hoveredBarId_ == h.id) {
             brush_->SetColor(isActive ? activeBg : hoverBg);
             rt->FillRoundedRectangle(D2D1::RoundedRect(h.rect, 6.0f, 6.0f), brush_.Get());
@@ -3467,12 +3480,16 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
         } else if (h.id == "control") {
             DrawControlCenterGlyph(rt, cx, cy, fg);
         } else if (h.id == "weather") {
-            DrawWeatherGlyph(rt, h.rect.left + 13.0f, cy, 14.0f, weather_.wmoCode, weather_.isDay);
-            wchar_t tBuf[16]{};
-            swprintf_s(tBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
+            DrawWeatherGlyph(rt, h.rect.left + 13.0f, cy, 14.0f, weather_.ok ? weather_.wmoCode : 2, weather_.ok ? weather_.isDay : true);
+            std::wstring pillTxt = L"天气";
+            if (weather_.ok) {
+                wchar_t tBuf[16]{};
+                swprintf_s(tBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
+                pillTxt = tBuf;
+            }
             if (fontBar_) {
                 brush_->SetColor(fg);
-                rt->DrawTextW(tBuf, static_cast<UINT32>(wcslen(tBuf)), fontBar_.Get(),
+                rt->DrawTextW(pillTxt.c_str(), static_cast<UINT32>(pillTxt.size()), fontBar_.Get(),
                               D2D1::RectF(h.rect.left + 23.0f, 0.0f, h.rect.right - 3.0f, kBarHeightDip), brush_.Get());
             }
         } else if (h.id == "clock") {
@@ -3501,7 +3518,15 @@ bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std:
         wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(false);
     }
     if (popup == MenuBarPopup::Clock) {
-        weather_ = CalendarWeather::Instance().FetchWeatherSync();
+        std::time_t now = std::time(nullptr);
+        std::tm tmLocal{};
+        localtime_s(&tmLocal, &now);
+        calViewYear_ = tmLocal.tm_year + 1900;
+        calViewMonth_ = tmLocal.tm_mon + 1;
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
+    }
+    if (popup == MenuBarPopup::Weather) {
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
     }
     UpdateWindowBounds();
     const bool ok = RenderFrame(false);

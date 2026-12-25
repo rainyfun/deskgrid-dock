@@ -20,6 +20,12 @@ struct DayTag {
     std::wstring label;
 };
 
+enum class LocationMode {
+    Unset,         // Strict privacy default: zero geolocation or weather requests
+    AutoConsented, // User explicitly consented to IP geolocation
+    Custom,        // User manually selected a city
+};
+
 struct DailyForecast {
     std::wstring dayLabel;
     int wmoCode = 0;
@@ -40,6 +46,7 @@ struct WeatherSnapshot {
     bool loading = false;
     bool ok = false;
     bool isCustomLocation = false;
+    LocationMode locationMode = LocationMode::Unset;
 
     std::wstring city;
     std::string countryCode;
@@ -71,12 +78,15 @@ public:
 
     std::vector<GeoLocationOption> SearchCities(const std::wstring& query);
     void SetCustomLocation(const GeoLocationOption& loc);
+    void EnableAutoLocationWithConsent();
+    void DisableLocation();
     void ClearCustomLocation();
+    LocationMode GetLocationMode() const;
     bool HasCustomLocation() const;
 
     WeatherSnapshot GetCachedWeather() const;
     void RefreshWeatherAsync(HWND notifyHwnd, UINT notifyMsg, bool force = false);
-    WeatherSnapshot FetchWeatherSync();
+    WeatherSnapshot FetchWeatherSync(bool allowPreviewFallback = false);
 
 private:
     CalendarWeather() = default;
@@ -85,7 +95,7 @@ private:
 
     mutable std::mutex mu_;
     bool locLoaded_ = false;
-    bool hasCustomLoc_ = false;
+    LocationMode locationMode_ = LocationMode::Unset;
     GeoLocationOption customLoc_{};
     WeatherSnapshot cache_{};
     ULONGLONG cacheAt_ = 0;

@@ -329,7 +329,7 @@ std::wstring CalendarWeather::LocationConfigPath() {
 void CalendarWeather::LoadSavedLocationLocked() {
     if (locLoaded_) return;
     locLoaded_ = true;
-    hasCustomLoc_ = false;
+    locationMode_ = LocationMode::Unset;
     const std::filesystem::path fp(LocationConfigPath());
     std::error_code ec;
     if (!std::filesystem::exists(fp, ec)) return;
@@ -337,11 +337,14 @@ void CalendarWeather::LoadSavedLocationLocked() {
         std::ifstream in(fp, std::ios::binary);
         nlohmann::json j;
         in >> j;
-        if (j.value("mode", "auto") == "custom") {
+        const std::string mode = j.value("mode", "unset");
+        if (mode == "auto") {
+            locationMode_ = LocationMode::AutoConsented;
+        } else if (mode == "custom") {
             const double lat = JsonToDouble(j, "lat", 0.0);
             const double lon = JsonToDouble(j, "lon", 0.0);
             if (lat != 0.0 || lon != 0.0) {
-                hasCustomLoc_ = true;
+                locationMode_ = LocationMode::Custom;
                 customLoc_.name = AppLauncher::Utf8ToWide(j.value("name", ""));
                 customLoc_.admin = AppLauncher::Utf8ToWide(j.value("admin", ""));
                 customLoc_.countryCode = j.value("countryCode", "");
@@ -357,7 +360,7 @@ void CalendarWeather::SaveLocationLocked() const {
     std::error_code ec;
     std::filesystem::create_directories(fp.parent_path(), ec);
     nlohmann::json j;
-    if (hasCustomLoc_) {
+    if (locationMode_ == LocationMode::Custom) {
         j = {
             {"mode", "custom"},
             {"name", AppLauncher::WideToUtf8(customLoc_.name)},
@@ -366,8 +369,10 @@ void CalendarWeather::SaveLocationLocked() const {
             {"lat", customLoc_.lat},
             {"lon", customLoc_.lon},
         };
-    } else {
+    } else if (locationMode_ == LocationMode::AutoConsented) {
         j = {{"mode", "auto"}};
+    } else {
+        j = {{"mode", "unset"}};
     }
     std::ofstream out(fp, std::ios::binary | std::ios::trunc);
     if (out.is_open()) {
@@ -376,32 +381,53 @@ void CalendarWeather::SaveLocationLocked() const {
     }
 }
 
-bool CalendarWeather::HasCustomLocation() const {
+LocationMode CalendarWeather::GetLocationMode() const {
     std::lock_guard<std::mutex> lock(mu_);
     const_cast<CalendarWeather*>(this)->LoadSavedLocationLocked();
-    return hasCustomLoc_;
+    return locationMode_;
+}
+
+bool CalendarWeather::HasCustomLocation() const {
+    return GetLocationMode() == LocationMode::Custom;
 }
 
 void CalendarWeather::SetCustomLocation(const GeoLocationOption& loc) {
     std::lock_guard<std::mutex> lock(mu_);
     locLoaded_ = true;
-    hasCustomLoc_ = true;
+    locationMode_ = LocationMode::Custom;
     customLoc_ = loc;
     SaveLocationLocked();
     cacheAt_ = 0;
+    cache_.locationMode = LocationMode::Custom;
     cache_.city = loc.name;
     cache_.countryCode = loc.countryCode;
     cache_.isCustomLocation = true;
 }
 
-void CalendarWeather::ClearCustomLocation() {
+void CalendarWeather::EnableAutoLocationWithConsent() {
     std::lock_guard<std::mutex> lock(mu_);
     locLoaded_ = true;
-    hasCustomLoc_ = false;
+    locationMode_ = LocationMode::AutoConsented;
     customLoc_ = {};
     SaveLocationLocked();
     cacheAt_ = 0;
+    cache_.locationMode = LocationMode::AutoConsented;
     cache_.isCustomLocation = false;
+}
+
+void CalendarWeather::DisableLocation() {
+    std::lock_guard<std::mutex> lock(mu_);
+    locLoaded_ = true;
+    locationMode_ = LocationMode::Unset;
+    customLoc_ = {};
+    SaveLocationLocked();
+    cacheAt_ = 0;
+    cache_ = {};
+    cache_.locationMode = LocationMode::Unset;
+}
+
+void CalendarWeather::ClearCustomLocation() {
+    DisableLocation();
 }
 
 std::vector<GeoLocationOption> CalendarWeather::SearchCities(const std::wstring& query) {
@@ -439,33 +465,41 @@ std::vector<GeoLocationOption> CalendarWeather::SearchCities(const std::wstring&
 WeatherSnapshot CalendarWeather::GetCachedWeather() const {
     std::lock_guard<std::mutex> lock(mu_);
     const_cast<CalendarWeather*>(this)->LoadSavedLocationLocked();
-    return cache_;
+    WeatherSnapshot out = cache_;
+    out.locationMode = locationMode_;
+    return out;
 }
 
-WeatherSnapshot CalendarWeather::FetchWeatherSync() {
+WeatherSnapshot CalendarWeather::FetchWeatherSync(bool allowPreviewFallback) {
     WeatherSnapshot snap;
     snap.loading = false;
     snap.loaded = true;
     snap.countryCode = DetectFallbackCountryCode();
 
-    bool useCustom = false;
+    LocationMode mode = LocationMode::Unset;
     GeoLocationOption custom{};
     {
         std::lock_guard<std::mutex> lock(mu_);
         LoadSavedLocationLocked();
-        useCustom = hasCustomLoc_;
+        mode = locationMode_;
         custom = customLoc_;
+    }
+    snap.locationMode = mode;
+
+    // Strict privacy: never contact geolocation or weather APIs until user chooses a city or grants consent.
+    if (mode == LocationMode::Unset && !allowPreviewFallback) {
+        return snap;
     }
 
     bool gotGeo = false;
-    if (useCustom) {
+    if (mode == LocationMode::Custom) {
         snap.isCustomLocation = true;
         snap.city = custom.name;
         snap.countryCode = custom.countryCode.empty() ? DetectFallbackCountryCode() : custom.countryCode;
         snap.lat = custom.lat;
         snap.lon = custom.lon;
         gotGeo = true;
-    } else {
+    } else if (mode == LocationMode::AutoConsented || allowPreviewFallback) {
         // 1. Resolve location via open IP geolocation (GeoJS -> fallback ipwho.is).
         const std::string geo1 = HttpGetUtf8(L"get.geojs.io", L"/v1/ip/geo.json", 4000);
         if (!geo1.empty()) {
@@ -577,6 +611,12 @@ void CalendarWeather::RefreshWeatherAsync(HWND notifyHwnd, UINT notifyMsg, bool 
     const ULONGLONG now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(mu_);
+        LoadSavedLocationLocked();
+        if (locationMode_ == LocationMode::Unset) {
+            cache_.locationMode = LocationMode::Unset;
+            cache_.loading = false;
+            return;
+        }
         if (!force && cache_.ok && cacheAt_ != 0 && (now - cacheAt_ < kWeatherCacheMs)) {
             return;
         }
@@ -586,7 +626,7 @@ void CalendarWeather::RefreshWeatherAsync(HWND notifyHwnd, UINT notifyMsg, bool 
     if (inFlight_.exchange(true)) return;
 
     std::thread([this, notifyHwnd, notifyMsg]() {
-        WeatherSnapshot snap = FetchWeatherSync();
+        WeatherSnapshot snap = FetchWeatherSync(false);
         {
             std::lock_guard<std::mutex> lock(mu_);
             cache_.loading = false;

@@ -23,6 +23,7 @@ enum class MenuBarPopup {
     Volume,
     ControlCenter,
     Clock,
+    Weather,
 };
 
 struct MenuBarCallbacks {
@@ -99,8 +100,8 @@ private:
     void UploadTrayBitmaps();
 
     void SampleExternalForeground();
-    void SampleAdaptiveBarColor(bool force = false);
     void RefreshSystemSnapshot(bool forceTray = false);
+    void StepCalendarMonth(int delta);
     void BuildBarHitLayout(float winW);
     D2D1_RECT_F ComputePopupRect(float winW) const;
 
@@ -148,14 +149,9 @@ private:
     MenuBarCallbacks callbacks_;
 
     bool isDark_ = false;
-    bool hasAdaptiveBarColor_ = false;
-    uint8_t adaptiveR_ = 246;
-    uint8_t adaptiveG_ = 248;
-    uint8_t adaptiveB_ = 252;
-    bool adaptiveUseLightFg_ = false;
-    HWND lastSampledFgHwnd_ = nullptr;
-    ULONGLONG lastColorSampleAt_ = 0;
     bool registerAppBar_ = true;
+    int calViewYear_ = 0;
+    int calViewMonth_ = 0;
     bool appBarRegistered_ = false;
     bool hiddenByFullscreen_ = false;
     bool trackingLeave_ = false;
