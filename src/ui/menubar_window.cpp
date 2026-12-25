@@ -1010,51 +1010,414 @@ void MenuBarWindow::DrawToggleSwitch(ID2D1DCRenderTarget* rt, const D2D1_RECT_F&
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, knobY), knobR, knobR), brush_.Get());
 }
 
+void MenuBarWindow::DrawDeskGridLogoGlyph(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect) {
+    const float w = rect.right - rect.left;
+    const float sx = w / 48.0f;
+    const float sy = (rect.bottom - rect.top) / 48.0f;
+    auto R = [&](float x, float y, float rw, float rh, float rad) {
+        return D2D1::RoundedRect(
+            D2D1::RectF(rect.left + x * sx, rect.top + y * sy,
+                        rect.left + (x + rw) * sx, rect.top + (y + rh) * sy),
+            rad * sx, rad * sy);
+    };
+
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, Rgba(56, 189, 248, 1.0f)},
+        {0.52f, Rgba(37, 99, 235, 1.0f)},
+        {1.0f, Rgba(79, 70, 229, 1.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> sc;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &sc))) {
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(rect.left, rect.top),
+                    D2D1::Point2F(rect.right, rect.bottom)),
+                sc.Get(), &grad))) {
+            rt->FillRoundedRectangle(R(2.0f, 2.0f, 44.0f, 44.0f, 11.0f), grad.Get());
+        }
+    }
+    brush_->SetColor(Rgba(255, 255, 255, 0.30f));
+    rt->DrawRoundedRectangle(R(2.75f, 2.75f, 42.5f, 42.5f, 10.25f), brush_.Get(), (std::max)(0.8f, 1.0f * sx));
+    brush_->SetColor(Rgba(255, 255, 255, 0.44f));
+    rt->FillRoundedRectangle(R(13.0f, 11.0f, 22.0f, 5.0f, 2.5f), brush_.Get());
+    brush_->SetColor(Rgba(255, 255, 255, 0.72f));
+    rt->FillRoundedRectangle(R(10.5f, 16.5f, 27.0f, 5.5f, 2.75f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+    rt->FillRoundedRectangle(R(8.0f, 22.5f, 32.0f, 15.5f, 3.6f), brush_.Get());
+    brush_->SetColor(Rgba(37, 99, 235, 0.85f));
+    rt->FillRoundedRectangle(R(17.5f, 27.2f, 13.0f, 2.8f, 1.4f), brush_.Get());
+}
+
+void MenuBarWindow::DrawEyeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool slashed) {
+    brush_->SetColor(color);
+    ComPtr<ID2D1PathGeometry> eye;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&eye))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(eye->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - 7.0f, cy), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx, cy - 5.2f), D2D1::Point2F(cx + 7.0f, cy)));
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx, cy + 5.2f), D2D1::Point2F(cx - 7.0f, cy)));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+        rt->DrawGeometry(eye.Get(), brush_.Get(), 1.25f);
+    }
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.1f, 2.1f), brush_.Get());
+    if (slashed) {
+        rt->DrawLine(D2D1::Point2F(cx - 5.8f, cy + 4.4f), D2D1::Point2F(cx + 5.8f, cy - 4.4f), brush_.Get(), 1.35f);
+    }
+}
+
 namespace {
 
-struct PasswordDlgState {
-    HWND hwnd = nullptr;
-    HWND edit = nullptr;
+struct PasswordModalState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    std::wstring ssid;
     std::wstring password;
+    bool isDark = false;
+    bool showPlain = false;
+    bool caretVisible = true;
     bool accepted = false;
     bool done = false;
+    bool isPreview = false;
+    std::string hoveredBtn;
+
+    D2D1_RECT_F inputRect{};
+    D2D1_RECT_F eyeRect{};
+    D2D1_RECT_F cancelRect{};
+    D2D1_RECT_F joinRect{};
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontTitle;
+    ComPtr<IDWriteTextFormat> fontSub;
+    ComPtr<IDWriteTextFormat> fontInput;
+    ComPtr<IDWriteTextFormat> fontBtn;
+
+    static constexpr float kWinW = 368.0f;
+    static constexpr float kWinH = 252.0f;
+    static constexpr float kCardPad = 18.0f;
+    static constexpr UINT_PTR kCaretTimer = 501;
+
+    void EnsureResources() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
+        if (!rt || !dw) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha) {
+            if (out) return;
+            dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                 DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+            if (out) {
+                out->SetTextAlignment(ha);
+                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        };
+        makeFmt(fontTitle, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontSub, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontInput, 14.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+        makeFmt(fontBtn, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    void Render(bool updateWindow) {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt) return;
+        EnsureResources();
+        rt = surface.BeginDraw();
+        if (!rt) return;
+
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        const D2D1_RECT_F card = D2D1::RectF(kCardPad, kCardPad - 4.0f, kWinW - kCardPad, kWinH - kCardPad - 4.0f);
+        const float radius = 20.0f;
+
+        // 8-layer silky macOS floating shadow
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh layers[] = {
+            {14, 14, 10, isDark ? 0.06f : 0.018f},
+            {11, 11,  8, isDark ? 0.07f : 0.022f},
+            { 9,  9,  7, isDark ? 0.08f : 0.026f},
+            { 7,  7,  5, isDark ? 0.09f : 0.030f},
+            { 5,  5,  4, isDark ? 0.10f : 0.032f},
+            { 3,  3,  2, isDark ? 0.11f : 0.032f},
+            { 1.5f, 1.5f, 1.5f, isDark ? 0.12f : 0.030f},
+            { 0.5f, 0.5f, 0.5f, isDark ? 0.09f : 0.024f},
+        };
+        for (const auto& s : layers) {
+            brush->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f,
+                                card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f),
+                    radius + s.ex * 0.45f, radius + s.ey * 0.45f),
+                brush.Get());
+        }
+
+        // Liquid Glass gradient panel
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, isDark ? Rgba(46, 50, 62, 0.94f) : Rgba(252, 253, 255, 0.96f)},
+            {1.0f, isDark ? Rgba(28, 31, 41, 0.92f) : Rgba(238, 243, 251, 0.94f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc))) {
+            ComPtr<ID2D1LinearGradientBrush> grad;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(card.left, card.top), D2D1::Point2F(card.left, card.bottom)),
+                    sc.Get(), &grad))) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(card, radius, radius), grad.Get());
+            }
+        }
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.18f) : Rgba(255, 255, 255, 0.95f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f),
+                              radius - 1.0f, radius - 1.0f),
+            brush.Get(), 1.0f);
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, radius, radius), brush.Get(), 0.9f);
+
+        const D2D1_COLOR_F fg = isDark ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
+        const D2D1_COLOR_F muted = isDark ? Rgba(241, 245, 249, 0.62f) : Rgba(15, 23, 42, 0.56f);
+        const D2D1_COLOR_F appleBlue = Rgba(0, 122, 255, 1.0f);
+
+        // 1. Top circular #007AFF Wi-Fi badge
+        const float cx = (card.left + card.right) * 0.5f;
+        const float badgeY = card.top + 38.0f;
+        brush->SetColor(appleBlue);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, badgeY), 22.0f, 22.0f), brush.Get());
+        // White 3-arc Wi-Fi glyph inside badge
+        const float by = badgeY + 7.2f;
+        brush->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, by), 2.1f, 2.1f), brush.Get());
+        const float wr[] = {6.2f, 10.6f, 15.0f};
+        for (float r : wr) {
+            ComPtr<ID2D1PathGeometry> geo;
+            if (SUCCEEDED(ctx->D2DFactory()->CreatePathGeometry(&geo))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geo->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(cx - r * 0.72f, by - r * 0.68f), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddArc(D2D1::ArcSegment(
+                        D2D1::Point2F(cx + r * 0.72f, by - r * 0.68f),
+                        D2D1::SizeF(r, r), 0.0f,
+                        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                }
+                rt->DrawGeometry(geo.Get(), brush.Get(), 2.1f);
+            }
+        }
+
+        // 2. Title & subtitle
+        const std::wstring title = L"加入“" + ssid + L"”";
+        brush->SetColor(fg);
+        rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), fontTitle.Get(),
+                      D2D1::RectF(card.left + 16.0f, card.top + 66.0f, card.right - 16.0f, card.top + 92.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        const wchar_t* sub = L"此 Wi-Fi 网络需要密码";
+        brush->SetColor(muted);
+        rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontSub.Get(),
+                      D2D1::RectF(card.left + 16.0f, card.top + 90.0f, card.right - 16.0f, card.top + 110.0f),
+                      brush.Get());
+
+        // 3. Rounded password input with Apple-blue focus ring
+        inputRect = D2D1::RectF(card.left + 22.0f, card.top + 118.0f, card.right - 22.0f, card.top + 154.0f);
+        eyeRect = D2D1::RectF(inputRect.right - 34.0f, inputRect.top + 2.0f, inputRect.right - 2.0f, inputRect.bottom - 2.0f);
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.09f) : Rgba(255, 255, 255, 0.96f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(Rgba(0, 122, 255, 0.30f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(inputRect.left - 1.5f, inputRect.top - 1.5f, inputRect.right + 1.5f, inputRect.bottom + 1.5f), 11.5f, 11.5f),
+            brush.Get(), 3.0f);
+        brush->SetColor(appleBlue);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get(), 1.5f);
+
+        // Password text or macOS bullet dots
+        const D2D1_RECT_F textArea = D2D1::RectF(inputRect.left + 12.0f, inputRect.top, eyeRect.left - 2.0f, inputRect.bottom);
+        std::wstring display;
+        if (password.empty()) {
+            display = L"密码";
+            brush->SetColor(muted);
+        } else if (showPlain) {
+            display = password;
+            brush->SetColor(fg);
+        } else {
+            display.assign(password.size(), L'\u2022');
+            brush->SetColor(fg);
+        }
+        rt->DrawTextW(display.c_str(), static_cast<UINT32>(display.size()), fontInput.Get(), textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Blinking caret
+        if (caretVisible) {
+            float caretX = textArea.left;
+            if (!password.empty() && ctx->DWriteFactory()) {
+                ComPtr<IDWriteTextLayout> lay;
+                if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                        display.c_str(), static_cast<UINT32>(display.size()),
+                        fontInput.Get(), 400.0f, 36.0f, &lay)) && lay) {
+                    DWRITE_TEXT_METRICS tm{};
+                    lay->GetMetrics(&tm);
+                    caretX = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
+                }
+            }
+            brush->SetColor(appleBlue);
+            rt->DrawLine(D2D1::Point2F(caretX, inputRect.top + 9.0f), D2D1::Point2F(caretX, inputRect.bottom - 9.0f), brush.Get(), 1.6f);
+        }
+
+        // Eye toggle glyph
+        const float ecx = (eyeRect.left + eyeRect.right) * 0.5f;
+        const float ecy = (eyeRect.top + eyeRect.bottom) * 0.5f;
+        brush->SetColor(hoveredBtn == "eye" ? (isDark ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f)) : D2D1::ColorF(0, 0, 0, 0));
+        if (hoveredBtn == "eye") {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(eyeRect, 7.0f, 7.0f), brush.Get());
+        }
+        brush->SetColor(muted);
+        ComPtr<ID2D1PathGeometry> eye;
+        if (SUCCEEDED(ctx->D2DFactory()->CreatePathGeometry(&eye))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(eye->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(ecx - 6.8f, ecy), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(ecx, ecy - 5.0f), D2D1::Point2F(ecx + 6.8f, ecy)));
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(ecx, ecy + 5.0f), D2D1::Point2F(ecx - 6.8f, ecy)));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+            }
+            rt->DrawGeometry(eye.Get(), brush.Get(), 1.25f);
+        }
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ecx, ecy), 2.0f, 2.0f), brush.Get());
+        if (!showPlain) {
+            rt->DrawLine(D2D1::Point2F(ecx - 5.5f, ecy + 4.2f), D2D1::Point2F(ecx + 5.5f, ecy - 4.2f), brush.Get(), 1.3f);
+        }
+
+        // 4. Bottom dual capsule buttons: 取消 | 加入
+        const float btnY = card.top + 168.0f;
+        const float btnH = 34.0f;
+        const float halfW = (card.right - card.left - 44.0f - 10.0f) * 0.5f;
+        cancelRect = D2D1::RectF(card.left + 22.0f, btnY, card.left + 22.0f + halfW, btnY + btnH);
+        joinRect = D2D1::RectF(cancelRect.right + 10.0f, btnY, card.right - 22.0f, btnY + btnH);
+
+        brush->SetColor(hoveredBtn == "cancel"
+            ? (isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f))
+            : (isDark ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(cancelRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(fg);
+        rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRect, brush.Get());
+
+        const bool canJoin = !password.empty();
+        if (canJoin) {
+            brush->SetColor(hoveredBtn == "join" ? Rgba(0, 108, 232, 1.0f) : appleBlue);
+        } else {
+            brush->SetColor(isDark ? Rgba(0, 122, 255, 0.36f) : Rgba(0, 122, 255, 0.42f));
+        }
+        rt->FillRoundedRectangle(D2D1::RoundedRect(joinRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(D2D1::ColorF(1, 1, 1, canJoin ? 1.0f : 0.78f));
+        rt->DrawTextW(L"加入", 2, fontBtn.Get(), joinRect, brush.Get());
+
+        surface.EndDrawAndPresent(updateWindow);
+    }
+
+    void PasteFromClipboard(HWND hwnd) {
+        if (!OpenClipboard(hwnd)) return;
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(h));
+            if (text) {
+                for (const wchar_t* p = text; *p; ++p) {
+                    if (*p >= 32 && password.size() < 128) password.push_back(*p);
+                }
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
 };
 
-LRESULT CALLBACK PasswordDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* st = reinterpret_cast<PasswordDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PasswordModalState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        st = static_cast<PasswordDlgState*>(cs->lpCreateParams);
+        st = static_cast<PasswordModalState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-        st->hwnd = hwnd;
         return TRUE;
     }
-    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (!st || st->isPreview) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    const float scale = st->surface.Scale();
     switch (msg) {
-        case WM_COMMAND: {
-            const WORD id = LOWORD(wParam);
-            if (id == IDOK) {
-                wchar_t buf[256]{};
-                GetWindowTextW(st->edit, buf, static_cast<int>(std::size(buf)));
-                st->password = buf;
-                st->accepted = !st->password.empty();
-                st->done = true;
-                DestroyWindow(hwnd);
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            if (ch == L'\r' || ch == L'\n') {
+                if (!st->password.empty()) {
+                    st->accepted = true;
+                    st->done = true;
+                }
                 return 0;
             }
-            if (id == IDCANCEL) {
+            if (ch == 27) { // Esc
                 st->accepted = false;
                 st->done = true;
-                DestroyWindow(hwnd);
                 return 0;
             }
-            break;
+            if (ch == 8) { // Backspace
+                if (!st->password.empty()) {
+                    st->password.pop_back();
+                    st->caretVisible = true;
+                    st->Render(true);
+                }
+                return 0;
+            }
+            if (ch == 22) { // Ctrl+V
+                st->PasteFromClipboard(hwnd);
+                st->caretVisible = true;
+                st->Render(true);
+                return 0;
+            }
+            if (ch >= 32 && st->password.size() < 128) {
+                st->password.push_back(ch);
+                st->caretVisible = true;
+                st->Render(true);
+            }
+            return 0;
         }
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            std::string hov;
+            if (PointInRectF(st->eyeRect, dx, dy)) hov = "eye";
+            else if (PointInRectF(st->cancelRect, dx, dy)) hov = "cancel";
+            else if (PointInRectF(st->joinRect, dx, dy)) hov = "join";
+            if (hov != st->hoveredBtn) {
+                st->hoveredBtn = hov;
+                st->Render(true);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (PointInRectF(st->eyeRect, dx, dy)) {
+                st->showPlain = !st->showPlain;
+                st->Render(true);
+            } else if (PointInRectF(st->cancelRect, dx, dy)) {
+                st->accepted = false;
+                st->done = true;
+            } else if (PointInRectF(st->joinRect, dx, dy)) {
+                if (!st->password.empty()) {
+                    st->accepted = true;
+                    st->done = true;
+                }
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (wParam == PasswordModalState::kCaretTimer) {
+                st->caretVisible = !st->caretVisible;
+                st->Render(true);
+            }
+            return 0;
         case WM_CLOSE:
             st->accepted = false;
             st->done = true;
-            DestroyWindow(hwnd);
             return 0;
         default:
             break;
@@ -1067,86 +1430,82 @@ LRESULT CALLBACK PasswordDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 bool MenuBarWindow::PromptWifiPassword(const std::wstring& ssid, std::wstring& outPassword) {
     modalOpen_ = true;
 
-    const wchar_t* cls = L"DeskGridNativeV2_WifiPasswordDlg";
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = &PasswordDlgProc;
-    wc.hInstance = hInstance_;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.lpszClassName = cls;
-    RegisterClassExW(&wc);
+    PasswordModalState st;
+    st.ctx = &ctx_;
+    st.ssid = ssid;
+    st.isDark = isDark_;
 
-    const int w = 360;
-    const int h = 166;
-    const int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-    const int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int pxW = static_cast<int>(std::ceil(PasswordModalState::kWinW * scale));
+    const int pxH = static_cast<int>(std::ceil(PasswordModalState::kWinH * scale));
+    const int x = (GetSystemMetrics(SM_CXSCREEN) - pxW) / 2;
+    const int y = (GetSystemMetrics(SM_CYSCREEN) - pxH) / 2 - static_cast<int>(40 * scale);
 
-    PasswordDlgState st;
-    HWND dlg = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-        cls,
+    HRESULT hr = st.surface.Create(
+        ctx_,
+        hInstance_,
+        L"DeskGridNativeV2_WifiPasswordGlass",
         L"加入 Wi-Fi 网络",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        x, y, w, h,
-        nullptr, nullptr, hInstance_, &st);
-    if (!dlg) {
+        x, y, pxW, pxH,
+        WS_EX_TOPMOST,
+        &PasswordModalWndProc,
+        &st);
+    if (FAILED(hr)) {
         modalOpen_ = false;
         return false;
     }
-
-    HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    const std::wstring prompt = L"请输入 \"" + ssid + L"\" 的 Wi-Fi 密码：";
-    HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(),
-                               WS_CHILD | WS_VISIBLE | SS_LEFT,
-                               20, 18, w - 48, 24, dlg, nullptr, hInstance_, nullptr);
-    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-                              20, 48, w - 56, 28, dlg, reinterpret_cast<HMENU>(1001), hInstance_, nullptr);
-    HWND btnOk = CreateWindowExW(0, L"BUTTON", L"连接",
-                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 w - 208, 88, 84, 30, dlg, reinterpret_cast<HMENU>(IDOK), hInstance_, nullptr);
-    HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     w - 114, 88, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hInstance_, nullptr);
-
-    if (font) {
-        SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    }
-
-    ShowWindow(dlg, SW_SHOW);
-    SetForegroundWindow(dlg);
-    SetFocus(st.edit);
+    st.surface.SetDpi(surface_.Dpi());
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), PasswordModalState::kCaretTimer, 530, nullptr);
 
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN) {
-            if (msg.wParam == VK_RETURN) {
-                SendMessageW(dlg, WM_COMMAND, IDOK, 0);
-                continue;
-            }
-            if (msg.wParam == VK_ESCAPE) {
-                SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
-                continue;
-            }
-        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    if (font) DeleteObject(font);
+    KillTimer(st.surface.Handle(), PasswordModalState::kCaretTimer);
+    st.surface.Destroy();
     modalOpen_ = false;
     if (st.accepted) {
         outPassword = std::move(st.password);
         return true;
     }
     return false;
+}
+
+bool MenuBarWindow::RenderWifiDialogPreview(const std::wstring& ssid, bool forceDark, const std::wstring& pngPath) {
+    PasswordModalState st;
+    st.ctx = &ctx_;
+    st.ssid = ssid;
+    st.password = L"••••••••";
+    st.password = L"12345678";
+    st.isDark = forceDark;
+    st.isPreview = true;
+    st.showPlain = false;
+    st.caretVisible = true;
+
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int pxW = static_cast<int>(std::ceil(PasswordModalState::kWinW * scale));
+    const int pxH = static_cast<int>(std::ceil(PasswordModalState::kWinH * scale));
+    if (FAILED(st.surface.Create(
+            ctx_, hInstance_,
+            L"DeskGridNativeV2_WifiPasswordPreview",
+            L"Preview",
+            -32000, -32000, pxW, pxH,
+            WS_EX_NOACTIVATE,
+            &PasswordModalWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(surface_.Dpi());
+    st.Render(false);
+    const bool ok = SUCCEEDED(st.surface.SavePng(pngPath));
+    st.surface.Destroy();
+    return ok;
 }
 
 void MenuBarWindow::DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
@@ -1491,14 +1850,16 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             DrawBentoCard(rt, tile, 11.0f, hoveredPopupId_ == hitId);
 
             const auto& tv = trayItems_[static_cast<size_t>(i)];
-            if (tv.bitmap) {
-                const float iconSz = 26.0f;
-                const float ix = cx + (cellW - iconSz) * 0.5f;
-                const float iy = cy + 9.0f;
+            const float iconSz = 28.0f;
+            const float ix = cx + (cellW - iconSz) * 0.5f;
+            const float iy = cy + 8.0f;
+            if (tv.entry.ownerPid == GetCurrentProcessId()) {
+                DrawDeskGridLogoGlyph(rt, D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz));
+            } else if (tv.bitmap) {
                 rt->DrawBitmap(tv.bitmap.Get(), D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz), 1.0f,
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
-                DrawCircleBadge(rt, cx + cellW * 0.5f, cy + 22.0f, 11.0f, appleBlue);
+                DrawCircleBadge(rt, cx + cellW * 0.5f, cy + 22.0f, 12.0f, appleBlue);
             }
 
             drawText(tv.entry.label, fontSmallCenter_.Get(),

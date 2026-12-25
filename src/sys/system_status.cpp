@@ -903,7 +903,11 @@ std::vector<TrayIconEntry> SystemStatus::ReadToolbarRaw(HWND tbHwnd, const char*
         entry.tooltip = tooltip;
         entry.exePath = exePath;
         entry.source = source;
-        entry.label = ShortTrayLabel(tooltip, exePath);
+        if (ownerPid == GetCurrentProcessId()) {
+            entry.label = L"DeskGrid";
+        } else {
+            entry.label = ShortTrayLabel(tooltip, exePath);
+        }
         out.push_back(std::move(entry));
     }
 
@@ -914,13 +918,59 @@ std::vector<TrayIconEntry> SystemStatus::ReadToolbarRaw(HWND tbHwnd, const char*
 
 IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
     IconPixels px;
+    const std::wstring baseLower = AppLauncher::LowerBaseName(entry.exePath);
+
+    // 1. Own process icon is drawn as a crisp vector macOS DeskGrid emblem directly in MenuBarWindow.
+    if (entry.ownerPid == GetCurrentProcessId()) {
+        return px;
+    }
+
+    // 2. Non-generic app executables: extract crisp 96x96 HD icon FIRST for real desktop apps
+    //    (skip system tray hosts whose exe icon differs from their live status tray icon,
+    //     e.g. SecurityHealthSystray.exe green check shield & OEM ControlCenter red cube!).
+    const bool useLiveTrayIcon =
+        baseLower.empty() ||
+        baseLower == L"explorer.exe" ||
+        baseLower == L"svchost.exe" ||
+        baseLower == L"rundll32.exe" ||
+        baseLower == L"dllhost.exe" ||
+        baseLower == L"applicationframehost.exe" ||
+        baseLower == L"securityhealthsystray.exe" ||
+        baseLower.find(L"controlcenter") != std::wstring::npos ||
+        baseLower.find(L"tray") != std::wstring::npos;
+    if (!useLiveTrayIcon) {
+        px = IconLoader::LoadFromPath(entry.exePath, 96);
+        if (px.HasVisiblePixels()) {
+            return px;
+        }
+    }
+
+    // 3. Explorer-hosted Bluetooth icon: pull crisp 96x96 system Bluetooth icon from fsquirt.exe / bthprops.cpl.
+    if (baseLower == L"explorer.exe") {
+        const std::wstring tipLow = ToLowerW(entry.tooltip);
+        if (tipLow.find(L"蓝牙") != std::wstring::npos || tipLow.find(L"bluetooth") != std::wstring::npos) {
+            px = IconLoader::LoadFromPath(L"C:\\Windows\\System32\\fsquirt.exe", 96);
+            if (px.HasVisiblePixels()) {
+                return px;
+            }
+            px = IconLoader::LoadFromPath(L"C:\\Windows\\System32\\bthprops.cpl", 96);
+            if (px.HasVisiblePixels()) {
+                return px;
+            }
+        }
+    }
+
+    // 4. Live tray HICON extraction: try native 32px first (1:1 crisp, zero GDI blur) then 64px.
     if (entry.hIcon) {
         if (RenderHIconDualBuffer(entry.hIcon, 32, px) && px.HasVisiblePixels()) {
             return px;
         }
+        if (RenderHIconDualBuffer(entry.hIcon, 64, px) && px.HasVisiblePixels()) {
+            return px;
+        }
     }
     if (!entry.exePath.empty()) {
-        px = IconLoader::LoadFromPath(entry.exePath, 48);
+        px = IconLoader::LoadFromPath(entry.exePath, 96);
     }
     return px;
 }

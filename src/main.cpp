@@ -182,6 +182,17 @@ int RunRenderMenuBarPreview(
     return saved ? 0 : 5;
 }
 
+int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::MenuBarWindow mb(ctx);
+    if (!mb.Initialize(hInstance, forceDark, /*registerAppBar=*/false, /*showWindow=*/false)) return 4;
+    const bool ok = mb.RenderWifiDialogPreview(L"HUAWEI-B91U6D", forceDark, outPath);
+    mb.Destroy();
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
@@ -195,6 +206,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool smoke = false;
     bool renderPreview = false;
     bool renderMenuBarPreview = false;
+    bool renderWifiDlgPreview = false;
     bool forceDark = false;
     int hoverIndex = 11;
     std::wstring previewPath;
@@ -210,6 +222,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-menubar-preview" && i + 1 < argc) {
                 renderMenuBarPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-wifi-dialog-preview" && i + 1 < argc) {
+                renderWifiDlgPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--popup" && i + 1 < argc) {
                 popupName = argv[++i];
@@ -236,6 +251,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (renderMenuBarPreview) {
         const int rc = RunRenderMenuBarPreview(hInstance, previewPath, forceDark, popupName);
+        if (comOwned) CoUninitialize();
+        return rc;
+    }
+
+    if (renderWifiDlgPreview) {
+        const int rc = RunRenderWifiDialogPreview(hInstance, previewPath, forceDark);
         if (comOwned) CoUninitialize();
         return rc;
     }
