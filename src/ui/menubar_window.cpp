@@ -2871,7 +2871,7 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         if (hoveredPopupId_.rfind("tray-", 0) == 0) {
             const int hovIdx = std::atoi(hoveredPopupId_.c_str() + 5);
             if (hovIdx >= 0 && hovIdx < static_cast<int>(trayItems_.size())) {
-                headerText = trayItems_[static_cast<size_t>(hovIdx)].entry.label + L" · 左键/右键";
+                headerText = trayItems_[static_cast<size_t>(hovIdx)].entry.label;
             }
         }
         if (headerText.empty()) {
