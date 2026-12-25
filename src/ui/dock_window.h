@@ -37,6 +37,7 @@ public:
 
     void ReloadConfig(const AppConfig& config);
     void ShowAndRaise();
+    void ShowTrayContextMenu(const POINT* anchorPt = nullptr);
     void SetDarkTheme(bool isDark);
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
@@ -104,7 +105,6 @@ private:
     void OnRightButtonUp(int px, int py);
     int HitTestSlot(double dipX, double dipY) const;
     void ShowSlotContextMenu(int slotIndex, POINT screenPt);
-    void ShowTrayContextMenu();
 
     void AddSystemTrayIcon();
     void RemoveSystemTrayIcon();
@@ -139,6 +139,7 @@ private:
     bool trackingLeave_ = false;
     bool animRunning_ = false;
     bool trayAdded_ = false;
+    bool trayMenuOpen_ = false;
 
     std::optional<double> mouseDipX_;
     int hoveredIndex_ = -1;

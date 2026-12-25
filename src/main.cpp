@@ -332,6 +332,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             dg::TaskbarShield::Instance().SetHidden(hide);
         };
         cbs.onReloadConfig = reloadAll;
+        cbs.onSelfTrayContextMenu = [&](POINT anchorPt) {
+            dock.ShowTrayContextMenu(&anchorPt);
+        };
         cbs.onQuit = []() {
             PostQuitMessage(0);
         };

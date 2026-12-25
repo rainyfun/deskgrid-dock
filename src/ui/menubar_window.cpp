@@ -948,6 +948,14 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
                 static_cast<int>(br.y + static_cast<LONG>(std::round(6.0f * scale))));
             POINT anchorPt{curPt.x, pendingMenuMinY_};
 
+            // Self tray icon: invoke directly without kTimerMenuPos or double-posted WM_CONTEXTMENU.
+            if (entry.ownerPid == GetCurrentProcessId()) {
+                if (callbacks_.onSelfTrayContextMenu) {
+                    callbacks_.onSelfTrayContextMenu(anchorPt);
+                }
+                return;
+            }
+
             pendingPreExistingHwnds_.clear();
             EnumWindows([](HWND w, LPARAM lp) -> BOOL {
                 if (IsWindowVisible(w)) {

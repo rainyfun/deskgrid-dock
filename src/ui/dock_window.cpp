@@ -967,68 +967,37 @@ void DockWindow::ShowSlotContextMenu(int slotIndex, POINT screenPt) {
     }
 }
 
-void DockWindow::ShowTrayContextMenu() {
+void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
+    if (trayMenuOpen_) return;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    wchar_t hzLabel[128]{};
-    const int effHz = static_cast<int>(std::round(TargetRefreshHz()));
-    const int scrHz = static_cast<int>(std::round(displayHz_));
-    if (dynamicDivisor_ <= 1) {
-        swprintf_s(hzLabel, L"刷新率：%d Hz（跟随屏幕）", effHz);
-    } else {
-        swprintf_s(hzLabel, L"刷新率：%d Hz（屏幕 %d Hz · 自动封顶/降帧）", effHz, scrHz);
-    }
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hzLabel);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(menu, MF_STRING, kCmdShowRaise, L"显示 / 置顶 Dock");
-    AppendMenuW(menu, MF_STRING, kCmdToggleTheme, isDark_ ? L"切换为浅色毛玻璃" : L"切换为深色毛玻璃");
-    AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"重新加载配置");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    trayMenuOpen_ = true;
     AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
 
     POINT pt{};
-    GetCursorPos(&pt);
+    UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+    if (anchorPt) {
+        pt = *anchorPt;
+        flags |= TPM_TOPALIGN | TPM_LEFTALIGN;
+    } else {
+        GetCursorPos(&pt);
+    }
+
     SetForegroundWindow(surface_.Handle());
     const UINT cmd = TrackPopupMenuEx(
         menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        flags,
         pt.x,
         pt.y,
         surface_.Handle(),
         nullptr);
     PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
     DestroyMenu(menu);
+    trayMenuOpen_ = false;
 
-    switch (cmd) {
-        case kCmdShowRaise:
-            ShowAndRaise();
-            break;
-        case kCmdToggleTheme:
-            themeOverrideSet_ = true;
-            themeOverrideDark_ = !isDark_;
-            DetectTheme();
-            if (onThemeChanged_) onThemeChanged_(isDark_);
-            RenderFrame(true);
-            break;
-        case kCmdReloadConfig: {
-            if (onReloadCallback_) {
-                onReloadCallback_();
-            } else {
-                AppConfig cfg;
-                if (ConfigStore::LoadReadOnly(ConfigStore::ResolveReadableConfigPath(), cfg)) {
-                    themeOverrideSet_ = false;
-                    ReloadConfig(cfg);
-                }
-            }
-            break;
-        }
-        case kCmdQuit:
-            PostQuitMessage(0);
-            break;
-        default:
-            break;
+    if (cmd == kCmdQuit) {
+        PostQuitMessage(0);
     }
 }
 
@@ -1084,7 +1053,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             RenderFrame(!hiddenByFullscreen_);
             return 0;
         case kTrayCallbackMsg:
-            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+            if (lParam == WM_RBUTTONUP) {
                 ShowTrayContextMenu();
             } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                 ShowAndRaise();
