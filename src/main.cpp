@@ -182,12 +182,13 @@ int RunRenderMenuBarPreview(
     return saved ? 0 : 5;
 }
 
-int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark, bool showError) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
     dg::MenuBarWindow mb(ctx);
     if (!mb.Initialize(hInstance, forceDark, /*registerAppBar=*/false, /*showWindow=*/false)) return 4;
-    const bool ok = mb.RenderWifiDialogPreview(L"HUAWEI-B91U6D", forceDark, outPath);
+    const std::wstring err = showError ? L"密码不正确，请重试" : L"";
+    const bool ok = mb.RenderWifiDialogPreview(L"HUAWEI-B91U6D", forceDark, outPath, err);
     mb.Destroy();
     WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
     return ok ? 0 : 5;
@@ -208,6 +209,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderMenuBarPreview = false;
     bool renderWifiDlgPreview = false;
     bool forceDark = false;
+    bool showError = false;
     int hoverIndex = 11;
     std::wstring previewPath;
     std::wstring popupName = L"control";
@@ -230,6 +232,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 popupName = argv[++i];
             } else if (arg == L"--dark") {
                 forceDark = true;
+            } else if (arg == L"--error") {
+                showError = true;
             } else if (arg == L"--hover" && i + 1 < argc) {
                 hoverIndex = _wtoi(argv[++i]);
             }
@@ -256,7 +260,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     if (renderWifiDlgPreview) {
-        const int rc = RunRenderWifiDialogPreview(hInstance, previewPath, forceDark);
+        const int rc = RunRenderWifiDialogPreview(hInstance, previewPath, forceDark, showError);
         if (comOwned) CoUninitialize();
         return rc;
     }

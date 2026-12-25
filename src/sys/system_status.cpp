@@ -19,6 +19,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
@@ -720,6 +721,82 @@ bool SystemStatus::ConnectWifiSavedOrOpen(const WifiNetworkEntry& net, std::wstr
     return (rc == ERROR_SUCCESS);
 }
 
+namespace {
+
+struct WlanConnectWaitCtx {
+    GUID targetIfGuid{};
+    std::wstring targetSsid;
+    HANDLE doneEvent = nullptr;
+    std::atomic<bool> finished{false};
+    std::atomic<bool> succeeded{false};
+    std::atomic<DWORD> reasonCode{0};
+};
+
+VOID WINAPI WlanAcmNotifyCallback(PWLAN_NOTIFICATION_DATA data, PVOID context) {
+    if (!data || !context) return;
+    auto* ctx = static_cast<WlanConnectWaitCtx*>(context);
+    if (data->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM) return;
+    if (!SameGuid(data->InterfaceGuid, ctx->targetIfGuid)) return;
+
+    if (data->NotificationCode == wlan_notification_acm_connection_complete) {
+        DWORD reason = WLAN_REASON_CODE_SUCCESS;
+        bool ssidMatch = true;
+        if (data->pData && data->dwDataSize >= sizeof(WLAN_CONNECTION_NOTIFICATION_DATA)) {
+            const auto* cdata = static_cast<const WLAN_CONNECTION_NOTIFICATION_DATA*>(data->pData);
+            reason = cdata->wlanReasonCode;
+            if (cdata->dot11Ssid.uSSIDLength > 0) {
+                const std::wstring evSsid = Utf8BytesToWide(
+                    cdata->dot11Ssid.ucSSID, cdata->dot11Ssid.uSSIDLength);
+                if (!evSsid.empty() && evSsid != ctx->targetSsid) {
+                    ssidMatch = false;
+                }
+            }
+        }
+        if (ssidMatch && !ctx->finished.exchange(true)) {
+            ctx->reasonCode.store(reason);
+            ctx->succeeded.store(reason == WLAN_REASON_CODE_SUCCESS);
+            if (ctx->doneEvent) SetEvent(ctx->doneEvent);
+        }
+    } else if (data->NotificationCode == wlan_notification_acm_connection_attempt_fail) {
+        DWORD reason = 1;
+        bool ssidMatch = true;
+        if (data->pData && data->dwDataSize >= sizeof(WLAN_CONNECTION_NOTIFICATION_DATA)) {
+            const auto* cdata = static_cast<const WLAN_CONNECTION_NOTIFICATION_DATA*>(data->pData);
+            reason = cdata->wlanReasonCode;
+            if (cdata->dot11Ssid.uSSIDLength > 0) {
+                const std::wstring evSsid = Utf8BytesToWide(
+                    cdata->dot11Ssid.ucSSID, cdata->dot11Ssid.uSSIDLength);
+                if (!evSsid.empty() && evSsid != ctx->targetSsid) {
+                    ssidMatch = false;
+                }
+            }
+        }
+        if (ssidMatch && !ctx->finished.exchange(true)) {
+            ctx->reasonCode.store(reason);
+            ctx->succeeded.store(false);
+            if (ctx->doneEvent) SetEvent(ctx->doneEvent);
+        }
+    }
+}
+
+std::wstring FormatWifiFailureReason(DWORD reasonCode, bool timedOut) {
+    if (timedOut) {
+        return L"连接超时，请检查密码或信号";
+    }
+    if (reasonCode == 0) {
+        return L"无法加入此网络，请重试";
+    }
+    return L"密码不正确，请重试";
+}
+
+} // namespace
+
+const wchar_t* SystemStatus::WifiSignalLabel(int signalQuality) {
+    if (signalQuality >= 75) return L"信号极强";
+    if (signalQuality >= 45) return L"信号良好";
+    return L"信号较弱";
+}
+
 bool SystemStatus::ConnectWifiWithPassword(const WifiNetworkEntry& net, const std::wstring& password, std::wstring* errorOut) {
     if (password.empty()) {
         if (errorOut) *errorOut = L"密码不能为空";
@@ -732,12 +809,32 @@ bool SystemStatus::ConnectWifiWithPassword(const WifiNetworkEntry& net, const st
         return false;
     }
 
+    WlanConnectWaitCtx waitCtx;
+    waitCtx.targetIfGuid = ifGuid;
+    waitCtx.targetSsid = net.ssid;
+    waitCtx.doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    DWORD prevSource = 0;
+    const DWORD regRc = WlanRegisterNotification(
+        hWlan,
+        WLAN_NOTIFICATION_SOURCE_ACM,
+        TRUE,
+        &WlanAcmNotifyCallback,
+        &waitCtx,
+        nullptr,
+        &prevSource);
+    const bool hasNotify = (regRc == ERROR_SUCCESS && waitCtx.doneEvent != nullptr);
+
     const std::wstring xml = BuildWlanProfileXml(net, password);
     DWORD reason = 0;
     const DWORD setRc = WlanSetProfile(hWlan, &ifGuid, 0, xml.c_str(), nullptr, TRUE, nullptr, &reason);
     if (setRc != ERROR_SUCCESS) {
+        if (hasNotify) {
+            WlanRegisterNotification(hWlan, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, &prevSource);
+        }
+        if (waitCtx.doneEvent) CloseHandle(waitCtx.doneEvent);
         WlanCloseHandle(hWlan, nullptr);
-        if (errorOut) *errorOut = L"密码或加密配置无效";
+        if (errorOut) *errorOut = L"密码格式无效，请检查后重试";
         return false;
     }
 
@@ -746,13 +843,87 @@ bool SystemStatus::ConnectWifiWithPassword(const WifiNetworkEntry& net, const st
     params.strProfile = net.ssid.c_str();
     params.dot11BssType = dot11_BSS_type_infrastructure;
 
-    const DWORD rc = WlanConnect(hWlan, &ifGuid, &params, nullptr);
+    const DWORD connRc = WlanConnect(hWlan, &ifGuid, &params, nullptr);
+    if (connRc != ERROR_SUCCESS) {
+        if (!net.hasProfile) {
+            WlanDeleteProfile(hWlan, &ifGuid, net.ssid.c_str(), nullptr);
+        }
+        if (hasNotify) {
+            WlanRegisterNotification(hWlan, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, &prevSource);
+        }
+        if (waitCtx.doneEvent) CloseHandle(waitCtx.doneEvent);
+        WlanCloseHandle(hWlan, nullptr);
+        if (errorOut) *errorOut = L"无法发起连接，请重试";
+        return false;
+    }
+
+    bool ok = false;
+    bool timedOut = false;
+    DWORD failReason = 0;
+
+    if (hasNotify) {
+        const DWORD waitRc = WaitForSingleObject(waitCtx.doneEvent, 8000);
+        // Unregister BEFORE touching waitCtx destruction so no callback can race.
+        WlanRegisterNotification(hWlan, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, &prevSource);
+        if (waitRc == WAIT_OBJECT_0 && waitCtx.finished.load()) {
+            ok = waitCtx.succeeded.load();
+            failReason = waitCtx.reasonCode.load();
+        } else {
+            timedOut = true;
+            // Final state verification in case notification arrived right at timeout.
+            DWORD dataSize = 0;
+            PWLAN_CONNECTION_ATTRIBUTES pConn = nullptr;
+            if (WlanQueryInterface(hWlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr,
+                                   &dataSize, reinterpret_cast<PVOID*>(&pConn), nullptr) == ERROR_SUCCESS && pConn) {
+                if (pConn->isState == wlan_interface_state_connected) {
+                    const std::wstring curSsid = Utf8BytesToWide(
+                        pConn->wlanAssociationAttributes.dot11Ssid.ucSSID,
+                        pConn->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
+                    if (curSsid == net.ssid) {
+                        ok = true;
+                        timedOut = false;
+                    }
+                }
+                WlanFreeMemory(pConn);
+            }
+        }
+    } else {
+        // Fallback polling if WlanRegisterNotification could not be registered.
+        const ULONGLONG deadline = GetTickCount64() + 8000;
+        timedOut = true;
+        while (GetTickCount64() < deadline) {
+            Sleep(250);
+            DWORD dataSize = 0;
+            PWLAN_CONNECTION_ATTRIBUTES pConn = nullptr;
+            if (WlanQueryInterface(hWlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr,
+                                   &dataSize, reinterpret_cast<PVOID*>(&pConn), nullptr) == ERROR_SUCCESS && pConn) {
+                if (pConn->isState == wlan_interface_state_connected) {
+                    const std::wstring curSsid = Utf8BytesToWide(
+                        pConn->wlanAssociationAttributes.dot11Ssid.ucSSID,
+                        pConn->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
+                    if (curSsid == net.ssid) {
+                        ok = true;
+                        timedOut = false;
+                        WlanFreeMemory(pConn);
+                        break;
+                    }
+                }
+                WlanFreeMemory(pConn);
+            }
+        }
+    }
+
+    if (!ok && !net.hasProfile) {
+        WlanDeleteProfile(hWlan, &ifGuid, net.ssid.c_str(), nullptr);
+    }
+    if (waitCtx.doneEvent) CloseHandle(waitCtx.doneEvent);
     WlanCloseHandle(hWlan, nullptr);
     netCacheAt_ = 0;
-    if (rc != ERROR_SUCCESS && errorOut) {
-        *errorOut = L"连接请求失败";
+
+    if (!ok && errorOut) {
+        *errorOut = FormatWifiFailureReason(failReason, timedOut);
     }
-    return (rc == ERROR_SUCCESS);
+    return ok;
 }
 
 bool SystemStatus::DisconnectWifi() {
@@ -916,6 +1087,37 @@ std::vector<TrayIconEntry> SystemStatus::ReadToolbarRaw(HWND tbHwnd, const char*
     return out;
 }
 
+namespace {
+
+bool ExeHasEmbeddedIcons(const std::wstring& exePath) {
+    if (exePath.empty()) return false;
+    return PrivateExtractIconsW(exePath.c_str(), 0, 0, 0, nullptr, nullptr, 0, 0) > 0;
+}
+
+int QueryHIconNativeSize(HICON hIcon) {
+    if (!hIcon) return 32;
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return 32;
+    int sz = 0;
+    if (ii.hbmColor) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            sz = (std::max)(static_cast<int>(bm.bmWidth), std::abs(static_cast<int>(bm.bmHeight)));
+        }
+    } else if (ii.hbmMask) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            // Monochrome mask stores AND + XOR stacked vertically.
+            sz = (std::max)(static_cast<int>(bm.bmWidth), std::abs(static_cast<int>(bm.bmHeight)) / 2);
+        }
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return (sz > 0) ? sz : 32;
+}
+
+} // namespace
+
 IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
     IconPixels px;
     const std::wstring baseLower = AppLauncher::LowerBaseName(entry.exePath);
@@ -925,27 +1127,26 @@ IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
         return px;
     }
 
-    // 2. Non-generic app executables: extract crisp 96x96 HD icon FIRST for real desktop apps
-    //    (skip system tray hosts whose exe icon differs from their live status tray icon,
-    //     e.g. SecurityHealthSystray.exe green check shield & OEM ControlCenter red cube!).
-    const bool useLiveTrayIcon =
+    // 2. Universal strategy (zero third-party app hardcoding):
+    //    For non-generic hosts that ACTUALLY embed icon resources in their EXE, extract 96x96 HD
+    //    so MenuBarWindow supersamples cleanly down to 28x28 DIP.
+    //    Skip SecurityHealthSystray.exe because its live tray HICON carries dynamic green/red status.
+    const bool isGenericHost =
         baseLower.empty() ||
         baseLower == L"explorer.exe" ||
         baseLower == L"svchost.exe" ||
         baseLower == L"rundll32.exe" ||
         baseLower == L"dllhost.exe" ||
         baseLower == L"applicationframehost.exe" ||
-        baseLower == L"securityhealthsystray.exe" ||
-        baseLower.find(L"controlcenter") != std::wstring::npos ||
-        baseLower.find(L"tray") != std::wstring::npos;
-    if (!useLiveTrayIcon) {
+        baseLower == L"securityhealthsystray.exe";
+    if (!isGenericHost && ExeHasEmbeddedIcons(entry.exePath)) {
         px = IconLoader::LoadFromPath(entry.exePath, 96);
         if (px.HasVisiblePixels()) {
             return px;
         }
     }
 
-    // 3. Explorer-hosted Bluetooth icon: pull crisp 96x96 system Bluetooth icon from fsquirt.exe / bthprops.cpl.
+    // 3. Explorer-hosted system Bluetooth icon: pull crisp 96x96 system icon from fsquirt.exe / bthprops.cpl.
     if (baseLower == L"explorer.exe") {
         const std::wstring tipLow = ToLowerW(entry.tooltip);
         if (tipLow.find(L"蓝牙") != std::wstring::npos || tipLow.find(L"bluetooth") != std::wstring::npos) {
@@ -960,16 +1161,15 @@ IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
         }
     }
 
-    // 4. Live tray HICON extraction: try native 32px first (1:1 crisp, zero GDI blur) then 64px.
+    // 4. Live tray HICON fallback (any current or future app): extract at its EXACT native pixel size
+    //    so GDI never upscales 16px/20px icons into blurry 32px/64px bitmaps.
     if (entry.hIcon) {
-        if (RenderHIconDualBuffer(entry.hIcon, 32, px) && px.HasVisiblePixels()) {
-            return px;
-        }
-        if (RenderHIconDualBuffer(entry.hIcon, 64, px) && px.HasVisiblePixels()) {
+        const int nativeSz = std::clamp(QueryHIconNativeSize(entry.hIcon), 16, 128);
+        if (RenderHIconDualBuffer(entry.hIcon, nativeSz, px) && px.HasVisiblePixels()) {
             return px;
         }
     }
-    if (!entry.exePath.empty()) {
+    if (!entry.exePath.empty() && ExeHasEmbeddedIcons(entry.exePath)) {
         px = IconLoader::LoadFromPath(entry.exePath, 96);
     }
     return px;

@@ -5,10 +5,14 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -711,15 +715,11 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
             RenderFrame(true);
             SetTimer(surface_.Handle(), kTimerWifiScan, 1800, nullptr);
         } else {
-            std::wstring password;
-            const bool confirmed = PromptWifiPassword(target.ssid, password);
-            if (confirmed) {
-                wifiStatusText_ = ss.ConnectWifiWithPassword(target, password, &err)
-                    ? L"正在连接…"
-                    : (err.empty() ? L"连接失败" : err);
-                RenderFrame(true);
-                SetTimer(surface_.Handle(), kTimerWifiScan, 2200, nullptr);
-            }
+            const bool connected = PromptWifiPassword(target);
+            network_ = ss.GetNetworkState(true);
+            wifiNetworks_ = ss.ListWifiNetworks(false);
+            wifiStatusText_ = connected ? L"" : L"";
+            RenderFrame(true);
         }
         return;
     }
@@ -1071,18 +1071,35 @@ void MenuBarWindow::DrawEyeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2
 
 namespace {
 
+constexpr UINT kWmWifiConnectResult = WM_APP + 201;
+
+struct WifiConnectResult {
+    bool ok = false;
+    std::wstring error;
+};
+
+struct WifiConnectBridge {
+    std::mutex mu;
+    HWND hwnd = nullptr;
+    bool alive = true;
+};
+
 struct PasswordModalState {
     D2DContext* ctx = nullptr;
     LayeredSurface surface;
+    WifiNetworkEntry net{};
     std::wstring ssid;
     std::wstring password;
+    std::wstring errorText;
     bool isDark = false;
     bool showPlain = false;
     bool caretVisible = true;
+    bool connecting = false;
     bool accepted = false;
     bool done = false;
     bool isPreview = false;
     std::string hoveredBtn;
+    std::shared_ptr<WifiConnectBridge> bridge;
 
     D2D1_RECT_F inputRect{};
     D2D1_RECT_F eyeRect{};
@@ -1092,11 +1109,12 @@ struct PasswordModalState {
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> fontTitle;
     ComPtr<IDWriteTextFormat> fontSub;
+    ComPtr<IDWriteTextFormat> fontErr;
     ComPtr<IDWriteTextFormat> fontInput;
     ComPtr<IDWriteTextFormat> fontBtn;
 
     static constexpr float kWinW = 368.0f;
-    static constexpr float kWinH = 252.0f;
+    static constexpr float kWinH = 270.0f;
     static constexpr float kCardPad = 18.0f;
     static constexpr UINT_PTR kCaretTimer = 501;
 
@@ -1117,8 +1135,33 @@ struct PasswordModalState {
         };
         makeFmt(fontTitle, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontSub, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontErr, 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontInput, 14.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
         makeFmt(fontBtn, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    void StartConnect() {
+        if (connecting || password.empty() || isPreview) return;
+        errorText.clear();
+        connecting = true;
+        Render(true);
+
+        auto br = bridge;
+        const WifiNetworkEntry target = net;
+        const std::wstring pwd = password;
+        std::thread([br, target, pwd]() {
+            auto* res = new WifiConnectResult();
+            res->ok = SystemStatus::Instance().ConnectWifiWithPassword(target, pwd, &res->error);
+            HWND postHwnd = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(br->mu);
+                if (br->alive && br->hwnd) postHwnd = br->hwnd;
+            }
+            if (postHwnd && PostMessageW(postHwnd, kWmWifiConnectResult, 0, reinterpret_cast<LPARAM>(res))) {
+                return;
+            }
+            delete res;
+        }).detach();
     }
 
     void Render(bool updateWindow) {
@@ -1180,13 +1223,15 @@ struct PasswordModalState {
         const D2D1_COLOR_F fg = isDark ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
         const D2D1_COLOR_F muted = isDark ? Rgba(241, 245, 249, 0.62f) : Rgba(15, 23, 42, 0.56f);
         const D2D1_COLOR_F appleBlue = Rgba(0, 122, 255, 1.0f);
+        const D2D1_COLOR_F appleRed = Rgba(255, 59, 48, 1.0f);
+        const bool hasErr = !errorText.empty();
+        const D2D1_COLOR_F focusCol = hasErr ? appleRed : appleBlue;
 
         // 1. Top circular #007AFF Wi-Fi badge
         const float cx = (card.left + card.right) * 0.5f;
-        const float badgeY = card.top + 38.0f;
+        const float badgeY = card.top + 36.0f;
         brush->SetColor(appleBlue);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, badgeY), 22.0f, 22.0f), brush.Get());
-        // White 3-arc Wi-Fi glyph inside badge
         const float by = badgeY + 7.2f;
         brush->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, by), 2.1f, 2.1f), brush.Get());
@@ -1212,27 +1257,26 @@ struct PasswordModalState {
         const std::wstring title = L"加入“" + ssid + L"”";
         brush->SetColor(fg);
         rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), fontTitle.Get(),
-                      D2D1::RectF(card.left + 16.0f, card.top + 66.0f, card.right - 16.0f, card.top + 92.0f),
+                      D2D1::RectF(card.left + 16.0f, card.top + 64.0f, card.right - 16.0f, card.top + 90.0f),
                       brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        const wchar_t* sub = L"此 Wi-Fi 网络需要密码";
-        brush->SetColor(muted);
+        const wchar_t* sub = connecting ? L"正在验证密码并连接…" : L"此 Wi-Fi 网络需要密码";
+        brush->SetColor(connecting ? appleBlue : muted);
         rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontSub.Get(),
-                      D2D1::RectF(card.left + 16.0f, card.top + 90.0f, card.right - 16.0f, card.top + 110.0f),
+                      D2D1::RectF(card.left + 16.0f, card.top + 88.0f, card.right - 16.0f, card.top + 108.0f),
                       brush.Get());
 
-        // 3. Rounded password input with Apple-blue focus ring
-        inputRect = D2D1::RectF(card.left + 22.0f, card.top + 118.0f, card.right - 22.0f, card.top + 154.0f);
+        // 3. Rounded password input with Apple-blue (or Apple-red error) focus ring
+        inputRect = D2D1::RectF(card.left + 22.0f, card.top + 116.0f, card.right - 22.0f, card.top + 152.0f);
         eyeRect = D2D1::RectF(inputRect.right - 34.0f, inputRect.top + 2.0f, inputRect.right - 2.0f, inputRect.bottom - 2.0f);
         brush->SetColor(isDark ? Rgba(255, 255, 255, 0.09f) : Rgba(255, 255, 255, 0.96f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get());
-        brush->SetColor(Rgba(0, 122, 255, 0.30f));
+        brush->SetColor(D2D1::ColorF(focusCol.r, focusCol.g, focusCol.b, hasErr ? 0.28f : 0.30f));
         rt->DrawRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(inputRect.left - 1.5f, inputRect.top - 1.5f, inputRect.right + 1.5f, inputRect.bottom + 1.5f), 11.5f, 11.5f),
             brush.Get(), 3.0f);
-        brush->SetColor(appleBlue);
+        brush->SetColor(focusCol);
         rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get(), 1.5f);
 
-        // Password text or macOS bullet dots
         const D2D1_RECT_F textArea = D2D1::RectF(inputRect.left + 12.0f, inputRect.top, eyeRect.left - 2.0f, inputRect.bottom);
         std::wstring display;
         if (password.empty()) {
@@ -1248,7 +1292,7 @@ struct PasswordModalState {
         rt->DrawTextW(display.c_str(), static_cast<UINT32>(display.size()), fontInput.Get(), textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         // Blinking caret
-        if (caretVisible) {
+        if (caretVisible && !connecting) {
             float caretX = textArea.left;
             if (!password.empty() && ctx->DWriteFactory()) {
                 ComPtr<IDWriteTextLayout> lay;
@@ -1260,15 +1304,15 @@ struct PasswordModalState {
                     caretX = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
                 }
             }
-            brush->SetColor(appleBlue);
+            brush->SetColor(focusCol);
             rt->DrawLine(D2D1::Point2F(caretX, inputRect.top + 9.0f), D2D1::Point2F(caretX, inputRect.bottom - 9.0f), brush.Get(), 1.6f);
         }
 
         // Eye toggle glyph
         const float ecx = (eyeRect.left + eyeRect.right) * 0.5f;
         const float ecy = (eyeRect.top + eyeRect.bottom) * 0.5f;
-        brush->SetColor(hoveredBtn == "eye" ? (isDark ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f)) : D2D1::ColorF(0, 0, 0, 0));
         if (hoveredBtn == "eye") {
+            brush->SetColor(isDark ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(eyeRect, 7.0f, 7.0f), brush.Get());
         }
         brush->SetColor(muted);
@@ -1289,8 +1333,16 @@ struct PasswordModalState {
             rt->DrawLine(D2D1::Point2F(ecx - 5.5f, ecy + 4.2f), D2D1::Point2F(ecx + 5.5f, ecy - 4.2f), brush.Get(), 1.3f);
         }
 
-        // 4. Bottom dual capsule buttons: 取消 | 加入
-        const float btnY = card.top + 168.0f;
+        // Inline Apple-red error message right beneath input box
+        if (hasErr) {
+            brush->SetColor(appleRed);
+            rt->DrawTextW(errorText.c_str(), static_cast<UINT32>(errorText.size()), fontErr.Get(),
+                          D2D1::RectF(card.left + 16.0f, inputRect.bottom + 4.0f, card.right - 16.0f, inputRect.bottom + 24.0f),
+                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        // 4. Bottom dual capsule buttons: 取消 | 加入 / 正在连接…
+        const float btnY = card.top + 184.0f;
         const float btnH = 34.0f;
         const float halfW = (card.right - card.left - 44.0f - 10.0f) * 0.5f;
         cancelRect = D2D1::RectF(card.left + 22.0f, btnY, card.left + 22.0f + halfW, btnY + btnH);
@@ -1303,15 +1355,16 @@ struct PasswordModalState {
         brush->SetColor(fg);
         rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRect, brush.Get());
 
-        const bool canJoin = !password.empty();
+        const bool canJoin = !password.empty() && !connecting;
         if (canJoin) {
             brush->SetColor(hoveredBtn == "join" ? Rgba(0, 108, 232, 1.0f) : appleBlue);
         } else {
             brush->SetColor(isDark ? Rgba(0, 122, 255, 0.36f) : Rgba(0, 122, 255, 0.42f));
         }
         rt->FillRoundedRectangle(D2D1::RoundedRect(joinRect, 10.0f, 10.0f), brush.Get());
-        brush->SetColor(D2D1::ColorF(1, 1, 1, canJoin ? 1.0f : 0.78f));
-        rt->DrawTextW(L"加入", 2, fontBtn.Get(), joinRect, brush.Get());
+        const wchar_t* joinLabel = connecting ? L"正在连接…" : L"加入";
+        brush->SetColor(D2D1::ColorF(1, 1, 1, canJoin ? 1.0f : 0.85f));
+        rt->DrawTextW(joinLabel, static_cast<UINT32>(wcslen(joinLabel)), fontBtn.Get(), joinRect, brush.Get());
 
         surface.EndDrawAndPresent(updateWindow);
     }
@@ -1344,23 +1397,36 @@ LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     const float scale = st->surface.Scale();
     switch (msg) {
+        case kWmWifiConnectResult: {
+            std::unique_ptr<WifiConnectResult> res(reinterpret_cast<WifiConnectResult*>(lParam));
+            st->connecting = false;
+            if (res && res->ok) {
+                st->accepted = true;
+                st->done = true;
+            } else {
+                st->errorText = (res && !res->error.empty()) ? res->error : L"密码不正确，请重试";
+                st->caretVisible = true;
+                st->Render(true);
+                SetFocus(hwnd);
+            }
+            return 0;
+        }
         case WM_CHAR: {
             const wchar_t ch = static_cast<wchar_t>(wParam);
-            if (ch == L'\r' || ch == L'\n') {
-                if (!st->password.empty()) {
-                    st->accepted = true;
-                    st->done = true;
-                }
-                return 0;
-            }
-            if (ch == 27) { // Esc
+            if (ch == 27) { // Esc always allowed
                 st->accepted = false;
                 st->done = true;
+                return 0;
+            }
+            if (st->connecting) return 0;
+            if (ch == L'\r' || ch == L'\n') {
+                st->StartConnect();
                 return 0;
             }
             if (ch == 8) { // Backspace
                 if (!st->password.empty()) {
                     st->password.pop_back();
+                    st->errorText.clear();
                     st->caretVisible = true;
                     st->Render(true);
                 }
@@ -1368,12 +1434,14 @@ LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (ch == 22) { // Ctrl+V
                 st->PasteFromClipboard(hwnd);
+                st->errorText.clear();
                 st->caretVisible = true;
                 st->Render(true);
                 return 0;
             }
             if (ch >= 32 && st->password.size() < 128) {
                 st->password.push_back(ch);
+                st->errorText.clear();
                 st->caretVisible = true;
                 st->Render(true);
             }
@@ -1402,10 +1470,7 @@ LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 st->accepted = false;
                 st->done = true;
             } else if (PointInRectF(st->joinRect, dx, dy)) {
-                if (!st->password.empty()) {
-                    st->accepted = true;
-                    st->done = true;
-                }
+                st->StartConnect();
             }
             return 0;
         }
@@ -1427,13 +1492,15 @@ LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 } // namespace
 
-bool MenuBarWindow::PromptWifiPassword(const std::wstring& ssid, std::wstring& outPassword) {
+bool MenuBarWindow::PromptWifiPassword(const WifiNetworkEntry& net) {
     modalOpen_ = true;
 
     PasswordModalState st;
     st.ctx = &ctx_;
-    st.ssid = ssid;
+    st.net = net;
+    st.ssid = net.ssid;
     st.isDark = isDark_;
+    st.bridge = std::make_shared<WifiConnectBridge>();
 
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const int pxW = static_cast<int>(std::ceil(PasswordModalState::kWinW * scale));
@@ -1454,6 +1521,10 @@ bool MenuBarWindow::PromptWifiPassword(const std::wstring& ssid, std::wstring& o
         modalOpen_ = false;
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(st.bridge->mu);
+        st.bridge->hwnd = st.surface.Handle();
+    }
     st.surface.SetDpi(surface_.Dpi());
     st.Render(true);
     st.surface.Show(SW_SHOW);
@@ -1467,22 +1538,27 @@ bool MenuBarWindow::PromptWifiPassword(const std::wstring& ssid, std::wstring& o
         DispatchMessageW(&msg);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(st.bridge->mu);
+        st.bridge->alive = false;
+        st.bridge->hwnd = nullptr;
+    }
     KillTimer(st.surface.Handle(), PasswordModalState::kCaretTimer);
     st.surface.Destroy();
     modalOpen_ = false;
-    if (st.accepted) {
-        outPassword = std::move(st.password);
-        return true;
-    }
-    return false;
+    return st.accepted;
 }
 
-bool MenuBarWindow::RenderWifiDialogPreview(const std::wstring& ssid, bool forceDark, const std::wstring& pngPath) {
+bool MenuBarWindow::RenderWifiDialogPreview(
+    const std::wstring& ssid,
+    bool forceDark,
+    const std::wstring& pngPath,
+    const std::wstring& errorText) {
     PasswordModalState st;
     st.ctx = &ctx_;
     st.ssid = ssid;
-    st.password = L"••••••••";
     st.password = L"12345678";
+    st.errorText = errorText;
     st.isDark = forceDark;
     st.isPreview = true;
     st.showPlain = false;
@@ -1850,14 +1926,26 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             DrawBentoCard(rt, tile, 11.0f, hoveredPopupId_ == hitId);
 
             const auto& tv = trayItems_[static_cast<size_t>(i)];
-            const float iconSz = 28.0f;
-            const float ix = cx + (cellW - iconSz) * 0.5f;
-            const float iy = cy + 8.0f;
+            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
             if (tv.entry.ownerPid == GetCurrentProcessId()) {
+                const float iconSz = 28.0f;
+                const float ix = cx + (cellW - iconSz) * 0.5f;
+                const float iy = cy + 8.0f;
                 DrawDeskGridLogoGlyph(rt, D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz));
             } else if (tv.bitmap) {
-                rt->DrawBitmap(tv.bitmap.Get(), D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz), 1.0f,
-                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                // Universal anti-blur rendering: never upscale small native HICONs beyond 1:1 physical pixels.
+                // High-res icons (>= 48px) supersample smoothly down to 28x28 DIP.
+                const float nativePx = static_cast<float>(tv.entry.icon.width);
+                const float nativeDip = nativePx / scale;
+                const float iconSz = (nativePx >= 48.0f) ? 28.0f : (std::min)(28.0f, nativeDip);
+                // Snap draw position & size to physical pixel grid for exact 1:1 sharpness.
+                const float snappedSz = std::round(iconSz * scale) / scale;
+                const float ix = std::round((cx + (cellW - snappedSz) * 0.5f) * scale) / scale;
+                const float iy = std::round((cy + 8.0f + (28.0f - snappedSz) * 0.5f) * scale) / scale;
+                const bool isExact1to1 = (std::abs(snappedSz * scale - nativePx) < 0.5f);
+                rt->DrawBitmap(tv.bitmap.Get(), D2D1::RectF(ix, iy, ix + snappedSz, iy + snappedSz), 1.0f,
+                               isExact1to1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                           : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
                 DrawCircleBadge(rt, cx + cellW * 0.5f, cy + 22.0f, 12.0f, appleBlue);
             }
@@ -2020,8 +2108,7 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             DrawWifiGlyph(rt, curCard.left + 21.0f, (curCard.top + curCard.bottom) * 0.5f, 12.0f, D2D1::ColorF(1, 1, 1, 1), true, bars);
             drawText(network_.wifiSsid.empty() ? L"Wi-Fi" : network_.wifiSsid, fontBody_.Get(),
                      D2D1::RectF(curCard.left + 42.0f, curCard.top + 5.0f, curCard.right - 64.0f, curCard.top + 25.0f), fg);
-            wchar_t sigTxt[32]{};
-            swprintf_s(sigTxt, L"已连接 · %d%%", network_.wifiSignal);
+            const std::wstring sigTxt = std::wstring(L"已连接 · ") + SystemStatus::WifiSignalLabel(network_.wifiSignal);
             drawText(sigTxt, fontSub_.Get(),
                      D2D1::RectF(curCard.left + 42.0f, curCard.top + 23.0f, curCard.right - 64.0f, curCard.bottom - 4.0f), muted);
 

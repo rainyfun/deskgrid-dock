@@ -56,7 +56,7 @@ public:
     void RefreshStateAndDraw(bool force = false);
 
     bool RenderPreview(MenuBarPopup popup, bool forceDark, const std::wstring& pngPath);
-    bool RenderWifiDialogPreview(const std::wstring& ssid, bool forceDark, const std::wstring& pngPath);
+    bool RenderWifiDialogPreview(const std::wstring& ssid, bool forceDark, const std::wstring& pngPath, const std::wstring& errorText = L"");
 
     static void CleanupOrphanedAppBar();
     static std::wstring AppBarBackupFilePath();
@@ -124,7 +124,7 @@ private:
     void DrawToggleSwitch(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool on);
     void DrawDeskGridLogoGlyph(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect);
     void DrawEyeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool slashed);
-    bool PromptWifiPassword(const std::wstring& ssid, std::wstring& outPassword);
+    bool PromptWifiPassword(const WifiNetworkEntry& net);
     void DrawEthernetGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
     void DrawBatteryGlyph(ID2D1DCRenderTarget* rt, float x, float y, float w, float h, int pct, bool charging, D2D1_COLOR_F fg);
     void DrawVolumeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int vol, bool muted, D2D1_COLOR_F color);
