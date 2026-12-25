@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "gfx/d2d_context.h"
@@ -159,10 +160,11 @@ private:
     bool wasOutsideDown_ = false;
     bool modalOpen_ = false;
     ULONGLONG popupOpenedAt_ = 0;
-    DWORD pendingMenuPid_ = 0;
-    HWND pendingMenuOwnerHwnd_ = nullptr;
+    RECT pendingTrayScreenRect_{};
     int pendingMenuMinY_ = 0;
     int pendingMenuTries_ = 0;
+    int pendingMenuSettleTicks_ = 0;
+    std::unordered_set<HWND> pendingPreExistingHwnds_;
 
     MenuBarPopup popup_ = MenuBarPopup::None;
     std::string hoveredBarId_;

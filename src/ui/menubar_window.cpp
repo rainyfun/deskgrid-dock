@@ -189,6 +189,8 @@ void MenuBarWindow::Destroy() {
         KillTimer(surface_.Handle(), kTimerMenuPos);
     }
     pendingMenuTries_ = 0;
+    pendingMenuSettleTicks_ = 0;
+    pendingPreExistingHwnds_.clear();
     UnregisterTopAppBar();
     ReleaseResources();
     trayItems_.clear();
@@ -549,6 +551,8 @@ void MenuBarWindow::ClosePopup() {
         KillTimer(surface_.Handle(), kTimerMenuPos);
     }
     pendingMenuTries_ = 0;
+    pendingMenuSettleTicks_ = 0;
+    pendingPreExistingHwnds_.clear();
     StopOutsideClickWatch();
     UpdateWindowBounds();
     RenderFrame(!hiddenByFullscreen_);
@@ -927,24 +931,42 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     if (hit.trayIndex >= 0 && hit.trayIndex < static_cast<int>(trayItems_.size())) {
         const TrayIconEntry entry = trayItems_[static_cast<size_t>(hit.trayIndex)].entry;
         if (rightClick) {
-            // NEVER move the user's mouse cursor! Pass anchorPt for uVersion>=4 apps AND watch briefly
-            // to nudge any overlapping popup menu window cleanly below the tray bar bottom edge.
+            // NEVER move the user's mouse cursor! Snapshot all currently visible top-level windows,
+            // then detect any brand-new popup window (or #32768 menu) regardless of PID and nudge it
+            // cleanly below the horizontal tray bar bottom edge.
+            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+            POINT tl{
+                static_cast<LONG>(std::floor(lastPopupRect_.left * scale)),
+                static_cast<LONG>(std::floor(lastPopupRect_.top * scale))
+            };
+            POINT br{
+                static_cast<LONG>(std::ceil(lastPopupRect_.right * scale)),
+                static_cast<LONG>(std::ceil(lastPopupRect_.bottom * scale))
+            };
+            ClientToScreen(surface_.Handle(), &tl);
+            ClientToScreen(surface_.Handle(), &br);
+            pendingTrayScreenRect_ = RECT{tl.x, tl.y, br.x, br.y};
+
             POINT curPt{};
             GetCursorPos(&curPt);
-            POINT botPt{0, static_cast<LONG>(std::ceil(lastPopupRect_.bottom * surface_.Scale()))};
-            ClientToScreen(surface_.Handle(), &botPt);
-            POINT anchorPt{
-                curPt.x,
-                (std::min)(static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN) - 8),
-                           botPt.y + static_cast<LONG>(std::round(4.0f * surface_.Scale())))
-            };
+            pendingMenuMinY_ = (std::min)(
+                static_cast<int>(GetSystemMetrics(SM_CYSCREEN) - 8),
+                static_cast<int>(br.y + static_cast<LONG>(std::round(6.0f * scale))));
+            POINT anchorPt{curPt.x, pendingMenuMinY_};
+
+            pendingPreExistingHwnds_.clear();
+            EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+                if (IsWindowVisible(w)) {
+                    reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(w);
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&pendingPreExistingHwnds_));
+
             popupOpenedAt_ = GetTickCount64();
-            pendingMenuPid_ = entry.ownerPid;
-            pendingMenuOwnerHwnd_ = entry.ownerHwnd;
-            pendingMenuMinY_ = anchorPt.y;
-            pendingMenuTries_ = 14;
+            pendingMenuTries_ = 35; // 20ms * 35 = 700ms watch
+            pendingMenuSettleTicks_ = 0;
             if (surface_.Handle()) {
-                SetTimer(surface_.Handle(), kTimerMenuPos, 25, nullptr);
+                SetTimer(surface_.Handle(), kTimerMenuPos, 20, nullptr);
             }
             ss.ActivateTrayIcon(entry, true, &anchorPt);
         } else {
@@ -1102,65 +1124,67 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 --pendingMenuTries_;
                 if (pendingMenuTries_ <= 0 || popup_ != MenuBarPopup::Tray) {
                     pendingMenuTries_ = 0;
+                    pendingMenuSettleTicks_ = 0;
+                    pendingPreExistingHwnds_.clear();
                     KillTimer(hwnd, kTimerMenuPos);
                     return 0;
                 }
-                // 1. Standard Win32 popup menu (#32768)
-                HWND movedWnd = nullptr;
-                HWND menu32768 = FindWindowW(L"#32768", nullptr);
-                if (menu32768 && IsWindowVisible(menu32768)) {
-                    DWORD mPid = 0;
-                    GetWindowThreadProcessId(menu32768, &mPid);
-                    if (mPid != GetCurrentProcessId()) {
-                        RECT rc{};
-                        if (GetWindowRect(menu32768, &rc) && rc.top >= 0 && rc.top < pendingMenuMinY_) {
-                            SetWindowPos(menu32768, nullptr, rc.left, pendingMenuMinY_, 0, 0,
-                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                            movedWnd = menu32768;
-                        }
-                    }
-                }
-                // 2. Custom owner-drawn / Electron / Qt topmost popup menu belonging to target PID
-                if (!movedWnd && pendingMenuPid_ != 0 && pendingMenuPid_ != GetCurrentProcessId()) {
-                    struct FindPopupCtx {
-                        DWORD targetPid;
-                        HWND ownerHwnd;
-                        int minY;
-                        HWND found;
-                        RECT foundRc;
-                    } ctx{pendingMenuPid_, pendingMenuOwnerHwnd_, pendingMenuMinY_, nullptr, {}};
-                    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
-                        auto* c = reinterpret_cast<FindPopupCtx*>(lp);
-                        if (!IsWindowVisible(w) || w == c->ownerHwnd) return TRUE;
-                        DWORD pid = 0;
-                        GetWindowThreadProcessId(w, &pid);
-                        if (pid != c->targetPid) return TRUE;
-                        if ((GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return TRUE;
-                        wchar_t cls[64]{};
-                        GetClassNameW(w, cls, 64);
-                        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-                            wcscmp(cls, L"NotifyIconOverflowWindow") == 0) return TRUE;
-                        RECT rc{};
-                        if (!GetWindowRect(w, &rc)) return TRUE;
-                        const int ww = rc.right - rc.left;
-                        const int hh = rc.bottom - rc.top;
-                        if (ww >= 60 && ww <= 420 && hh >= 40 && hh <= 560 &&
-                            rc.top >= 0 && rc.top < c->minY) {
-                            c->found = w;
-                            c->foundRc = rc;
-                            return FALSE;
-                        }
+
+                struct DiffMoveCtx {
+                    HWND selfHwnd;
+                    RECT trayRc;
+                    int minY;
+                    const std::unordered_set<HWND>* preExisting;
+                    bool movedAny;
+                } dctx{surface_.Handle(), pendingTrayScreenRect_, pendingMenuMinY_, &pendingPreExistingHwnds_, false};
+
+                EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<DiffMoveCtx*>(lp);
+                    if (!IsWindowVisible(w) || w == c->selfHwnd) return TRUE;
+
+                    wchar_t cls[96]{};
+                    GetClassNameW(w, cls, static_cast<int>(std::size(cls)));
+                    if (wcscmp(cls, L"DeskGridNativeV2_MenuBar") == 0 ||
+                        wcscmp(cls, L"DeskGridNativeV2_DockWindow") == 0 ||
+                        wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                        wcscmp(cls, L"Progman") == 0 ||
+                        wcscmp(cls, L"WorkerW") == 0 ||
+                        wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
                         return TRUE;
-                    }, reinterpret_cast<LPARAM>(&ctx));
-                    if (ctx.found) {
-                        SetWindowPos(ctx.found, nullptr, ctx.foundRc.left, pendingMenuMinY_, 0, 0,
+                    }
+
+                    const bool isWin32Menu = (wcscmp(cls, L"#32768") == 0);
+                    const bool isBrandNew = (c->preExisting->find(w) == c->preExisting->end());
+                    if (!isWin32Menu && !isBrandNew) return TRUE;
+
+                    RECT rc{};
+                    if (!GetWindowRect(w, &rc)) return TRUE;
+                    const int ww = rc.right - rc.left;
+                    const int hh = rc.bottom - rc.top;
+                    if (ww < 50 || ww > 520 || hh < 32 || hh > 760) return TRUE;
+
+                    const bool overlapsTrayX = (rc.right > c->trayRc.left - 60 && rc.left < c->trayRc.right + 60);
+                    const bool coversTrayY = (rc.top >= 0 && rc.top < c->minY && rc.bottom > c->trayRc.top);
+                    if (overlapsTrayX && coversTrayY) {
+                        SetWindowPos(w, nullptr, rc.left, c->minY, 0, 0,
                                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                        movedWnd = ctx.found;
+                        c->movedAny = true;
+                    }
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&dctx));
+
+                if (dctx.movedAny) {
+                    if (pendingMenuSettleTicks_ == 0) {
+                        pendingMenuSettleTicks_ = 3; // allow ~60ms settle in case app repositions on WM_SHOWWINDOW
                     }
                 }
-                if (movedWnd) {
-                    pendingMenuTries_ = 0;
-                    KillTimer(hwnd, kTimerMenuPos);
+                if (pendingMenuSettleTicks_ > 0) {
+                    --pendingMenuSettleTicks_;
+                    if (pendingMenuSettleTicks_ == 0) {
+                        pendingMenuTries_ = 0;
+                        pendingPreExistingHwnds_.clear();
+                        KillTimer(hwnd, kTimerMenuPos);
+                    }
                 }
             }
             else if (wParam == kTimerClockSec) {
@@ -1196,6 +1220,8 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             KillTimer(hwnd, kTimerClockSec);
             KillTimer(hwnd, kTimerMenuPos);
             pendingMenuTries_ = 0;
+            pendingMenuSettleTicks_ = 0;
+            pendingPreExistingHwnds_.clear();
             UnregisterTopAppBar();
             return 0;
         default:
