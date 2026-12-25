@@ -30,6 +30,8 @@ constexpr UINT kAbmRemove = 1;
 constexpr UINT kAbmQueryPos = 2;
 constexpr UINT kAbmSetPos = 3;
 constexpr UINT kAbeTop = 1;
+constexpr UINT kWmWifiAsyncDone = WM_APP + 202;
+constexpr UINT kWmWeatherDone = WM_APP + 203;
 
 D2D1_COLOR_F Rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
     return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
@@ -276,7 +278,9 @@ void MenuBarWindow::EnsureResources() {
     makeFmt(fontSub_, 10.5f, DWRITE_FONT_WEIGHT_NORMAL);
     makeFmt(fontBigPct_, 20.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
     makeFmt(fontClockHero_, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontWeatherTemp_, 32.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontSmallCenter_, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    makeFmt(fontMicroCenter_, 8.2f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontIme_, 10.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
@@ -289,7 +293,9 @@ void MenuBarWindow::ReleaseResources() {
     fontSub_.Reset();
     fontBigPct_.Reset();
     fontClockHero_.Reset();
+    fontWeatherTemp_.Reset();
     fontSmallCenter_.Reset();
+    fontMicroCenter_.Reset();
     fontIme_.Reset();
 }
 
@@ -354,41 +360,38 @@ void MenuBarWindow::SampleAdaptiveBarColor(bool force) {
     lastColorSampleAt_ = now;
 
     HWND fg = lastExternalFgHwnd_;
-    if (!fg || !IsWindow(fg) || IsIconic(fg)) {
-        hasAdaptiveBarColor_ = false;
-        return;
-    }
+    bool isDockedApp = false;
+    int scrW = GetSystemMetrics(SM_CXSCREEN);
+    int barH = BarHeightPx();
+    RECT rc{0, 0, scrW, GetSystemMetrics(SM_CYSCREEN)};
 
-    wchar_t cls[128]{};
-    if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
-        if (wcscmp(cls, L"Progman") == 0 ||
-            wcscmp(cls, L"WorkerW") == 0 ||
-            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-            hasAdaptiveBarColor_ = false;
-            return;
+    if (fg && IsWindow(fg) && !IsIconic(fg)) {
+        wchar_t cls[128]{};
+        bool isDesktop = false;
+        if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
+            if (wcscmp(cls, L"Progman") == 0 ||
+                wcscmp(cls, L"WorkerW") == 0 ||
+                wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+                isDesktop = true;
+            }
         }
-    }
-
-    RECT rc{};
-    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-        if (!GetWindowRect(fg, &rc)) {
-            hasAdaptiveBarColor_ = false;
-            return;
+        if (!isDesktop) {
+            RECT wrc{};
+            if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &wrc, sizeof(wrc))) ||
+                GetWindowRect(fg, &wrc)) {
+                const int winW = wrc.right - wrc.left;
+                if (wrc.top <= barH + 14 && winW >= (scrW * 55) / 100) {
+                    isDockedApp = true;
+                    rc = wrc;
+                }
+            }
         }
-    }
-
-    const int scrW = GetSystemMetrics(SM_CXSCREEN);
-    const int barH = BarHeightPx();
-    const int winW = rc.right - rc.left;
-    if (rc.top > barH + 14 || winW < (scrW * 55) / 100) {
-        hasAdaptiveBarColor_ = false;
-        return;
     }
 
     const int sampleY = barH + 4;
-    const int x0 = (std::max)(static_cast<int>(rc.left + 80), scrW / 8);
-    const int x1 = (std::min)(static_cast<int>(rc.right - 180), (scrW * 4) / 5);
+    const int x0 = isDockedApp ? (std::max)(static_cast<int>(rc.left + 80), scrW / 8) : (scrW / 8);
+    const int x1 = isDockedApp ? (std::min)(static_cast<int>(rc.right - 180), (scrW * 4) / 5) : ((scrW * 4) / 5);
     const int stripW = x1 - x0;
     if (stripW < 48) {
         hasAdaptiveBarColor_ = false;
@@ -432,16 +435,22 @@ void MenuBarWindow::SampleAdaptiveBarColor(bool force) {
             const uint8_t medB = bs[bs.size() / 2];
             const float lum = 0.2126f * medR + 0.7152f * medG + 0.0722f * medB;
 
-            if (!hasAdaptiveBarColor_ ||
-                std::abs(static_cast<int>(medR) - static_cast<int>(adaptiveR_)) >= 4 ||
-                std::abs(static_cast<int>(medG) - static_cast<int>(adaptiveG_)) >= 4 ||
-                std::abs(static_cast<int>(medB) - static_cast<int>(adaptiveB_)) >= 4) {
-                adaptiveR_ = medR;
-                adaptiveG_ = medG;
-                adaptiveB_ = medB;
+            if (isDockedApp) {
+                if (!hasAdaptiveBarColor_ ||
+                    std::abs(static_cast<int>(medR) - static_cast<int>(adaptiveR_)) >= 4 ||
+                    std::abs(static_cast<int>(medG) - static_cast<int>(adaptiveG_)) >= 4 ||
+                    std::abs(static_cast<int>(medB) - static_cast<int>(adaptiveB_)) >= 4) {
+                    adaptiveR_ = medR;
+                    adaptiveG_ = medG;
+                    adaptiveB_ = medB;
+                    adaptiveUseLightFg_ = (lum < 140.0f);
+                }
+                hasAdaptiveBarColor_ = true;
+            } else {
+                // On Desktop / floating window: keep airy translucent glass strip and adapt text contrast to wallpaper!
+                hasAdaptiveBarColor_ = false;
                 adaptiveUseLightFg_ = (lum < 140.0f);
             }
-            hasAdaptiveBarColor_ = true;
         }
         SelectObject(memDC, old);
     }
@@ -517,8 +526,10 @@ void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
     } else if (popup_ == MenuBarPopup::Battery) {
         battery_ = SystemStatus::Instance().GetBatteryState();
     } else if (popup_ == MenuBarPopup::Clock) {
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
         if (surface_.Handle()) {
             SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+            CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
         }
     } else if (popup_ == MenuBarPopup::Network) {
         network_ = SystemStatus::Instance().GetNetworkState(true);
@@ -695,8 +706,8 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             rightEdge = winW - 14.0f;
             break;
         case MenuBarPopup::Clock:
-            popW = 284.0f;
-            popH = 294.0f;
+            popW = 468.0f;
+            popH = 324.0f;
             rightEdge = winW - 14.0f;
             break;
         default:
@@ -1001,21 +1012,25 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
         ClosePopup();
         ss.OpenMsSettings(network_.hasWifiHardware ? L"ms-settings:network-wifi" : L"ms-settings:network");
     } else if (hit.id == "wifi-toggle") {
+        if (wifiOpBusy_) return;
         const bool nextOn = !network_.wifiRadioOn;
-        if (ss.SetWifiRadioEnabled(nextOn)) {
-            network_ = ss.GetNetworkState(true);
-            if (network_.wifiRadioOn) {
-                wifiNetworks_ = ss.ListWifiNetworks(true);
-                wifiStatusText_ = L"正在扫描…";
-                SetTimer(surface_.Handle(), kTimerWifiScan, 1500, nullptr);
-            } else {
-                wifiNetworks_.clear();
-                wifiStatusText_.clear();
-            }
+        wifiOpBusy_ = true;
+        network_.wifiRadioOn = nextOn;
+        if (!nextOn) {
+            network_.wifiConnected = false;
+            wifiNetworks_.clear();
+            wifiStatusText_ = L"正在关闭…";
         } else {
-            wifiStatusText_ = L"请检查硬件开关";
+            wifiStatusText_ = L"正在开启…";
         }
         RenderFrame(true);
+        HWND hwnd = surface_.Handle();
+        std::thread([hwnd, nextOn]() {
+            const bool ok = SystemStatus::Instance().SetWifiRadioEnabled(nextOn);
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, kWmWifiAsyncDone, nextOn ? 1 : 0, ok ? 1 : 0);
+            }
+        }).detach();
     } else if (hit.id == "wifi-rescan") {
         if (network_.wifiRadioOn) {
             wifiNetworks_ = ss.ListWifiNetworks(true);
@@ -1024,11 +1039,20 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
             RenderFrame(true);
         }
     } else if (hit.id == "wifi-disconnect") {
-        ss.DisconnectWifi();
-        network_ = ss.GetNetworkState(true);
-        wifiNetworks_ = ss.ListWifiNetworks(false);
+        network_.wifiConnected = false;
         wifiStatusText_ = L"已断开连接";
         RenderFrame(true);
+        HWND hwnd = surface_.Handle();
+        std::thread([hwnd]() {
+            SystemStatus::Instance().DisconnectWifi();
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, kWmWifiAsyncDone, 2, 1);
+            }
+        }).detach();
+    } else if (hit.id == "weather-refresh") {
+        weather_.loading = true;
+        RenderFrame(true);
+        CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, true);
     } else if (hit.id == "open-power-settings") {
         ClosePopup();
         ss.OpenMsSettings(L"ms-settings:powersleep");
@@ -1096,6 +1120,35 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_CAPTURECHANGED:
             draggingVolume_ = false;
             return 0;
+        case kWmWifiAsyncDone: {
+            wifiOpBusy_ = false;
+            network_ = SystemStatus::Instance().GetNetworkState(true);
+            if (popup_ == MenuBarPopup::Network) {
+                if (wParam == 1) {
+                    if (lParam == 1) {
+                        wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(true);
+                        wifiStatusText_ = L"正在扫描…";
+                        SetTimer(hwnd, kTimerWifiScan, 900, nullptr);
+                    } else {
+                        wifiStatusText_ = L"请检查硬件开关";
+                    }
+                } else if (wParam == 0) {
+                    wifiNetworks_.clear();
+                    wifiStatusText_ = (lParam == 1) ? L"" : L"请检查硬件开关";
+                } else if (wParam == 2) {
+                    wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(false);
+                }
+                RenderFrame(true);
+            }
+            return 0;
+        }
+        case kWmWeatherDone: {
+            weather_ = CalendarWeather::Instance().GetCachedWeather();
+            if (popup_ == MenuBarPopup::Clock) {
+                RenderFrame(true);
+            }
+            return 0;
+        }
         case WM_TIMER:
             if (wParam == kTimerPoll) OnPollTick();
             else if (wParam == kTimerOutside) OnOutsideClickTick();
@@ -1130,18 +1183,8 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     return 0;
                 }
 
-                struct DiffMoveCtx {
-                    HWND selfHwnd;
-                    RECT trayRc;
-                    int minY;
-                    const std::unordered_set<HWND>* preExisting;
-                    bool movedAny;
-                } dctx{surface_.Handle(), pendingTrayScreenRect_, pendingMenuMinY_, &pendingPreExistingHwnds_, false};
-
-                EnumWindows([](HWND w, LPARAM lp) -> BOOL {
-                    auto* c = reinterpret_cast<DiffMoveCtx*>(lp);
-                    if (!IsWindowVisible(w) || w == c->selfHwnd) return TRUE;
-
+                auto tryMovePopup = [&](HWND w) {
+                    if (!IsWindowVisible(w) || w == surface_.Handle()) return;
                     wchar_t cls[96]{};
                     GetClassNameW(w, cls, static_cast<int>(std::size(cls)));
                     if (wcscmp(cls, L"DeskGridNativeV2_MenuBar") == 0 ||
@@ -1150,29 +1193,52 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         wcscmp(cls, L"Progman") == 0 ||
                         wcscmp(cls, L"WorkerW") == 0 ||
                         wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
-                        return TRUE;
+                        return;
                     }
-
                     const bool isWin32Menu = (wcscmp(cls, L"#32768") == 0);
-                    const bool isBrandNew = (c->preExisting->find(w) == c->preExisting->end());
-                    if (!isWin32Menu && !isBrandNew) return TRUE;
+                    const bool isShadow = (wcscmp(cls, L"SysShadow") == 0);
+                    const bool isBrandNew = (pendingPreExistingHwnds_.find(w) == pendingPreExistingHwnds_.end());
+                    if (!isWin32Menu && !isShadow && !isBrandNew) return;
 
                     RECT rc{};
-                    if (!GetWindowRect(w, &rc)) return TRUE;
+                    if (!GetWindowRect(w, &rc)) return;
                     const int ww = rc.right - rc.left;
                     const int hh = rc.bottom - rc.top;
-                    if (ww < 40 || ww > 640 || hh < 24 || hh > 840) return TRUE;
+                    if (ww < 40 || ww > 640 || hh < 24 || hh > 840) return;
 
-                    const bool overlapsTrayX = (rc.right > c->trayRc.left - 120 && rc.left < c->trayRc.right + 120);
-                    const bool coversTrayY = (rc.top >= -40 && rc.top < c->minY && rc.bottom > c->trayRc.top);
+                    const bool overlapsTrayX = (rc.right > pendingTrayScreenRect_.left - 120 &&
+                                                rc.left < pendingTrayScreenRect_.right + 120);
+                    const bool coversTrayY = (rc.top >= -40 && rc.top < pendingMenuMinY_ &&
+                                              rc.bottom > pendingTrayScreenRect_.top);
                     if (overlapsTrayX && coversTrayY) {
-                        SetWindowPos(w, nullptr, rc.left, c->minY, 0, 0,
-                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                        c->movedAny = true;
+                        // Synchronous move first (modal #32768 loops can drop ASYNCWINDOWPOS).
+                        SetWindowPos(w, nullptr, rc.left, pendingMenuMinY_, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        RECT after{};
+                        if (GetWindowRect(w, &after) && after.top < pendingMenuMinY_) {
+                            MoveWindow(w, rc.left, pendingMenuMinY_, ww, hh, TRUE);
+                        }
                     }
+                };
+
+                // 1. Explicitly check every Win32 #32768 menu and SysShadow window.
+                HWND cur = nullptr;
+                while ((cur = FindWindowExW(nullptr, cur, L"#32768", nullptr)) != nullptr) {
+                    tryMovePopup(cur);
+                }
+                cur = nullptr;
+                while ((cur = FindWindowExW(nullptr, cur, L"SysShadow", nullptr)) != nullptr) {
+                    tryMovePopup(cur);
+                }
+
+                // 2. Also diff all visible top-level windows to catch custom Electron/Qt/NVIDIA popups.
+                struct DiffMoveCtx {
+                    std::function<void(HWND)> fn;
+                } dctx{tryMovePopup};
+                EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+                    reinterpret_cast<DiffMoveCtx*>(lp)->fn(w);
                     return TRUE;
                 }, reinterpret_cast<LPARAM>(&dctx));
-                (void)dctx.movedAny;
             }
             else if (wParam == kTimerClockSec) {
                 if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
@@ -2087,6 +2153,77 @@ void MenuBarWindow::DrawSunGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, fl
     }
 }
 
+void MenuBarWindow::DrawWeatherGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int wmoCode, bool isDay) {
+    const float s = size / 36.0f;
+    const bool isClear = (wmoCode == 0 || wmoCode == 1);
+    const bool isPartly = (wmoCode == 2);
+    const bool isRain = ((wmoCode >= 51 && wmoCode <= 67) || (wmoCode >= 80 && wmoCode <= 82) || wmoCode >= 95);
+    const bool isSnow = ((wmoCode >= 71 && wmoCode <= 77) || wmoCode == 85 || wmoCode == 86);
+
+    auto drawSun = [&](float sx, float sy, float r) {
+        brush_->SetColor(Rgba(255, 196, 0, 1.0f));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), r, r), brush_.Get());
+        for (int i = 0; i < 8; ++i) {
+            const float a = static_cast<float>(i) * 3.14159265f / 4.0f;
+            rt->DrawLine(
+                D2D1::Point2F(sx + std::cos(a) * (r + 2.5f * s), sy + std::sin(a) * (r + 2.5f * s)),
+                D2D1::Point2F(sx + std::cos(a) * (r + 5.8f * s), sy + std::sin(a) * (r + 5.8f * s)),
+                brush_.Get(), (std::max)(1.2f, 2.0f * s));
+        }
+    };
+
+    auto drawCloud = [&](float bx, float by, float scale) {
+        const D2D1_COLOR_F cloudCol = isDark_ ? Rgba(226, 232, 240, 0.94f) : Rgba(248, 250, 252, 0.98f);
+        const D2D1_COLOR_F outline = isDark_ ? Rgba(148, 163, 184, 0.45f) : Rgba(148, 163, 184, 0.55f);
+        brush_->SetColor(cloudCol);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(bx - 13.0f * scale, by - 3.0f * scale, bx + 13.0f * scale, by + 7.5f * scale),
+            5.2f * scale, 5.2f * scale), brush_.Get());
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx - 5.0f * scale, by - 3.5f * scale), 7.5f * scale, 7.0f * scale), brush_.Get());
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx + 4.5f * scale, by - 2.0f * scale), 6.2f * scale, 5.8f * scale), brush_.Get());
+        brush_->SetColor(outline);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(bx - 13.0f * scale, by - 3.0f * scale, bx + 13.0f * scale, by + 7.5f * scale),
+            5.2f * scale, 5.2f * scale), brush_.Get(), 0.7f);
+    };
+
+    if (isClear) {
+        if (isDay) {
+            drawSun(cx, cy, 8.5f * s);
+        } else {
+            brush_->SetColor(Rgba(165, 180, 252, 1.0f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 10.5f * s, 10.5f * s), brush_.Get());
+            brush_->SetColor(isDark_ ? Rgba(36, 42, 56, 1.0f) : Rgba(236, 244, 255, 1.0f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 4.5f * s, cy - 3.0f * s), 8.5f * s, 8.5f * s), brush_.Get());
+        }
+        return;
+    }
+
+    if (isPartly && isDay) {
+        drawSun(cx + 6.0f * s, cy - 6.0f * s, 6.2f * s);
+        drawCloud(cx - 2.0f * s, cy + 3.5f * s, 0.96f * s);
+        return;
+    }
+
+    drawCloud(cx, cy - (isRain || isSnow ? 2.5f : 0.0f) * s, 1.04f * s);
+    if (isRain) {
+        brush_->SetColor(Rgba(56, 189, 248, 0.95f));
+        for (int i = -1; i <= 1; ++i) {
+            const float dx = static_cast<float>(i) * 6.5f * s;
+            rt->DrawLine(D2D1::Point2F(cx + dx, cy + 7.5f * s),
+                         D2D1::Point2F(cx + dx - 2.2f * s, cy + 12.5f * s),
+                         brush_.Get(), (std::max)(1.3f, 1.8f * s));
+        }
+    } else if (isSnow) {
+        brush_->SetColor(Rgba(186, 230, 253, 0.98f));
+        for (int i = -1; i <= 1; ++i) {
+            rt->FillEllipse(D2D1::Ellipse(
+                D2D1::Point2F(cx + static_cast<float>(i) * 6.8f * s, cy + 10.5f * s),
+                1.8f * s, 1.8f * s), brush_.Get());
+        }
+    }
+}
+
 void MenuBarWindow::DrawTrayChevron(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color) {
     brush_->SetColor(color);
     rt->DrawLine(D2D1::Point2F(cx - 4.0f, cy + 1.8f), D2D1::Point2F(cx, cy - 2.2f), brush_.Get(), 1.5f);
@@ -2325,74 +2462,93 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         std::time_t now = std::time(nullptr);
         std::tm tmLocal{};
         localtime_s(&tmLocal, &now);
+        const int year = tmLocal.tm_year + 1900;
+        const int mon = tmLocal.tm_mon + 1;
+        const std::string cc = weather_.countryCode.empty()
+            ? CalendarWeather::DetectFallbackCountryCode()
+            : weather_.countryCode;
 
         static const wchar_t* kWeekFull[] = {
             L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六"
         };
         static const wchar_t* kWeekShort[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
 
-        // Top hero time & date Bento card.
-        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.top + 88.0f);
+        const float leftColW = 266.0f;
+        const float rightX = pr.left + pad + leftColW + 10.0f;
+        const float rightW = pr.right - pad - rightX;
+
+        // ===== Left Top: Hero Time & Date Bento Card =====
+        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.left + pad + leftColW, pr.top + 80.0f);
         DrawBentoCard(rt, heroCard, 14.0f);
 
         wchar_t timeBuf[32]{};
         swprintf_s(timeBuf, L"%02d:%02d:%02d", tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
         drawText(timeBuf, fontClockHero_.Get(),
-                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 6.0f, heroCard.right - 8.0f, heroCard.top + 48.0f),
+                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 4.0f, heroCard.right - 8.0f, heroCard.top + 42.0f),
                  fg);
 
-        wchar_t dateBuf[64]{};
-        swprintf_s(dateBuf, L"%d年%d月%d日 · %s",
-                   tmLocal.tm_year + 1900,
-                   tmLocal.tm_mon + 1,
-                   tmLocal.tm_mday,
-                   kWeekFull[tmLocal.tm_wday % 7]);
+        const DayTag todayTag = CalendarWeather::GetDayTag(year, mon, tmLocal.tm_mday, cc);
+        wchar_t dateBuf[96]{};
+        if (todayTag.kind != DayTagKind::None) {
+            swprintf_s(dateBuf, L"%d年%d月%d日 · %s · %s",
+                       year, mon, tmLocal.tm_mday, kWeekFull[tmLocal.tm_wday % 7], todayTag.label.c_str());
+        } else {
+            swprintf_s(dateBuf, L"%d年%d月%d日 · %s",
+                       year, mon, tmLocal.tm_mday, kWeekFull[tmLocal.tm_wday % 7]);
+        }
         if (fontSub_) {
             fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             drawText(dateBuf, fontSub_.Get(),
-                     D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 48.0f, heroCard.right - 8.0f, heroCard.bottom - 6.0f),
+                     D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 42.0f, heroCard.right - 8.0f, heroCard.bottom - 5.0f),
+                     todayTag.kind == DayTagKind::Holiday ? Rgba(255, 59, 48, 0.92f) : muted);
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        // ===== Left Bottom: Region-Aware Monthly Calendar (Holidays + 24 Solar Terms) =====
+        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 90.0f, pr.left + pad + leftColW, pr.bottom - pad);
+        DrawBentoCard(rt, calCard, 14.0f);
+
+        wchar_t monthBuf[32]{};
+        swprintf_s(monthBuf, L"%d年 %d月", year, mon);
+        drawText(monthBuf, fontTitle_.Get(),
+                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 6.0f, calCard.left + 150.0f, calCard.top + 26.0f),
+                 fg);
+        const std::wstring regName = CalendarWeather::RegionDisplayName(cc);
+        if (fontSub_) {
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            drawText(regName, fontSub_.Get(),
+                     D2D1::RectF(calCard.right - 90.0f, calCard.top + 6.0f, calCard.right - 12.0f, calCard.top + 26.0f),
                      muted);
             fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        // Bottom monthly calendar Bento card.
-        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 98.0f, pr.right - pad, pr.bottom - pad);
-        DrawBentoCard(rt, calCard, 14.0f);
-
-        wchar_t monthBuf[32]{};
-        swprintf_s(monthBuf, L"%d年 %d月", tmLocal.tm_year + 1900, tmLocal.tm_mon + 1);
-        drawText(monthBuf, fontTitle_.Get(),
-                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 7.0f, calCard.right - 12.0f, calCard.top + 28.0f),
-                 fg);
-
-        const float gridLeft = calCard.left + 10.0f;
-        const float gridW = (calCard.right - 10.0f) - gridLeft;
+        const float gridLeft = calCard.left + 8.0f;
+        const float gridW = (calCard.right - 8.0f) - gridLeft;
         const float colW = gridW / 7.0f;
 
         for (int c = 0; c < 7; ++c) {
             const float cx0 = gridLeft + static_cast<float>(c) * colW;
             drawText(kWeekShort[c], fontSmallCenter_.Get(),
-                     D2D1::RectF(cx0, calCard.top + 29.0f, cx0 + colW, calCard.top + 48.0f),
+                     D2D1::RectF(cx0, calCard.top + 26.0f, cx0 + colW, calCard.top + 43.0f),
                      muted);
         }
 
-        // Compute first weekday & total days in current month.
         std::tm firstDay{};
         firstDay.tm_year = tmLocal.tm_year;
         firstDay.tm_mon = tmLocal.tm_mon;
         firstDay.tm_mday = 1;
         firstDay.tm_hour = 12;
         std::mktime(&firstDay);
-        const int startCol = firstDay.tm_wday; // 0=Sun..6=Sat
-
-        const int year = tmLocal.tm_year + 1900;
-        const int mon = tmLocal.tm_mon + 1;
+        const int startCol = firstDay.tm_wday;
         const bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
         static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
         const int totalDays = (mon == 2 && isLeap) ? 29 : kDaysInMonth[(mon - 1) % 12];
 
-        const float rowTop = calCard.top + 50.0f;
-        const float rowH = 21.0f;
+        const float rowTop = calCard.top + 44.0f;
+        const float rowH = 29.0f;
+        const D2D1_COLOR_F holidayCol = Rgba(255, 59, 48, 0.96f);
+        const D2D1_COLOR_F termCol = isDark_ ? Rgba(56, 189, 248, 0.95f) : Rgba(2, 132, 199, 0.95f);
+
         for (int d = 1; d <= totalDays; ++d) {
             const int cellIdx = startCol + (d - 1);
             const int r = cellIdx / 7;
@@ -2401,16 +2557,122 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
             const float cx0 = gridLeft + static_cast<float>(c) * colW;
             const float cy0 = rowTop + static_cast<float>(r) * rowH;
-            const D2D1_RECT_F dayRect = D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + rowH);
-
+            const DayTag tag = CalendarWeather::GetDayTag(year, mon, d, cc);
             const bool isToday = (d == tmLocal.tm_mday);
+
             if (isToday) {
-                DrawCircleBadge(rt, cx0 + colW * 0.5f, cy0 + rowH * 0.5f, 10.0f, appleBlue);
+                const float badgeY = tag.kind != DayTagKind::None ? (cy0 + 9.0f) : (cy0 + rowH * 0.44f);
+                DrawCircleBadge(rt, cx0 + colW * 0.5f, badgeY, 9.0f, appleBlue);
             }
             wchar_t dBuf[8]{};
             swprintf_s(dBuf, L"%d", d);
-            drawText(dBuf, fontSmallCenter_.Get(), dayRect,
+            const D2D1_RECT_F numRect = tag.kind != DayTagKind::None
+                ? D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + 18.0f)
+                : D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + rowH * 0.88f);
+            drawText(dBuf, fontSmallCenter_.Get(), numRect,
                      isToday ? D2D1::ColorF(1, 1, 1, 1) : fg);
+
+            if (tag.kind != DayTagKind::None && fontMicroCenter_) {
+                const D2D1_COLOR_F tCol = (tag.kind == DayTagKind::Holiday) ? holidayCol : termCol;
+                drawText(tag.label, fontMicroCenter_.Get(),
+                         D2D1::RectF(cx0 - 2.0f, cy0 + 16.0f, cx0 + colW + 2.0f, cy0 + rowH),
+                         tCol);
+            }
+        }
+
+        // ===== Right Column: Live Open-Meteo Weather Bento Card =====
+        const D2D1_RECT_F wCard = D2D1::RectF(rightX, pr.top + pad, rightX + rightW, pr.bottom - pad);
+        {
+            D2D1_GRADIENT_STOP wStops[2] = {
+                {0.0f, isDark_ ? Rgba(36, 54, 82, 0.72f) : Rgba(224, 240, 255, 0.78f)},
+                {1.0f, isDark_ ? Rgba(28, 34, 48, 0.68f) : Rgba(242, 247, 255, 0.76f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> wsc;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(wStops, 2, &wsc))) {
+                ComPtr<ID2D1LinearGradientBrush> wg;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(wCard.left, wCard.top), D2D1::Point2F(wCard.left, wCard.bottom)),
+                        wsc.Get(), &wg))) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(wCard, 14.0f, 14.0f), wg.Get());
+                }
+            }
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.07f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(wCard, 14.0f, 14.0f), brush_.Get(), 0.8f);
+        }
+
+        // Top row: city + refresh pill
+        const D2D1_RECT_F refBtn = D2D1::RectF(wCard.right - 46.0f, wCard.top + 10.0f, wCard.right - 10.0f, wCard.top + 30.0f);
+        DrawBentoCard(rt, refBtn, 7.0f, hoveredPopupId_ == "weather-refresh");
+        popupHits_.push_back({"weather-refresh", refBtn, -1, -1});
+        drawText(L"刷新", fontSmallCenter_.Get(), refBtn, fg);
+
+        const std::wstring cityLabel = weather_.city.empty() ? regName : weather_.city;
+        drawText(cityLabel, fontTitle_.Get(),
+                 D2D1::RectF(wCard.left + 12.0f, wCard.top + 9.0f, refBtn.left - 6.0f, wCard.top + 31.0f),
+                 fg);
+
+        if (weather_.ok) {
+            const float wcx = (wCard.left + wCard.right) * 0.5f;
+            DrawWeatherGlyph(rt, wcx, wCard.top + 66.0f, 44.0f, weather_.wmoCode, weather_.isDay);
+
+            wchar_t tempBuf[24]{};
+            swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(weather_.tempC)));
+            drawText(tempBuf, fontWeatherTemp_.Get(),
+                     D2D1::RectF(wCard.left + 8.0f, wCard.top + 92.0f, wCard.right - 8.0f, wCard.top + 134.0f),
+                     fg);
+
+            drawText(weather_.conditionText, fontSmallCenter_.Get(),
+                     D2D1::RectF(wCard.left + 8.0f, wCard.top + 132.0f, wCard.right - 8.0f, wCard.top + 152.0f),
+                     fg);
+
+            wchar_t hlBuf[48]{};
+            swprintf_s(hlBuf, L"最高 %d°  最低 %d°",
+                       static_cast<int>(std::lround(weather_.tempMaxC)),
+                       static_cast<int>(std::lround(weather_.tempMinC)));
+            drawText(hlBuf, fontSmallCenter_.Get(),
+                     D2D1::RectF(wCard.left + 6.0f, wCard.top + 151.0f, wCard.right - 6.0f, wCard.top + 170.0f),
+                     muted);
+
+            // 3 detail rows inside subtle divider area
+            brush_->SetColor(sepCol);
+            rt->DrawLine(D2D1::Point2F(wCard.left + 14.0f, wCard.top + 178.0f),
+                         D2D1::Point2F(wCard.right - 14.0f, wCard.top + 178.0f), brush_.Get(), 0.9f);
+
+            wchar_t feelVal[24]{}, humVal[24]{}, windVal[32]{};
+            swprintf_s(feelVal, L"%d°", static_cast<int>(std::lround(weather_.feelsLikeC)));
+            swprintf_s(humVal, L"%d%%", weather_.humidity);
+            swprintf_s(windVal, L"%.0f km/h", weather_.windKmh);
+
+            struct Detail { const wchar_t* k; const wchar_t* v; };
+            const Detail details[3] = {
+                {L"体感温度", feelVal},
+                {L"相对湿度", humVal},
+                {L"风速", windVal},
+            };
+            for (int i = 0; i < 3; ++i) {
+                const float dy = wCard.top + 188.0f + static_cast<float>(i) * 28.0f;
+                drawText(details[i].k, fontSub_.Get(),
+                         D2D1::RectF(wCard.left + 14.0f, dy, wCard.left + 84.0f, dy + 22.0f), muted);
+                if (fontBody_) {
+                    fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    drawText(details[i].v, fontBody_.Get(),
+                             D2D1::RectF(wCard.left + 74.0f, dy, wCard.right - 14.0f, dy + 22.0f), fg);
+                    fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+        } else {
+            const std::wstring msg = weather_.loading ? L"正在获取实时天气…" :
+                (!weather_.errorText.empty() ? weather_.errorText : L"点击右上角刷新");
+            drawText(msg, fontSmallCenter_.Get(),
+                     D2D1::RectF(wCard.left + 10.0f, wCard.top + 110.0f, wCard.right - 10.0f, wCard.top + 160.0f),
+                     muted);
+        }
+
+        // Open-source attribution footer
+        if (fontMicroCenter_) {
+            drawText(L"数据来源 · Open-Meteo", fontMicroCenter_.Get(),
+                     D2D1::RectF(wCard.left + 8.0f, wCard.bottom - 22.0f, wCard.right - 8.0f, wCard.bottom - 6.0f),
+                     muted);
         }
         return;
     }
@@ -2661,20 +2923,43 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
     const float winW = static_cast<float>(surface_.Width()) / surface_.Scale();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    // Adaptive top bar background blending seamlessly into the active maximized/top-docked app.
-    const bool useLightBarFg = hasAdaptiveBarColor_ ? adaptiveUseLightFg_ : isDark_;
-    if (hasAdaptiveBarColor_) {
-        brush_->SetColor(Rgba(adaptiveR_, adaptiveG_, adaptiveB_, 0.96f));
-    } else {
-        brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
+    // macOS-style translucent frosted top bar:
+    // - On Desktop / floating windows: airy translucent glass strip letting wallpaper shine softly through,
+    //   with automatic light/dark text contrast based on sampled wallpaper brightness.
+    // - On maximized / top-docked apps: translucent harmonized veil tinted with the app header's median color.
+    const bool useLightBarFg = adaptiveUseLightFg_;
+    {
+        D2D1_GRADIENT_STOP barStops[2];
+        if (hasAdaptiveBarColor_) {
+            barStops[0] = {0.0f, Rgba(adaptiveR_, adaptiveG_, adaptiveB_, 0.78f)};
+            barStops[1] = {1.0f, Rgba(adaptiveR_, adaptiveG_, adaptiveB_, 0.85f)};
+        } else if (adaptiveUseLightFg_) {
+            barStops[0] = {0.0f, Rgba(24, 28, 38, 0.40f)};
+            barStops[1] = {1.0f, Rgba(18, 22, 32, 0.48f)};
+        } else {
+            barStops[0] = {0.0f, Rgba(255, 255, 255, 0.44f)};
+            barStops[1] = {1.0f, Rgba(242, 246, 252, 0.52f)};
+        }
+        ComPtr<ID2D1GradientStopCollection> bsc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(barStops, 2, &bsc))) {
+            ComPtr<ID2D1LinearGradientBrush> bgrad;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, kBarHeightDip)),
+                    bsc.Get(), &bgrad))) {
+                rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, winW, kBarHeightDip), bgrad.Get());
+            }
+        }
+        if (hasAdaptiveBarColor_) {
+            brush_->SetColor(useLightBarFg ? Rgba(255, 255, 255, 0.06f) : Rgba(255, 255, 255, 0.14f));
+            rt->DrawLine(D2D1::Point2F(0.0f, 0.5f), D2D1::Point2F(winW, 0.5f), brush_.Get(), 1.0f);
+        }
     }
-    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, winW, kBarHeightDip), brush_.Get());
-    brush_->SetColor(useLightBarFg ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
+    brush_->SetColor(useLightBarFg ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f));
     rt->DrawLine(D2D1::Point2F(0.0f, kBarHeightDip - 0.5f), D2D1::Point2F(winW, kBarHeightDip - 0.5f), brush_.Get(), 1.0f);
 
-    const D2D1_COLOR_F fg = useLightBarFg ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
-    const D2D1_COLOR_F hoverBg = useLightBarFg ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.08f);
-    const D2D1_COLOR_F activeBg = useLightBarFg ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.14f);
+    const D2D1_COLOR_F fg = useLightBarFg ? Rgba(255, 255, 255, 0.96f) : Rgba(17, 24, 39, 0.96f);
+    const D2D1_COLOR_F hoverBg = useLightBarFg ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.08f);
+    const D2D1_COLOR_F activeBg = useLightBarFg ? Rgba(255, 255, 255, 0.24f) : Rgba(15, 23, 42, 0.14f);
 
     // Left: Active app name ONLY.
     if (fontBarBold_ && !activeAppName_.empty()) {
@@ -2761,6 +3046,9 @@ bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std:
     RefreshSystemSnapshot(popup == MenuBarPopup::Tray);
     if (popup == MenuBarPopup::Network && network_.hasWifiHardware && network_.wifiRadioOn) {
         wifiNetworks_ = SystemStatus::Instance().ListWifiNetworks(false);
+    }
+    if (popup == MenuBarPopup::Clock) {
+        weather_ = CalendarWeather::Instance().FetchWeatherSync();
     }
     UpdateWindowBounds();
     const bool ok = RenderFrame(false);

@@ -10,6 +10,7 @@
 
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
+#include "sys/calendar_weather.h"
 #include "sys/system_status.h"
 
 namespace dg {
@@ -135,6 +136,7 @@ private:
     void DrawDesktopGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool restored);
     void DrawMoonGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
     void DrawSunGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
+    void DrawWeatherGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int wmoCode, bool isDay);
     void DrawTrayChevron(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color);
     void DrawCapsuleSlider(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& trackRect, int percent, bool muted);
     void DrawPopup(ID2D1DCRenderTarget* rt, float winW);
@@ -159,6 +161,7 @@ private:
     bool draggingVolume_ = false;
     bool wasOutsideDown_ = false;
     bool modalOpen_ = false;
+    bool wifiOpBusy_ = false;
     ULONGLONG popupOpenedAt_ = 0;
     RECT pendingTrayScreenRect_{};
     int pendingMenuMinY_ = 0;
@@ -180,6 +183,7 @@ private:
     std::vector<TrayVisual> trayItems_;
     std::vector<WifiNetworkEntry> wifiNetworks_;
     std::wstring wifiStatusText_;
+    WeatherSnapshot weather_{};
     std::string lastSig_;
 
     std::vector<BarHitItem> barHits_;
@@ -195,7 +199,9 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSub_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBigPct_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontClockHero_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWeatherTemp_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSmallCenter_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMicroCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIme_;
 
     static constexpr float kBarHeightDip = 30.0f;

@@ -26,6 +26,7 @@ add_library(deskgrid_core STATIC
     src/sys/app_launcher.cpp
     src/sys/taskbar_shield.cpp
     src/sys/system_status.cpp
+    src/sys/calendar_weather.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
     src/ui/menubar_window.cpp
@@ -55,6 +56,7 @@ target_link_libraries(deskgrid_core PUBLIC
     advapi32
     powrprof
     wlanapi
+    winhttp
 )
 
 add_executable(deskgrid_native WIN32
