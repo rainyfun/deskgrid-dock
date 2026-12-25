@@ -3,6 +3,7 @@
 #include <ShlObj.h>
 #include <d2d1helper.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -56,6 +57,30 @@ std::wstring FormatMacClock() {
 
 bool PointInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+void UpdateImeCandidatePosition(HWND hwnd, float caretDipX, float inputTopDip, float inputBottomDip, float scale) {
+    if (!hwnd) return;
+    HIMC himc = ImmGetContext(hwnd);
+    if (!himc) return;
+    const float safeScale = scale > 0.0f ? scale : 1.0f;
+    const int pxX = static_cast<int>(std::round(caretDipX * safeScale));
+    const int pxTop = static_cast<int>(std::round((inputTopDip + 6.0f) * safeScale));
+    const int pxBot = static_cast<int>(std::round((inputBottomDip + 4.0f) * safeScale));
+
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = POINT{pxX, pxTop};
+    ImmSetCompositionWindow(himc, &cf);
+
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos = POINT{pxX, pxBot};
+    cand.rcArea = RECT{pxX, pxTop, pxX + 2, pxBot};
+    ImmSetCandidateWindow(himc, &cand);
+
+    ImmReleaseContext(hwnd, himc);
 }
 
 void WriteAppBarBackup(HWND hwnd) {
@@ -1525,6 +1550,7 @@ struct PasswordModalState {
     D2D1_RECT_F eyeRect{};
     D2D1_RECT_F cancelRect{};
     D2D1_RECT_F joinRect{};
+    float lastCaretDipX = 50.0f;
 
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> fontTitle;
@@ -1711,19 +1737,25 @@ struct PasswordModalState {
         }
         rt->DrawTextW(display.c_str(), static_cast<UINT32>(display.size()), fontInput.Get(), textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
+        // Track caret position continuously so IME composition/candidate window follows it
+        float caretX = textArea.left;
+        if (!password.empty() && ctx->DWriteFactory()) {
+            ComPtr<IDWriteTextLayout> lay;
+            if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                    display.c_str(), static_cast<UINT32>(display.size()),
+                    fontInput.Get(), 400.0f, 36.0f, &lay)) && lay) {
+                DWRITE_TEXT_METRICS tm{};
+                lay->GetMetrics(&tm);
+                caretX = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
+            }
+        }
+        lastCaretDipX = caretX;
+        if (!isPreview) {
+            UpdateImeCandidatePosition(surface.Handle(), lastCaretDipX, inputRect.top, inputRect.bottom, surface.Scale());
+        }
+
         // Blinking caret
         if (caretVisible && !connecting) {
-            float caretX = textArea.left;
-            if (!password.empty() && ctx->DWriteFactory()) {
-                ComPtr<IDWriteTextLayout> lay;
-                if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
-                        display.c_str(), static_cast<UINT32>(display.size()),
-                        fontInput.Get(), 400.0f, 36.0f, &lay)) && lay) {
-                    DWRITE_TEXT_METRICS tm{};
-                    lay->GetMetrics(&tm);
-                    caretX = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
-                }
-            }
             brush->SetColor(focusCol);
             rt->DrawLine(D2D1::Point2F(caretX, inputRect.top + 9.0f), D2D1::Point2F(caretX, inputRect.bottom - 9.0f), brush.Get(), 1.6f);
         }
@@ -1815,8 +1847,13 @@ LRESULT CALLBACK PasswordModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
     if (!st || st->isPreview) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
-    const float scale = st->surface.Scale();
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
     switch (msg) {
+        case WM_SETFOCUS:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+            UpdateImeCandidatePosition(hwnd, st->lastCaretDipX, st->inputRect.top, st->inputRect.bottom, scale);
+            break;
         case kWmWifiConnectResult: {
             std::unique_ptr<WifiConnectResult> res(reinterpret_cast<WifiConnectResult*>(lParam));
             st->connecting = false;
@@ -2036,6 +2073,7 @@ struct CityModalState {
     std::vector<D2D1_RECT_F> resultRects;
     D2D1_RECT_F autoBtnRect{};
     D2D1_RECT_F cancelBtnRect{};
+    float lastCaretDipX = 28.0f;
 
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> fontTitle;
@@ -2181,18 +2219,21 @@ struct CityModalState {
         brush->SetColor(query.empty() ? muted : fg);
         rt->DrawTextW(disp.c_str(), static_cast<UINT32>(disp.size()), fontBody.Get(), textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
-        if (caretVisible) {
-            float cx = textArea.left;
-            if (!query.empty() && ctx->DWriteFactory()) {
-                ComPtr<IDWriteTextLayout> lay;
-                if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
-                        query.c_str(), static_cast<UINT32>(query.size()),
-                        fontBody.Get(), 300.0f, 34.0f, &lay)) && lay) {
-                    DWRITE_TEXT_METRICS tm{};
-                    lay->GetMetrics(&tm);
-                    cx = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
-                }
+        float cx = textArea.left;
+        if (!query.empty() && ctx->DWriteFactory()) {
+            ComPtr<IDWriteTextLayout> lay;
+            if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                    query.c_str(), static_cast<UINT32>(query.size()),
+                    fontBody.Get(), 300.0f, 34.0f, &lay)) && lay) {
+                DWRITE_TEXT_METRICS tm{};
+                lay->GetMetrics(&tm);
+                cx = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
             }
+        }
+        lastCaretDipX = cx;
+        UpdateImeCandidatePosition(surface.Handle(), lastCaretDipX, inputRect.top, inputRect.bottom, surface.Scale());
+
+        if (caretVisible) {
             brush->SetColor(appleBlue);
             rt->DrawLine(D2D1::Point2F(cx, inputRect.top + 8.0f), D2D1::Point2F(cx, inputRect.bottom - 8.0f), brush.Get(), 1.5f);
         }
@@ -2270,6 +2311,11 @@ LRESULT CALLBACK CityModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
     const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
     switch (msg) {
+        case WM_SETFOCUS:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+            UpdateImeCandidatePosition(hwnd, st->lastCaretDipX, st->inputRect.top, st->inputRect.bottom, scale);
+            break;
         case kWmCitySearchDone: {
             std::unique_ptr<CitySearchResult> res(reinterpret_cast<CitySearchResult*>(lParam));
             st->searching = false;
