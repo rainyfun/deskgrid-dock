@@ -101,7 +101,7 @@ public:
     bool ToggleIme(HWND externalFgHwnd);
 
     std::vector<TrayIconEntry> ListTrayIcons(bool force = false, bool withIcons = false);
-    bool ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick);
+    bool ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt = nullptr);
     bool WakeTrayResidentApp(const std::wstring& resolvedExePath, const std::wstring& appName);
     const TrayIconEntry* FindTrayIconForExe(
         const std::vector<TrayIconEntry>& cache,

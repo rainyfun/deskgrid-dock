@@ -97,6 +97,7 @@ private:
     void UploadTrayBitmaps();
 
     void SampleExternalForeground();
+    void SampleAdaptiveBarColor(bool force = false);
     void RefreshSystemSnapshot(bool forceTray = false);
     void BuildBarHitLayout(float winW);
     D2D1_RECT_F ComputePopupRect(float winW) const;
@@ -143,6 +144,13 @@ private:
     MenuBarCallbacks callbacks_;
 
     bool isDark_ = false;
+    bool hasAdaptiveBarColor_ = false;
+    uint8_t adaptiveR_ = 246;
+    uint8_t adaptiveG_ = 248;
+    uint8_t adaptiveB_ = 252;
+    bool adaptiveUseLightFg_ = false;
+    HWND lastSampledFgHwnd_ = nullptr;
+    ULONGLONG lastColorSampleAt_ = 0;
     bool registerAppBar_ = true;
     bool appBarRegistered_ = false;
     bool hiddenByFullscreen_ = false;
@@ -190,6 +198,7 @@ private:
     static constexpr UINT_PTR kTimerOutside = 11;
     static constexpr UINT_PTR kTimerWifiScan = 12;
     static constexpr UINT_PTR kTimerClockSec = 13;
+    static constexpr UINT_PTR kTimerFgWatch = 14;
 };
 
 } // namespace dg

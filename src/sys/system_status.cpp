@@ -1309,14 +1309,15 @@ std::vector<TrayIconEntry> SystemStatus::ListTrayIcons(bool force, bool withIcon
     return trayCache_;
 }
 
-bool SystemStatus::ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick) {
+bool SystemStatus::ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt) {
     if (!entry.ownerHwnd || !IsWindow(entry.ownerHwnd) || entry.uCallbackMessage == 0) {
         return false;
     }
 
     AllowSetForegroundWindow(entry.ownerPid);
     POINT pt{};
-    GetCursorPos(&pt);
+    if (anchorScreenPt) pt = *anchorScreenPt;
+    else GetCursorPos(&pt);
 
     if (entry.uVersion >= 4) {
         const WPARAM wp = MAKEWPARAM(pt.x, pt.y);

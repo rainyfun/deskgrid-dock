@@ -2,6 +2,7 @@
 
 #include <ShlObj.h>
 #include <d2d1helper.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -174,6 +175,7 @@ bool MenuBarWindow::Initialize(
         SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
+        SetTimer(surface_.Handle(), kTimerFgWatch, 300, nullptr);
     }
     return true;
 }
@@ -182,6 +184,8 @@ void MenuBarWindow::Destroy() {
     StopOutsideClickWatch();
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerPoll);
+        KillTimer(surface_.Handle(), kTimerFgWatch);
+        KillTimer(surface_.Handle(), kTimerClockSec);
     }
     UnregisterTopAppBar();
     ReleaseResources();
@@ -336,8 +340,115 @@ void MenuBarWindow::UploadTrayBitmaps() {
     }
 }
 
+void MenuBarWindow::SampleAdaptiveBarColor(bool force) {
+    if (popup_ != MenuBarPopup::None) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!force && lastExternalFgHwnd_ == lastSampledFgHwnd_ && (now - lastColorSampleAt_ < 1500)) {
+        return;
+    }
+    lastSampledFgHwnd_ = lastExternalFgHwnd_;
+    lastColorSampleAt_ = now;
+
+    HWND fg = lastExternalFgHwnd_;
+    if (!fg || !IsWindow(fg) || IsIconic(fg)) {
+        hasAdaptiveBarColor_ = false;
+        return;
+    }
+
+    wchar_t cls[128]{};
+    if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
+        if (wcscmp(cls, L"Progman") == 0 ||
+            wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+            hasAdaptiveBarColor_ = false;
+            return;
+        }
+    }
+
+    RECT rc{};
+    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+        if (!GetWindowRect(fg, &rc)) {
+            hasAdaptiveBarColor_ = false;
+            return;
+        }
+    }
+
+    const int scrW = GetSystemMetrics(SM_CXSCREEN);
+    const int barH = BarHeightPx();
+    const int winW = rc.right - rc.left;
+    if (rc.top > barH + 14 || winW < (scrW * 55) / 100) {
+        hasAdaptiveBarColor_ = false;
+        return;
+    }
+
+    const int sampleY = barH + 4;
+    const int x0 = (std::max)(static_cast<int>(rc.left + 80), scrW / 8);
+    const int x1 = (std::min)(static_cast<int>(rc.right - 180), (scrW * 4) / 5);
+    const int stripW = x1 - x0;
+    if (stripW < 48) {
+        hasAdaptiveBarColor_ = false;
+        return;
+    }
+
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return;
+    HDC memDC = CreateCompatibleDC(screenDC);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = stripW;
+    bmi.bmiHeader.biHeight = -1;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hbm = memDC ? CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (memDC && hbm && bits) {
+        HGDIOBJ old = SelectObject(memDC, hbm);
+        if (BitBlt(memDC, 0, 0, stripW, 1, screenDC, x0, sampleY, SRCCOPY)) {
+            const auto* px = static_cast<const uint8_t*>(bits);
+            constexpr int kSamples = 24;
+            std::vector<uint8_t> rs, gs, bs;
+            rs.reserve(kSamples);
+            gs.reserve(kSamples);
+            bs.reserve(kSamples);
+            for (int i = 0; i < kSamples; ++i) {
+                const int sx = (i * (stripW - 1)) / (kSamples - 1);
+                const int off = sx * 4;
+                bs.push_back(px[off + 0]);
+                gs.push_back(px[off + 1]);
+                rs.push_back(px[off + 2]);
+            }
+            std::sort(rs.begin(), rs.end());
+            std::sort(gs.begin(), gs.end());
+            std::sort(bs.begin(), bs.end());
+            const uint8_t medR = rs[rs.size() / 2];
+            const uint8_t medG = gs[gs.size() / 2];
+            const uint8_t medB = bs[bs.size() / 2];
+            const float lum = 0.2126f * medR + 0.7152f * medG + 0.0722f * medB;
+
+            if (!hasAdaptiveBarColor_ ||
+                std::abs(static_cast<int>(medR) - static_cast<int>(adaptiveR_)) >= 4 ||
+                std::abs(static_cast<int>(medG) - static_cast<int>(adaptiveG_)) >= 4 ||
+                std::abs(static_cast<int>(medB) - static_cast<int>(adaptiveB_)) >= 4) {
+                adaptiveR_ = medR;
+                adaptiveG_ = medG;
+                adaptiveB_ = medB;
+                adaptiveUseLightFg_ = (lum < 140.0f);
+            }
+            hasAdaptiveBarColor_ = true;
+        }
+        SelectObject(memDC, old);
+    }
+    if (hbm) DeleteObject(hbm);
+    if (memDC) DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+}
+
 void MenuBarWindow::RefreshSystemSnapshot(bool forceTray) {
     SampleExternalForeground();
+    SampleAdaptiveBarColor(false);
     auto& ss = SystemStatus::Instance();
     volume_ = ss.GetVolumeState(false);
     battery_ = ss.GetBatteryState();
@@ -369,6 +480,9 @@ void MenuBarWindow::RefreshStateAndDraw(bool force) {
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(activeAppName_))) + "|" +
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(clockText_))) + "|" +
                             std::to_string(trayItems_.size()) + "|" +
+                            (hasAdaptiveBarColor_ ? ("A" + std::to_string(adaptiveR_ / 4) + "," +
+                                                     std::to_string(adaptiveG_ / 4) + "," +
+                                                     std::to_string(adaptiveB_ / 4)) : "N") + "|" +
                             (isDark_ ? "D" : "L");
 
     if (force || sig != lastSig_) {
@@ -809,9 +923,19 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     if (hit.trayIndex >= 0 && hit.trayIndex < static_cast<int>(trayItems_.size())) {
         const TrayIconEntry entry = trayItems_[static_cast<size_t>(hit.trayIndex)].entry;
         if (rightClick) {
-            // Keep the horizontal tray bar open when right-clicking a background app icon.
+            // Anchor right-click context menu cleanly BELOW the horizontal tray bar so it never covers icons.
+            POINT curPt{};
+            GetCursorPos(&curPt);
+            POINT botPt{0, static_cast<LONG>(std::ceil(lastPopupRect_.bottom * surface_.Scale()))};
+            ClientToScreen(surface_.Handle(), &botPt);
+            POINT anchorPt{
+                curPt.x,
+                (std::min)(static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN) - 8),
+                           botPt.y + static_cast<LONG>(std::round(4.0f * surface_.Scale())))
+            };
+            SetCursorPos(anchorPt.x, anchorPt.y);
             popupOpenedAt_ = GetTickCount64();
-            ss.ActivateTrayIcon(entry, true);
+            ss.ActivateTrayIcon(entry, true, &anchorPt);
         } else {
             ClosePopup();
             ss.ActivateTrayIcon(entry, false);
@@ -942,6 +1066,27 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_TIMER:
             if (wParam == kTimerPoll) OnPollTick();
             else if (wParam == kTimerOutside) OnOutsideClickTick();
+            else if (wParam == kTimerFgWatch) {
+                if (hiddenByFullscreen_ || popup_ != MenuBarPopup::None) return 0;
+                const HWND prevFg = lastExternalFgHwnd_;
+                const bool prevHas = hasAdaptiveBarColor_;
+                const uint8_t prevR = adaptiveR_;
+                const uint8_t prevG = adaptiveG_;
+                const uint8_t prevB = adaptiveB_;
+                SampleExternalForeground();
+                if (lastExternalFgHwnd_ != prevFg || (GetTickCount64() - lastColorSampleAt_ > 1500)) {
+                    const std::wstring prevName = activeAppName_;
+                    if (lastExternalFgHwnd_ != prevFg) {
+                        activeAppName_ = SystemStatus::Instance().GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
+                    }
+                    SampleAdaptiveBarColor(lastExternalFgHwnd_ != prevFg);
+                    if (activeAppName_ != prevName ||
+                        hasAdaptiveBarColor_ != prevHas ||
+                        adaptiveR_ != prevR || adaptiveG_ != prevG || adaptiveB_ != prevB) {
+                        RenderFrame(true);
+                    }
+                }
+            }
             else if (wParam == kTimerClockSec) {
                 if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
                     RenderFrame(true);
@@ -970,6 +1115,7 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_DESTROY:
             StopOutsideClickWatch();
             KillTimer(hwnd, kTimerPoll);
+            KillTimer(hwnd, kTimerFgWatch);
             KillTimer(hwnd, kTimerWifiScan);
             KillTimer(hwnd, kTimerClockSec);
             UnregisterTopAppBar();
@@ -2424,15 +2570,20 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
     const float winW = static_cast<float>(surface_.Width()) / surface_.Scale();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    // Unified macOS frosted top bar background.
-    brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
+    // Adaptive top bar background blending seamlessly into the active maximized/top-docked app.
+    const bool useLightBarFg = hasAdaptiveBarColor_ ? adaptiveUseLightFg_ : isDark_;
+    if (hasAdaptiveBarColor_) {
+        brush_->SetColor(Rgba(adaptiveR_, adaptiveG_, adaptiveB_, 0.96f));
+    } else {
+        brush_->SetColor(isDark_ ? Rgba(24, 27, 36, 0.88f) : Rgba(246, 248, 252, 0.90f));
+    }
     rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, winW, kBarHeightDip), brush_.Get());
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.08f));
+    brush_->SetColor(useLightBarFg ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
     rt->DrawLine(D2D1::Point2F(0.0f, kBarHeightDip - 0.5f), D2D1::Point2F(winW, kBarHeightDip - 0.5f), brush_.Get(), 1.0f);
 
-    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
-    const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f);
-    const D2D1_COLOR_F activeBg = isDark_ ? Rgba(255, 255, 255, 0.20f) : Rgba(15, 23, 42, 0.13f);
+    const D2D1_COLOR_F fg = useLightBarFg ? Rgba(248, 250, 252, 0.96f) : Rgba(17, 24, 39, 0.96f);
+    const D2D1_COLOR_F hoverBg = useLightBarFg ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.08f);
+    const D2D1_COLOR_F activeBg = useLightBarFg ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.14f);
 
     // Left: Active app name ONLY.
     if (fontBarBold_ && !activeAppName_.empty()) {
