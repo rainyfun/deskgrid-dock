@@ -2540,6 +2540,31 @@ void DockWindow::RemoveSystemTrayIcon() {
 
 LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_NCHITTEST: {
+            if (hiddenByFullscreen_ || showProgress_ <= 0.05 ||
+                lastShelfRectDip_.right <= lastShelfRectDip_.left ||
+                lastShelfRectDip_.bottom <= lastShelfRectDip_.top) {
+                return HTTRANSPARENT;
+            }
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ScreenToClient(hwnd, &pt);
+            const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+            const float dipX = static_cast<float>(pt.x) / scale;
+            const float dipY = static_cast<float>(pt.y) / scale;
+            const float padTop = (hoveredIndex_ >= 0 || draggingSlot_)
+                ? static_cast<float>(fittedBaseSize_ * 0.95)
+                : 10.0f;
+            if (dipX >= lastShelfRectDip_.left - 8.0f &&
+                dipX <= lastShelfRectDip_.right + 8.0f &&
+                dipY >= lastShelfRectDip_.top - padTop &&
+                dipY <= lastShelfRectDip_.bottom + 12.0f) {
+                return HTCLIENT;
+            }
+            const bool dragBtnHeld =
+                ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+            return dragBtnHeld ? HTCLIENT : HTTRANSPARENT;
+        }
         case WM_MOUSEMOVE:
             OnMouseMove(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
@@ -2862,14 +2887,19 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     const float shelfBottom = winH - static_cast<float>(dockBottomOffset_) - kShadowBottom + hideSlideY;
     const float shelfTop = shelfBottom - shelfH;
     const float iconBaselineY = shelfBottom - kShelfPadV - kDotReserve;
+    lastShelfRectDip_ = D2D1::RectF(shelfLeft, shelfTop, shelfLeft + shelfW, shelfBottom);
 
-    // Invisible 1/255 alpha hit-guard around the entire Dock zone so OLE IDropTarget catches
-    // drag-over even on the outer translucent edge and immediately shows prohibited cursor (no drop!).
+    // Invisible 1/255 alpha hit-guard halo around the entire Dock zone (88 DIP + full bottom)
+    // so OLE IDropTarget catches drag-over even at edge positions and forbids drops at the source.
     solidBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.004f));
     rt->FillRoundedRectangle(
         D2D1::RoundedRect(
-            D2D1::RectF(shelfLeft - 12.0f, shelfTop - 10.0f, shelfLeft + shelfW + 12.0f, shelfBottom + 10.0f),
-            kShelfRadius + 8.0f, kShelfRadius + 8.0f),
+            D2D1::RectF(
+                (std::max)(0.0f, shelfLeft - 88.0f),
+                (std::max)(0.0f, shelfTop - 88.0f),
+                (std::min)(winW, shelfLeft + shelfW + 88.0f),
+                winH),
+            kShelfRadius + 16.0f, kShelfRadius + 16.0f),
         solidBrush_.Get());
 
     DrawDockShelf(rt, shelfLeft, shelfTop, shelfW, shelfH);
@@ -2913,10 +2943,16 @@ bool DockWindow::RenderFrame(bool updateWindow) {
 
         if (s.isTrash) {
             if (trashDragHover_) {
-                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, isDark_ ? 0.30f : 0.22f));
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), sz * 0.62f, sz * 0.62f), solidBrush_.Get());
-                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, 0.72f));
-                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), sz * 0.62f, sz * 0.62f), solidBrush_.Get(), 1.8f);
+                const D2D1_POINT_2F tCenter = D2D1::Point2F(cx, (top + bottom) * 0.5f);
+                // Outer soft red aura
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, isDark_ ? 0.24f : 0.18f));
+                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * 0.74f, sz * 0.74f), solidBrush_.Get());
+                // Inner vivid red fill
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, isDark_ ? 0.42f : 0.32f));
+                rt->FillEllipse(D2D1::Ellipse(tCenter, sz * 0.60f, sz * 0.60f), solidBrush_.Get());
+                // Bold red ring
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.95f));
+                rt->DrawEllipse(D2D1::Ellipse(tCenter, sz * 0.62f, sz * 0.62f), solidBrush_.Get(), 2.4f);
             }
             DrawRecycleBinVector(rt, iconRect, trashEmpty_);
             if (trashDropAnim_ > 0.0) {
@@ -2932,7 +2968,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                                                           cx + docSz * 0.42f, docY + docSz * 0.5f);
                     solidBrush_->SetColor(ColorFromRgba(255, 255, 255, docAlpha));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get());
-                    solidBrush_->SetColor(ColorFromRgba(0, 122, 255, docAlpha * 0.85f));
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, docAlpha * 0.95f));
                     rt->DrawRoundedRectangle(D2D1::RoundedRect(docRc, 2.5f, 2.5f), solidBrush_.Get(), 1.1f);
                     if (docSz > 7.5f) {
                         rt->DrawLine(D2D1::Point2F(docRc.left + 2.0f, docRc.top + docSz * 0.35f),
@@ -2943,13 +2979,21 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                                      solidBrush_.Get(), 1.0f);
                     }
                 }
-                // 2. Crisp emerald confirmation ripple ring expanding from bin
-                if (p >= 0.20f) {
-                    const float r = (p - 0.20f) / 0.80f;
-                    const float ringRad = sz * (0.35f + 0.55f * r);
-                    solidBrush_->SetColor(ColorFromRgba(52, 199, 89, (1.0f - r) * 0.85f));
-                    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (top + bottom) * 0.5f), ringRad, ringRad),
-                                    solidBrush_.Get(), 2.4f * (1.0f - r * 0.5f));
+                // 2. Vivid double concentric red confirmation ripples expanding from bin
+                const D2D1_POINT_2F tCenter = D2D1::Point2F(cx, (top + bottom) * 0.5f);
+                if (p >= 0.15f) {
+                    const float r = (p - 0.15f) / 0.85f;
+                    const float ringRad = sz * (0.35f + 0.65f * r);
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, (1.0f - r) * 0.92f));
+                    rt->DrawEllipse(D2D1::Ellipse(tCenter, ringRad, ringRad),
+                                    solidBrush_.Get(), 3.0f * (1.0f - r * 0.45f));
+                }
+                if (p >= 0.30f) {
+                    const float r2 = (p - 0.30f) / 0.70f;
+                    const float ringRad2 = sz * (0.28f + 0.50f * r2);
+                    solidBrush_->SetColor(ColorFromRgba(255, 69, 58, (1.0f - r2) * 0.80f));
+                    rt->DrawEllipse(D2D1::Ellipse(tCenter, ringRad2, ringRad2),
+                                    solidBrush_.Get(), 2.0f * (1.0f - r2 * 0.4f));
                 }
             }
         } else if (s.hasBitmap && s.bitmap) {
