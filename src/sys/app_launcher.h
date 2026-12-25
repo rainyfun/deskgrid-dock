@@ -30,9 +30,15 @@ struct DockItemTarget {
 
 struct AppWindowInfo {
     HWND hwnd = nullptr;
+    DWORD pid = 0;
     std::wstring title;
     bool minimized = false;
     bool isForeground = false;
+    bool isTrayOnly = false;
+    HWND trayOwnerHwnd = nullptr;
+    UINT trayUid = 0;
+    UINT trayCallbackMsg = 0;
+    UINT trayVersion = 0;
 };
 
 struct RunningEntry {

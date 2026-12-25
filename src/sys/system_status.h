@@ -102,8 +102,13 @@ public:
 
     std::vector<TrayIconEntry> ListTrayIcons(bool force = false, bool withIcons = false);
     bool ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt = nullptr);
+    bool WakeTrayEntry(HWND ownerHwnd, DWORD ownerPid, UINT uID, UINT uCallbackMsg, UINT uVersion);
     bool WakeTrayResidentApp(const std::wstring& resolvedExePath, const std::wstring& appName);
     const TrayIconEntry* FindTrayIconForExe(
+        const std::vector<TrayIconEntry>& cache,
+        const std::wstring& resolvedExePath,
+        const std::wstring& exeBaseLower);
+    std::vector<TrayIconEntry> FindAllTrayIconsForExe(
         const std::vector<TrayIconEntry>& cache,
         const std::wstring& resolvedExePath,
         const std::wstring& exeBaseLower);

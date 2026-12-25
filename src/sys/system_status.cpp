@@ -1361,26 +1361,60 @@ const TrayIconEntry* SystemStatus::FindTrayIconForExe(
     return nullptr;
 }
 
+std::vector<TrayIconEntry> SystemStatus::FindAllTrayIconsForExe(
+    const std::vector<TrayIconEntry>& cache,
+    const std::wstring& resolvedExePath,
+    const std::wstring& exeBaseLower) {
+    std::vector<TrayIconEntry> out;
+    if (exeBaseLower == L"explorer.exe") return out;
+    for (const auto& it : cache) {
+        const std::wstring itemBase = AppLauncher::LowerBaseName(it.exePath);
+        if (itemBase == L"explorer.exe") continue;
+        bool matched = false;
+        if (!resolvedExePath.empty() && !it.exePath.empty() &&
+            _wcsicmp(it.exePath.c_str(), resolvedExePath.c_str()) == 0) {
+            matched = true;
+        } else if (!exeBaseLower.empty() && itemBase == exeBaseLower &&
+                   exeBaseLower != L"cmd.exe" && exeBaseLower != L"powershell.exe" && exeBaseLower != L"rundll32.exe") {
+            matched = true;
+        }
+        if (!matched) continue;
+        bool dup = false;
+        for (const auto& existing : out) {
+            if (existing.ownerHwnd == it.ownerHwnd && existing.uID == it.uID) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(it);
+    }
+    return out;
+}
+
+bool SystemStatus::WakeTrayEntry(HWND ownerHwnd, DWORD ownerPid, UINT uID, UINT uCallbackMsg, UINT uVersion) {
+    if (!ownerHwnd || !IsWindow(ownerHwnd) || uCallbackMsg == 0) return false;
+    AllowSetForegroundWindow(ownerPid);
+    if (uVersion >= 4) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        const WPARAM wp = MAKEWPARAM(pt.x, pt.y);
+        PostMessageW(ownerHwnd, uCallbackMsg, wp, MAKELPARAM(kNinSelect, uID));
+        PostMessageW(ownerHwnd, uCallbackMsg, wp, MAKELPARAM(WM_LBUTTONDBLCLK, uID));
+    } else {
+        PostMessageW(ownerHwnd, uCallbackMsg, uID, WM_LBUTTONDOWN);
+        PostMessageW(ownerHwnd, uCallbackMsg, uID, WM_LBUTTONUP);
+        PostMessageW(ownerHwnd, uCallbackMsg, uID, WM_LBUTTONDBLCLK);
+    }
+    return true;
+}
+
 bool SystemStatus::WakeTrayResidentApp(const std::wstring& resolvedExePath, const std::wstring& appName) {
     (void)appName;
     const auto list = ListTrayIcons(false, false);
     const std::wstring baseLower = AppLauncher::LowerBaseName(resolvedExePath);
     const TrayIconEntry* hit = FindTrayIconForExe(list, resolvedExePath, baseLower);
     if (!hit) return false;
-
-    AllowSetForegroundWindow(hit->ownerPid);
-    if (hit->uVersion >= 4) {
-        POINT pt{};
-        GetCursorPos(&pt);
-        const WPARAM wp = MAKEWPARAM(pt.x, pt.y);
-        PostMessageW(hit->ownerHwnd, hit->uCallbackMessage, wp, MAKELPARAM(kNinSelect, hit->uID));
-        PostMessageW(hit->ownerHwnd, hit->uCallbackMessage, wp, MAKELPARAM(WM_LBUTTONDBLCLK, hit->uID));
-    } else {
-        PostMessageW(hit->ownerHwnd, hit->uCallbackMessage, hit->uID, WM_LBUTTONDOWN);
-        PostMessageW(hit->ownerHwnd, hit->uCallbackMessage, hit->uID, WM_LBUTTONUP);
-        PostMessageW(hit->ownerHwnd, hit->uCallbackMessage, hit->uID, WM_LBUTTONDBLCLK);
-    }
-    return true;
+    return WakeTrayEntry(hit->ownerHwnd, hit->ownerPid, hit->uID, hit->uCallbackMessage, hit->uVersion);
 }
 
 void SystemStatus::OpenNativeTrayOverflow() {

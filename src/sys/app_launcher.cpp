@@ -150,10 +150,10 @@ BOOL CALLBACK EnumAppWindowsProc(HWND hwnd, LPARAM lParam) {
             entry.hwnd = hwnd;
             entry.status = minimized ? RunningStatus::Minimized : RunningStatus::Running;
             entry.isForeground = isFg;
-            entry.windows.push_back(AppWindowInfo{hwnd, std::move(title), minimized, isFg});
+            entry.windows.push_back(AppWindowInfo{hwnd, pid, std::move(title), minimized, isFg});
             (*ctx->map)[t.id] = std::move(entry);
         } else {
-            it->second.windows.push_back(AppWindowInfo{hwnd, std::move(title), minimized, isFg});
+            it->second.windows.push_back(AppWindowInfo{hwnd, pid, std::move(title), minimized, isFg});
             // Prefer foreground or non-minimized window as the primary target.
             if (isFg || (it->second.status == RunningStatus::Minimized && !minimized)) {
                 it->second.hwnd = hwnd;

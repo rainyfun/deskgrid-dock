@@ -1400,25 +1400,27 @@ struct WindowSwitcherPopup {
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.3f, 3.3f), brush.Get());
             }
 
-            float rightLimit = isHov ? (cr.left - 4.0f) : (rr.right - 8.0f);
-            if (w.minimized) {
-                const float tagW = 40.0f;
+            float rightLimit = (isHov && !w.isTrayOnly) ? (cr.left - 4.0f) : (rr.right - 8.0f);
+            if (w.isTrayOnly || w.minimized) {
+                const wchar_t* tagText = w.isTrayOnly ? L"后台" : L"最小化";
+                const UINT32 tagLen = w.isTrayOnly ? 2u : 3u;
+                const float tagW = w.isTrayOnly ? 32.0f : 40.0f;
                 const D2D1_RECT_F tagRc = D2D1::RectF(rightLimit - tagW, midY - 9.0f, rightLimit, midY + 9.0f);
                 brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.10f) : ColorFromRgba(15, 23, 42, 0.06f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(tagRc, 5.0f, 5.0f), brush.Get());
                 brush->SetColor(muted);
-                rt->DrawTextW(L"最小化", 3, fontTag.Get(), tagRc, brush.Get());
+                rt->DrawTextW(tagText, tagLen, fontTag.Get(), tagRc, brush.Get());
                 rightLimit = tagRc.left - 6.0f;
             }
 
-            brush->SetColor(w.minimized
+            brush->SetColor((w.minimized || w.isTrayOnly)
                 ? (isDark ? ColorFromRgba(248, 250, 252, 0.62f) : ColorFromRgba(15, 23, 42, 0.58f))
                 : fg);
             rt->DrawTextW(w.title.c_str(), static_cast<UINT32>(w.title.size()), fontRow.Get(),
                           D2D1::RectF(dotX + 11.0f, rr.top, rightLimit, rr.bottom),
                           brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
-            if (isHov) {
+            if (isHov && !w.isTrayOnly) {
                 if (hoverClose) {
                     brush->SetColor(ColorFromRgba(255, 59, 48, isDark ? 0.28f : 0.16f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 6.0f, 6.0f), brush.Get());
@@ -1500,7 +1502,7 @@ struct WindowSwitcherPopup {
                 for (size_t i = 0; i < self->rowRects.size() && i < self->windows.size(); ++i) {
                     if (!HitRectF(self->rowRects[i], dx, dy)) continue;
                     HWND targetHwnd = self->windows[i].hwnd;
-                    if (HitRectF(self->closeRects[i], dx, dy)) {
+                    if (!self->windows[i].isTrayOnly && HitRectF(self->closeRects[i], dx, dy)) {
                         AppLauncher::CloseWindowGracefully(targetHwnd);
                         self->windows.erase(self->windows.begin() + static_cast<ptrdiff_t>(i));
                         self->hoverRow = -1;
@@ -1514,9 +1516,16 @@ struct WindowSwitcherPopup {
                         }
                         return 0;
                     }
+                    const AppWindowInfo chosen = self->windows[i];
                     self->Hide();
                     if (self->onDismiss) self->onDismiss();
-                    AppLauncher::FocusWindow(targetHwnd);
+                    if (chosen.isTrayOnly) {
+                        SystemStatus::Instance().WakeTrayEntry(
+                            chosen.trayOwnerHwnd, chosen.pid, chosen.trayUid,
+                            chosen.trayCallbackMsg, chosen.trayVersion);
+                    } else {
+                        AppLauncher::FocusWindow(chosen.hwnd);
+                    }
                     return 0;
                 }
                 return 0;
@@ -2527,13 +2536,72 @@ void DockWindow::OnPollTick() {
     const bool newTrashEmpty = IconLoader::IsRecycleBinEmpty();
     auto nextMap = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
 
-    // Mark tray-resident apps (e.g. QQ, WeChat, QQMusic) as minimized running dot (skip explorer.exe!).
+    // Merge tray-resident app instances (multi-account QQ, WeChat, QQMusic, etc.) so
+    // social apps show every logged-in account whether visible, minimized, or hidden in tray.
+    auto cleanOneLine = [](std::wstring s) {
+        for (auto& ch : s) {
+            if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        }
+        while (!s.empty() && s.front() == L' ') s.erase(s.begin());
+        while (!s.empty() && s.back() == L' ') s.pop_back();
+        return s;
+    };
     const auto trayList = SystemStatus::Instance().ListTrayIcons(false, false);
     for (const auto& t : items_) {
         if (t.id == "explorer" || t.id == "__trash__") continue;
-        if (nextMap.find(t.id) != nextMap.end()) continue;
-        if (SystemStatus::Instance().FindTrayIconForExe(trayList, t.resolvedExePath, t.exeBaseNameLower)) {
-            nextMap[t.id] = RunningEntry{RunningStatus::Minimized, nullptr, false};
+        const auto trayMatches = SystemStatus::Instance().FindAllTrayIconsForExe(
+            trayList, t.resolvedExePath, t.exeBaseNameLower);
+        for (const auto& tm : trayMatches) {
+            std::wstring tip = cleanOneLine(!tm.tooltip.empty() ? tm.tooltip : tm.label);
+            auto itMap = nextMap.find(t.id);
+            bool matchedVisiblePid = false;
+            if (itMap != nextMap.end()) {
+                for (auto& w : itMap->second.windows) {
+                    if (!w.isTrayOnly && w.pid != 0 && w.pid == tm.ownerPid) {
+                        matchedVisiblePid = true;
+                        const bool genericTitle =
+                            (w.title.size() <= 4 ||
+                             _wcsicmp(w.title.c_str(), t.exeBaseNameLower.c_str()) == 0 ||
+                             _wcsicmp(w.title.c_str(), L"QQ") == 0 ||
+                             _wcsicmp(w.title.c_str(), L"微信") == 0);
+                        if (genericTitle && !tip.empty() && tip.size() > w.title.size()) {
+                            w.title = tip;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!matchedVisiblePid) {
+                if (itMap == nextMap.end()) {
+                    itMap = nextMap.emplace(t.id, RunningEntry{RunningStatus::Minimized, nullptr, false}).first;
+                }
+                AppWindowInfo info;
+                info.hwnd = nullptr;
+                info.pid = tm.ownerPid;
+                info.title = !tip.empty() ? tip : t.exeBaseNameLower;
+                info.minimized = true;
+                info.isForeground = false;
+                info.isTrayOnly = true;
+                info.trayOwnerHwnd = tm.ownerHwnd;
+                info.trayUid = tm.uID;
+                info.trayCallbackMsg = tm.uCallbackMessage;
+                info.trayVersion = tm.uVersion;
+                itMap->second.windows.push_back(std::move(info));
+            }
+        }
+
+        // Disambiguate duplicate titles (e.g. two "微信" or "QQ" accounts) with (1), (2), ...
+        auto itMap = nextMap.find(t.id);
+        if (itMap != nextMap.end() && itMap->second.windows.size() >= 2) {
+            std::unordered_map<std::wstring, int> totalCount;
+            for (const auto& w : itMap->second.windows) totalCount[w.title]++;
+            std::unordered_map<std::wstring, int> seen;
+            for (auto& w : itMap->second.windows) {
+                if (totalCount[w.title] >= 2) {
+                    const int idxNum = ++seen[w.title];
+                    w.title += L" (" + std::to_wstring(idxNum) + L")";
+                }
+            }
         }
     }
 
@@ -2554,6 +2622,9 @@ void DockWindow::OnPollTick() {
             }
             for (size_t wi = 0; wi < entry.windows.size(); ++wi) {
                 if (it->second.windows[wi].hwnd != entry.windows[wi].hwnd ||
+                    it->second.windows[wi].pid != entry.windows[wi].pid ||
+                    it->second.windows[wi].trayUid != entry.windows[wi].trayUid ||
+                    it->second.windows[wi].isTrayOnly != entry.windows[wi].isTrayOnly ||
                     it->second.windows[wi].title != entry.windows[wi].title ||
                     it->second.windows[wi].minimized != entry.windows[wi].minimized ||
                     it->second.windows[wi].isForeground != entry.windows[wi].isForeground) {
@@ -2954,7 +3025,14 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
                 break;
             }
         }
-        AppLauncher::FocusWindow(running->windows[nextIdx].hwnd);
+        const auto& chosen = running->windows[nextIdx];
+        if (chosen.isTrayOnly) {
+            SystemStatus::Instance().WakeTrayEntry(
+                chosen.trayOwnerHwnd, chosen.pid, chosen.trayUid,
+                chosen.trayCallbackMsg, chosen.trayVersion);
+        } else {
+            AppLauncher::FocusWindow(chosen.hwnd);
+        }
         return;
     }
     // If app is closed to tray (no visible window), wake directly from tray icon first!
