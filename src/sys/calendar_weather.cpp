@@ -169,6 +169,71 @@ std::string UrlEncodeUtf8(const std::string& s) {
     return out;
 }
 
+std::string ToUpperAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return s;
+}
+
+std::wstring CleanPlaceLabel(const std::wstring& raw) {
+    std::wstring s = raw;
+    auto trim = [](std::wstring& v) {
+        while (!v.empty() && (v.front() == L' ' || v.front() == L'\t' || v.front() == L'\r' || v.front() == L'\n')) {
+            v.erase(v.begin());
+        }
+        while (!v.empty() && (v.back() == L' ' || v.back() == L'\t' || v.back() == L'\r' || v.back() == L'\n')) {
+            v.pop_back();
+        }
+    };
+    trim(s);
+    const size_t cut = s.find_first_of(L";/");
+    if (cut != std::wstring::npos) {
+        std::wstring first = s.substr(0, cut);
+        trim(first);
+        if (!first.empty()) return first;
+        std::wstring rest = s.substr(cut + 1);
+        trim(rest);
+        return rest;
+    }
+    return s;
+}
+
+bool IsSettlementOrAdminPlace(const std::string& category, const std::string& addrType) {
+    if (category == "boundary" || category == "place") return true;
+    static const char* kTypes[] = {
+        "city", "town", "village", "municipality", "county", "district",
+        "suburb", "borough", "state", "province", "region", "country",
+        "island", "archipelago"
+    };
+    for (const char* t : kTypes) {
+        if (addrType == t) return true;
+    }
+    return false;
+}
+
+std::wstring BuildAdminLabel(const std::wstring& name, const std::wstring& state, const std::wstring& country) {
+    std::wstring out;
+    if (!state.empty() && state != name) {
+        out = state;
+    }
+    if (!country.empty() && country != name && country != state) {
+        if (!out.empty()) out += L" · ";
+        out += country;
+    }
+    return out;
+}
+
+bool IsDuplicateGeoOption(const std::vector<GeoLocationOption>& kept, const GeoLocationOption& cand) {
+    for (const auto& prev : kept) {
+        if (prev.countryCode == cand.countryCode) {
+            if (prev.name == cand.name) return true;
+            if (std::abs(prev.lat - cand.lat) < 0.08 && std::abs(prev.lon - cand.lon) < 0.08) return true;
+        }
+    }
+    return false;
+}
+
 std::wstring FormatIsoDayLabel(const std::string& iso, int idx) {
     if (idx == 0) return L"今天";
     int y = 0, m = 0, d = 0;
@@ -218,6 +283,13 @@ std::wstring CalendarWeather::RegionDisplayName(const std::string& countryCode) 
     if (cc == "JP") return L"日本";
     if (cc == "US") return L"美国";
     if (cc == "GB") return L"英国";
+    if (cc == "FR") return L"法国";
+    if (cc == "DE") return L"德国";
+    if (cc == "AU") return L"澳大利亚";
+    if (cc == "CA") return L"加拿大";
+    if (cc == "KR") return L"韩国";
+    if (cc == "AE") return L"阿联酋";
+    if (cc == "RU") return L"俄罗斯";
     return AppLauncher::Utf8ToWide(cc);
 }
 
@@ -433,28 +505,142 @@ void CalendarWeather::ClearCustomLocation() {
 std::vector<GeoLocationOption> CalendarWeather::SearchCities(const std::wstring& query) {
     std::vector<GeoLocationOption> results;
     std::wstring trimmed = query;
-    while (!trimmed.empty() && trimmed.front() == L' ') trimmed.erase(trimmed.begin());
-    while (!trimmed.empty() && trimmed.back() == L' ') trimmed.pop_back();
+    while (!trimmed.empty() && (trimmed.front() == L' ' || trimmed.front() == L'\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == L' ' || trimmed.back() == L'\t')) trimmed.pop_back();
     if (trimmed.empty()) return results;
 
     const std::string utf8 = AppLauncher::WideToUtf8(trimmed);
     const std::string encoded = UrlEncodeUtf8(utf8);
-    const std::wstring path = L"/v1/search?name=" + AppLauncher::Utf8ToWide(encoded) + L"&count=5&language=zh&format=json";
-    const std::string body = HttpGetUtf8(L"geocoding-api.open-meteo.com", path.c_str(), 4500);
+    const std::wstring encodedW = AppLauncher::Utf8ToWide(encoded);
+
+    // 1. Primary engine: OpenStreetMap Nominatim with Simplified Chinese preference.
+    //    Handles global cities accurately (e.g. 东京 -> Tokyo, 纽约 -> New York, 伦敦 -> London).
+    const std::wstring nomPath =
+        L"/search?q=" + encodedW +
+        L"&format=jsonv2&addressdetails=1&accept-language=zh-Hans,zh-CN,zh,en&limit=10";
+    const std::string nomBody = HttpGetUtf8(L"nominatim.openstreetmap.org", nomPath.c_str(), 6000);
+    if (!nomBody.empty()) {
+        try {
+            struct RankedCandidate {
+                GeoLocationOption opt;
+                double importance = 0.0;
+                bool isAdminPlace = false;
+            };
+            const auto j = nlohmann::json::parse(nomBody);
+            if (j.is_array()) {
+                std::vector<RankedCandidate> cands;
+                bool hasAdminPlace = false;
+                for (const auto& item : j) {
+                    if (!item.is_object()) continue;
+                    const double lat = JsonToDouble(item, "lat", 0.0);
+                    const double lon = JsonToDouble(item, "lon", 0.0);
+                    if (lat == 0.0 && lon == 0.0) continue;
+
+                    const std::string category = item.value("category", "");
+                    const std::string addrType = item.value("addresstype", "");
+                    const double importance = JsonToDouble(item, "importance", 0.0);
+
+                    std::string cc;
+                    std::wstring state;
+                    std::wstring country;
+                    std::wstring cityFallback;
+                    if (item.contains("address") && item["address"].is_object()) {
+                        const auto& addr = item["address"];
+                        cc = ToUpperAscii(addr.value("country_code", ""));
+                        if (addr.contains("state") && addr["state"].is_string()) {
+                            state = CleanPlaceLabel(AppLauncher::Utf8ToWide(addr["state"].get<std::string>()));
+                        } else if (addr.contains("province") && addr["province"].is_string()) {
+                            state = CleanPlaceLabel(AppLauncher::Utf8ToWide(addr["province"].get<std::string>()));
+                        } else if (addr.contains("region") && addr["region"].is_string()) {
+                            state = CleanPlaceLabel(AppLauncher::Utf8ToWide(addr["region"].get<std::string>()));
+                        }
+                        if (addr.contains("country") && addr["country"].is_string()) {
+                            country = CleanPlaceLabel(AppLauncher::Utf8ToWide(addr["country"].get<std::string>()));
+                        }
+                        static const char* kCityKeys[] = {"city", "town", "village", "municipality", "county"};
+                        for (const char* k : kCityKeys) {
+                            if (addr.contains(k) && addr[k].is_string()) {
+                                cityFallback = CleanPlaceLabel(AppLauncher::Utf8ToWide(addr[k].get<std::string>()));
+                                if (!cityFallback.empty()) break;
+                            }
+                        }
+                    }
+
+                    std::wstring name = CleanPlaceLabel(AppLauncher::Utf8ToWide(item.value("name", "")));
+                    if (name.empty()) name = cityFallback;
+                    if (name.empty()) name = state;
+                    if (name.empty()) name = country;
+                    if (name.empty()) continue;
+
+                    const bool isAdmin = IsSettlementOrAdminPlace(category, addrType);
+                    if (isAdmin) hasAdminPlace = true;
+
+                    GeoLocationOption opt;
+                    opt.name = std::move(name);
+                    opt.admin = BuildAdminLabel(opt.name, state, country);
+                    opt.countryCode = std::move(cc);
+                    opt.lat = lat;
+                    opt.lon = lon;
+                    cands.push_back({std::move(opt), importance, isAdmin});
+                }
+
+                if (hasAdminPlace) {
+                    cands.erase(std::remove_if(cands.begin(), cands.end(),
+                                               [](const RankedCandidate& c) { return !c.isAdminPlace; }),
+                                cands.end());
+                }
+                std::sort(cands.begin(), cands.end(),
+                          [](const RankedCandidate& a, const RankedCandidate& b) {
+                              return a.importance > b.importance;
+                          });
+                for (auto& c : cands) {
+                    if (results.size() >= 5) break;
+                    if (!IsDuplicateGeoOption(results, c.opt)) {
+                        results.push_back(std::move(c.opt));
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+
+    if (!results.empty()) return results;
+
+    // 2. Fallback engine: Open-Meteo Geocoding API (sorted by population descending).
+    const std::wstring path = L"/v1/search?name=" + encodedW + L"&count=8&language=zh&format=json";
+    const std::string body = HttpGetUtf8(L"geocoding-api.open-meteo.com", path.c_str(), 5000);
     if (body.empty()) return results;
 
     try {
+        struct PopCandidate {
+            GeoLocationOption opt;
+            double population = 0.0;
+        };
         const auto j = nlohmann::json::parse(body);
         if (j.contains("results") && j["results"].is_array()) {
+            std::vector<PopCandidate> cands;
             for (const auto& item : j["results"]) {
+                if (!item.is_object()) continue;
                 GeoLocationOption opt;
-                opt.name = AppLauncher::Utf8ToWide(item.value("name", ""));
-                opt.admin = AppLauncher::Utf8ToWide(item.value("admin1", ""));
-                opt.countryCode = item.value("country_code", "");
+                opt.name = CleanPlaceLabel(AppLauncher::Utf8ToWide(item.value("name", "")));
+                const std::wstring admin1 = CleanPlaceLabel(AppLauncher::Utf8ToWide(item.value("admin1", "")));
+                const std::wstring country = CleanPlaceLabel(AppLauncher::Utf8ToWide(item.value("country", "")));
+                opt.admin = BuildAdminLabel(opt.name, admin1, country);
+                opt.countryCode = ToUpperAscii(item.value("country_code", ""));
                 opt.lat = JsonToDouble(item, "latitude", 0.0);
                 opt.lon = JsonToDouble(item, "longitude", 0.0);
+                const double pop = JsonToDouble(item, "population", 0.0);
                 if (!opt.name.empty() && (opt.lat != 0.0 || opt.lon != 0.0)) {
-                    results.push_back(std::move(opt));
+                    cands.push_back({std::move(opt), pop});
+                }
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const PopCandidate& a, const PopCandidate& b) {
+                          return a.population > b.population;
+                      });
+            for (auto& c : cands) {
+                if (results.size() >= 5) break;
+                if (!IsDuplicateGeoOption(results, c.opt)) {
+                    results.push_back(std::move(c.opt));
                 }
             }
         }
