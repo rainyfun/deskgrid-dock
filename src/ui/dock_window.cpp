@@ -898,6 +898,10 @@ void DockWindow::ReportRenderDurationMs(double renderMs) {
     }
 }
 
+void DockWindow::SaveNativeConfig() {
+    ConfigStore::SaveToPath(ConfigStore::DefaultNativeBackupConfigPath(), config_);
+}
+
 void DockWindow::StepFrame(double dtSeconds) {
     if (!animRunning_ || slots_.empty()) return;
     const double dt = std::clamp(dtSeconds, 0.001, 0.05);
@@ -905,12 +909,14 @@ void DockWindow::StepFrame(double dtSeconds) {
     // Always sample real cursor position so 1000Hz mice & gaps between magnified icons never glitch!
     double dipX = 0.0;
     double dipY = 0.0;
-    const bool inActive = !hiddenByFullscreen_ && IsCursorInActiveDockRect(dipX, dipY);
+    const bool inActive = !hiddenByFullscreen_ && !draggingSlot_ && IsCursorInActiveDockRect(dipX, dipY);
 
     const std::optional<double> prevMouse = mouseDipX_;
     const int prevHover = hoveredIndex_;
 
-    if (inActive) {
+    if (draggingSlot_) {
+        mouseDipX_.reset();
+    } else if (inActive) {
         mouseDipX_ = dipX;
     } else {
         mouseDipX_.reset();
@@ -921,7 +927,7 @@ void DockWindow::StepFrame(double dtSeconds) {
     std::vector<int> divs;
     if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
 
-    const auto targets = magnify::LayoutSizes(
+    auto targets = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
         mouseDipX_,
         centerX,
@@ -930,12 +936,21 @@ void DockWindow::StepFrame(double dtSeconds) {
         fittedMaxScale_,
         maxOuterSpan_);
 
+    if (draggingSlot_ && dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(targets.size())) {
+        for (size_t i = 0; i < targets.size(); ++i) {
+            targets[i] = fittedBaseSize_;
+        }
+        targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * 1.20;
+    }
+
     // Time-independent exponential smoothing: identical silky feel at 60/144/200 Hz!
     const double smoothAlpha = 1.0 - std::exp(-dt * 28.0);
+    const double glideAlpha = 1.0 - std::exp(-dt * 22.0); // Medium magnetic glide
     const double springStep = dt * 60.0;
 
     bool sizesMoving = false;
     bool bounceMoving = false;
+    bool glideMoving = false;
     bool visualChanged = forceRedraw_;
     forceRedraw_ = false;
 
@@ -966,9 +981,35 @@ void DockWindow::StepFrame(double dtSeconds) {
             s.bounceVel = 0.0;
             visualChanged = true;
         }
+
+        if (std::abs(s.visualOffsetX) < 0.15) {
+            if (s.visualOffsetX != 0.0) {
+                s.visualOffsetX = 0.0;
+                visualChanged = true;
+            }
+        } else {
+            s.visualOffsetX += (0.0 - s.visualOffsetX) * glideAlpha;
+            glideMoving = true;
+            visualChanged = true;
+        }
+
+        const double targetLift = (draggingSlot_ && static_cast<int>(i) == dragSlotIndex_) ? -10.0 : 0.0;
+        const double liftDiff = targetLift - s.liftOffset;
+        if (std::abs(liftDiff) < 0.12) {
+            if (s.liftOffset != targetLift) {
+                s.liftOffset = targetLift;
+                visualChanged = true;
+            }
+        } else {
+            s.liftOffset += liftDiff * glideAlpha;
+            glideMoving = true;
+            visualChanged = true;
+        }
     }
 
-    if (mouseDipX_.has_value()) {
+    if (draggingSlot_) {
+        hoveredIndex_ = -1;
+    } else if (mouseDipX_.has_value()) {
         std::vector<double> curSizes;
         curSizes.reserve(slots_.size());
         for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -978,7 +1019,7 @@ void DockWindow::StepFrame(double dtSeconds) {
     }
 
     if (hoveredIndex_ != prevHover || hoveredIndex_ != lastRenderedHover_ ||
-        prevMouse.has_value() != mouseDipX_.has_value()) {
+        prevMouse.has_value() != mouseDipX_.has_value() || draggingSlot_) {
         visualChanged = true;
     }
 
@@ -992,7 +1033,7 @@ void DockWindow::StepFrame(double dtSeconds) {
     }
 
     // Drop back to 0% CPU blocking GetMessageW once cursor left and all motion settled!
-    if (!inActive && !sizesMoving && !bounceMoving) {
+    if (!inActive && !draggingSlot_ && !sizesMoving && !bounceMoving && !glideMoving) {
         animRunning_ = false;
     }
 }
@@ -1077,8 +1118,80 @@ int DockWindow::HitTestSlot(double dipX, double dipY) const {
 }
 
 void DockWindow::OnMouseMove(int px, int py) {
-    (void)px;
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double curDipX = static_cast<double>(px) / scale;
     (void)py;
+
+    if (pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
+        if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 8.0) {
+            draggingSlot_ = true;
+            dragSlotIndex_ = pressSlotIndex_;
+            dragCursorDipX_ = curDipX - grabOffsetDipX_;
+            hoveredIndex_ = -1;
+            mouseDipX_.reset();
+            forceRedraw_ = true;
+            animRunning_ = true;
+        }
+        if (draggingSlot_ && dividerBeforeIndex_ > 1) {
+            const double winDipW = static_cast<double>(surface_.Width()) / scale;
+            const double centerX = winDipW * 0.5;
+            std::vector<int> divs;
+            if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+            const auto restSizes = magnify::LayoutSizes(
+                static_cast<int>(slots_.size()),
+                std::nullopt,
+                centerX,
+                divs,
+                fittedBaseSize_,
+                fittedMaxScale_,
+                maxOuterSpan_);
+            const auto restCenters = magnify::CentersFromSizes(restSizes, centerX, divs);
+
+            const double minX = restCenters[0] - 12.0;
+            const double maxX = restCenters[static_cast<size_t>(dividerBeforeIndex_ - 1)] + 12.0;
+            dragCursorDipX_ = std::clamp(curDipX - grabOffsetDipX_, minX, maxX);
+
+            int targetIdx = magnify::NearestIndex(restSizes, dragCursorDipX_, centerX, divs);
+            targetIdx = std::clamp(targetIdx, 0, dividerBeforeIndex_ - 1);
+            if (targetIdx != dragSlotIndex_) {
+                const int from = dragSlotIndex_;
+                const int to = targetIdx;
+                // Preserve shifted neighbors' old screen X so they glide smoothly into their new slots.
+                auto moveElem = [](auto& vec, int f, int t) {
+                    if (f < t) {
+                        std::rotate(vec.begin() + f, vec.begin() + f + 1, vec.begin() + t + 1);
+                    } else if (f > t) {
+                        std::rotate(vec.begin() + t, vec.begin() + f, vec.begin() + f + 1);
+                    }
+                };
+                const int lo = (std::min)(from, to);
+                const int hi = (std::max)(from, to);
+                std::vector<double> oldVisualX(static_cast<size_t>(hi - lo + 1), 0.0);
+                for (int k = lo; k <= hi; ++k) {
+                    oldVisualX[static_cast<size_t>(k - lo)] = restCenters[static_cast<size_t>(k)] + slots_[static_cast<size_t>(k)].visualOffsetX;
+                }
+                moveElem(slots_, from, to);
+                moveElem(items_, from, to);
+                moveElem(config_.items, from, to);
+
+                // Map each displaced neighbor back to its pre-move visual position.
+                for (int k = lo; k <= hi; ++k) {
+                    if (k == to) continue;
+                    int prevIdx = k;
+                    if (from < to && k >= from && k < to) prevIdx = k + 1;
+                    else if (from > to && k > to && k <= from) prevIdx = k - 1;
+                    slots_[static_cast<size_t>(k)].visualOffsetX =
+                        oldVisualX[static_cast<size_t>(prevIdx - lo)] - restCenters[static_cast<size_t>(k)];
+                }
+                dragSlotIndex_ = to;
+                dragOrderChanged_ = true;
+            }
+            forceRedraw_ = true;
+            animRunning_ = true;
+            return;
+        }
+    }
+
     if (!trackingLeave_ && surface_.Handle()) {
         TRACKMOUSEEVENT tme{};
         tme.cbSize = sizeof(tme);
@@ -1101,6 +1214,7 @@ void DockWindow::OnMouseMove(int px, int py) {
 
 void DockWindow::OnMouseLeave() {
     trackingLeave_ = false;
+    if (draggingSlot_) return;
     // Ignore spurious WM_MOUSELEAVE when cursor passes through transparent gaps between magnified icon tops!
     double dipX = 0.0;
     double dipY = 0.0;
@@ -1114,7 +1228,73 @@ void DockWindow::OnMouseLeave() {
     animRunning_ = true;
 }
 
+void DockWindow::OnLeftButtonDown(int px, int py) {
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double dipX = static_cast<double>(px) / scale;
+    const double dipY = static_cast<double>(py) / scale;
+    const int idx = HitTestSlot(dipX, dipY);
+    if (idx >= 0 && idx < dividerBeforeIndex_ && !slots_[static_cast<size_t>(idx)].isTrash) {
+        const double winDipW = static_cast<double>(surface_.Width()) / scale;
+        std::vector<int> divs;
+        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+        std::vector<double> curSizes;
+        curSizes.reserve(slots_.size());
+        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+        const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+
+        pressSlotIndex_ = idx;
+        pressDipX_ = dipX;
+        grabOffsetDipX_ = dipX - centers[static_cast<size_t>(idx)];
+        draggingSlot_ = false;
+        dragSlotIndex_ = -1;
+        dragOrderChanged_ = false;
+        if (surface_.Handle()) {
+            SetCapture(surface_.Handle());
+        }
+    } else {
+        pressSlotIndex_ = -1;
+    }
+}
+
 void DockWindow::OnLeftButtonUp(int px, int py) {
+    if (GetCapture() == surface_.Handle()) {
+        ReleaseCapture();
+    }
+
+    if (draggingSlot_) {
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+        const double winDipW = static_cast<double>(surface_.Width()) / scale;
+        std::vector<int> divs;
+        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+        const auto restSizes = magnify::LayoutSizes(
+            static_cast<int>(slots_.size()),
+            std::nullopt,
+            winDipW * 0.5,
+            divs,
+            fittedBaseSize_,
+            fittedMaxScale_,
+            maxOuterSpan_);
+        const auto restCenters = magnify::CentersFromSizes(restSizes, winDipW * 0.5, divs);
+
+        if (dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(slots_.size())) {
+            auto& dropped = slots_[static_cast<size_t>(dragSlotIndex_)];
+            dropped.visualOffsetX = dragCursorDipX_ - restCenters[static_cast<size_t>(dragSlotIndex_)];
+            dropped.liftOffset = -10.0;
+        }
+        const bool orderChanged = dragOrderChanged_;
+        pressSlotIndex_ = -1;
+        draggingSlot_ = false;
+        dragSlotIndex_ = -1;
+        dragOrderChanged_ = false;
+        if (orderChanged) {
+            SaveNativeConfig();
+        }
+        forceRedraw_ = true;
+        animRunning_ = true;
+        return;
+    }
+
+    pressSlotIndex_ = -1;
     const double dipX = static_cast<double>(px) / surface_.Scale();
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
@@ -1315,8 +1495,21 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_MOUSELEAVE:
             OnMouseLeave();
             return 0;
+        case WM_LBUTTONDOWN:
+            OnLeftButtonDown(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
         case WM_LBUTTONUP:
             OnLeftButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_CAPTURECHANGED:
+            pressSlotIndex_ = -1;
+            if (draggingSlot_) {
+                draggingSlot_ = false;
+                dragSlotIndex_ = -1;
+                dragOrderChanged_ = false;
+                forceRedraw_ = true;
+                animRunning_ = true;
+            }
             return 0;
         case WM_RBUTTONUP:
             OnRightButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
@@ -1624,11 +1817,9 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     float tipAnchorTop = shelfTop;
     std::wstring tipText;
 
-    for (size_t i = 0; i < slots_.size(); ++i) {
+    auto drawOneSlot = [&](size_t i, float cx, float lift, bool isDraggedTop) {
         const auto& s = slots_[i];
         const float sz = static_cast<float>(s.currentSize);
-        const float cx = static_cast<float>(centers[i]);
-        const float lift = static_cast<float>(s.bounceOffset);
         const float left = cx - sz * 0.5f;
         const float bottom = iconBaselineY + lift;
         const float top = bottom - sz;
@@ -1640,6 +1831,27 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                 std::round(top * scale) / scale,
                 std::round((left + sz) * scale) / scale,
                 std::round(bottom * scale) / scale);
+        }
+
+        if (isDraggedTop) {
+            // Soft floating shadow beneath lifted icon (zero distracting border ring)
+            struct DS { float ex; float oy; float a; };
+            const DS ds[] = {
+                {8.0f, 12.0f, isDark_ ? 0.14f : 0.06f},
+                {5.5f,  9.0f, isDark_ ? 0.16f : 0.08f},
+                {3.5f,  6.5f, isDark_ ? 0.18f : 0.09f},
+                {1.5f,  4.0f, isDark_ ? 0.16f : 0.08f},
+            };
+            const float sr = sz * 0.22f;
+            for (const auto& l : ds) {
+                solidBrush_->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, l.a));
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(iconRect.left - l.ex, iconRect.top + l.oy - l.ex * 0.3f,
+                                    iconRect.right + l.ex, iconRect.bottom + l.oy + l.ex * 0.5f),
+                        sr + l.ex * 0.35f, sr + l.ex * 0.35f),
+                    solidBrush_.Get());
+            }
         }
 
         if (s.isTrash) {
@@ -1655,7 +1867,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         }
 
         // Running / foreground / minimized indicator dot.
-        if (!s.isTrash) {
+        if (!s.isTrash && !isDraggedTop) {
             auto it = runningMap_.find(s.id);
             if (it != runningMap_.end()) {
                 const float dotY = shelfBottom - 6.0f;
@@ -1679,14 +1891,26 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             }
         }
 
-        if (static_cast<int>(i) == hoveredIndex_) {
+        if (!draggingSlot_ && static_cast<int>(i) == hoveredIndex_) {
             tipX = cx;
             tipAnchorTop = (std::min)(top, shelfTop);
             tipText = s.displayName;
         }
+    };
+
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        if (draggingSlot_ && static_cast<int>(i) == dragSlotIndex_) continue;
+        const auto& s = slots_[i];
+        drawOneSlot(i, static_cast<float>(centers[i] + s.visualOffsetX),
+                    static_cast<float>(s.bounceOffset + s.liftOffset), false);
     }
 
-    if (!tipText.empty()) {
+    if (draggingSlot_ && dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(slots_.size())) {
+        const size_t di = static_cast<size_t>(dragSlotIndex_);
+        drawOneSlot(di, static_cast<float>(dragCursorDipX_), static_cast<float>(slots_[di].liftOffset), true);
+    }
+
+    if (!draggingSlot_ && !tipText.empty()) {
         DrawTooltip(rt, tipText, tipX, tipAnchorTop, winW);
     }
 

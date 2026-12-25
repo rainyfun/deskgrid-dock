@@ -108,13 +108,13 @@ std::filesystem::path ConfigStore::DefaultNativeBackupConfigPath() {
 
 std::filesystem::path ConfigStore::ResolveReadableConfigPath() {
     std::error_code ec;
-    const auto v1Path = DefaultV1ConfigPath();
-    if (!v1Path.empty() && std::filesystem::exists(v1Path, ec)) {
-        return v1Path;
-    }
     const auto nativePath = DefaultNativeBackupConfigPath();
     if (!nativePath.empty() && std::filesystem::exists(nativePath, ec)) {
         return nativePath;
+    }
+    const auto v1Path = DefaultV1ConfigPath();
+    if (!v1Path.empty() && std::filesystem::exists(v1Path, ec)) {
+        return v1Path;
     }
     wchar_t exeBuf[MAX_PATH * 2]{};
     const DWORD n = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
@@ -124,7 +124,7 @@ std::filesystem::path ConfigStore::ResolveReadableConfigPath() {
             return besideExe;
         }
     }
-    return v1Path;
+    return nativePath.empty() ? v1Path : nativePath;
 }
 
 bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string* errorOut) {

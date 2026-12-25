@@ -81,6 +81,8 @@ private:
         double targetSize = magnify::BASE_SIZE;
         double bounceOffset = 0.0;
         double bounceVel = 0.0;
+        double visualOffsetX = 0.0;
+        double liftOffset = 0.0;
     };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -96,11 +98,13 @@ private:
 
     void UpdateTargetsAndStartAnim();
     void OnPollTick();
+    void SaveNativeConfig();
     bool IsCursorInActiveDockRect(double& outDipX, double& outDipY) const;
     void EnsureShelfGradients();
 
     void OnMouseMove(int px, int py);
     void OnMouseLeave();
+    void OnLeftButtonDown(int px, int py);
     void OnLeftButtonUp(int px, int py);
     void OnRightButtonUp(int px, int py);
     int HitTestSlot(double dipX, double dipY) const;
@@ -140,6 +144,15 @@ private:
     bool animRunning_ = false;
     bool trayAdded_ = false;
     bool trayMenuOpen_ = false;
+
+    // Magnetic-glide drag-to-reorder state (lift=10 DIP, scale=1.20x, tilt=0, medium glide)
+    int pressSlotIndex_ = -1;
+    double pressDipX_ = 0.0;
+    double grabOffsetDipX_ = 0.0;
+    bool draggingSlot_ = false;
+    int dragSlotIndex_ = -1;
+    double dragCursorDipX_ = 0.0;
+    bool dragOrderChanged_ = false;
 
     std::optional<double> mouseDipX_;
     int hoveredIndex_ = -1;
