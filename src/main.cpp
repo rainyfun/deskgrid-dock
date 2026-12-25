@@ -165,6 +165,7 @@ int RunRenderMenuBarPreview(
     else if (popupName == L"volume") popup = dg::MenuBarPopup::Volume;
     else if (popupName == L"battery") popup = dg::MenuBarPopup::Battery;
     else if (popupName == L"network") popup = dg::MenuBarPopup::Network;
+    else if (popupName == L"clock") popup = dg::MenuBarPopup::Clock;
     else if (popupName == L"none") popup = dg::MenuBarPopup::None;
 
     dg::MenuBarCallbacks cbs;

@@ -20,6 +20,7 @@ enum class MenuBarPopup {
     Battery,
     Volume,
     ControlCenter,
+    Clock,
 };
 
 struct MenuBarCallbacks {
@@ -179,6 +180,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBody_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSub_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBigPct_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontClockHero_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSmallCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIme_;
 
@@ -187,6 +189,7 @@ private:
     static constexpr UINT_PTR kTimerPoll = 10;
     static constexpr UINT_PTR kTimerOutside = 11;
     static constexpr UINT_PTR kTimerWifiScan = 12;
+    static constexpr UINT_PTR kTimerClockSec = 13;
 };
 
 } // namespace dg

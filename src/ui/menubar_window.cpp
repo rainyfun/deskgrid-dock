@@ -267,6 +267,7 @@ void MenuBarWindow::EnsureResources() {
     makeFmt(fontBody_, 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
     makeFmt(fontSub_, 10.5f, DWRITE_FONT_WEIGHT_NORMAL);
     makeFmt(fontBigPct_, 20.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    makeFmt(fontClockHero_, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontSmallCenter_, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     makeFmt(fontIme_, 10.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 }
@@ -279,6 +280,7 @@ void MenuBarWindow::ReleaseResources() {
     fontBody_.Reset();
     fontSub_.Reset();
     fontBigPct_.Reset();
+    fontClockHero_.Reset();
     fontSmallCenter_.Reset();
     fontIme_.Reset();
 }
@@ -396,6 +398,10 @@ void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
         }
     } else if (popup_ == MenuBarPopup::Battery) {
         battery_ = SystemStatus::Instance().GetBatteryState();
+    } else if (popup_ == MenuBarPopup::Clock) {
+        if (surface_.Handle()) {
+            SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+        }
     } else if (popup_ == MenuBarPopup::Network) {
         network_ = SystemStatus::Instance().GetNetworkState(true);
         wifiStatusText_.clear();
@@ -423,6 +429,7 @@ void MenuBarWindow::ClosePopup() {
     wifiStatusText_.clear();
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerWifiScan);
+        KillTimer(surface_.Handle(), kTimerClockSec);
     }
     StopOutsideClickWatch();
     UpdateWindowBounds();
@@ -522,7 +529,7 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             const float cell = 34.0f;
             const float gap = 6.0f;
             const float pad = 10.0f;
-            popW = (std::max)(232.0f, pad * 2.0f + static_cast<float>(cols) * cell + static_cast<float>(cols - 1) * gap);
+            popW = (std::max)(168.0f, pad * 2.0f + static_cast<float>(cols) * cell + static_cast<float>(cols - 1) * gap);
             popH = 34.0f + static_cast<float>(rows) * cell + static_cast<float>(rows - 1) * gap + 12.0f;
             rightEdge = winW - 140.0f;
             break;
@@ -562,7 +569,12 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             break;
         case MenuBarPopup::ControlCenter:
             popW = 318.0f;
-            popH = 276.0f;
+            popH = 290.0f;
+            rightEdge = winW - 14.0f;
+            break;
+        case MenuBarPopup::Clock:
+            popW = 284.0f;
+            popH = 294.0f;
             rightEdge = winW - 14.0f;
             break;
         default:
@@ -664,7 +676,8 @@ void MenuBarWindow::OnLeftButtonUp(int px, int py) {
             else if (h.id == "network") OpenPopup(MenuBarPopup::Network);
             else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
             else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
-            else if (h.id == "control" || h.id == "clock") OpenPopup(MenuBarPopup::ControlCenter);
+            else if (h.id == "control") OpenPopup(MenuBarPopup::ControlCenter);
+            else if (h.id == "clock") OpenPopup(MenuBarPopup::Clock);
             else if (h.id == "ime") {
                 SystemStatus::Instance().ToggleIme(lastExternalFgHwnd_);
                 ime_ = SystemStatus::Instance().GetImeState(lastExternalFgHwnd_);
@@ -795,8 +808,14 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     auto& ss = SystemStatus::Instance();
     if (hit.trayIndex >= 0 && hit.trayIndex < static_cast<int>(trayItems_.size())) {
         const TrayIconEntry entry = trayItems_[static_cast<size_t>(hit.trayIndex)].entry;
-        ClosePopup();
-        ss.ActivateTrayIcon(entry, rightClick);
+        if (rightClick) {
+            // Keep the horizontal tray bar open when right-clicking a background app icon.
+            popupOpenedAt_ = GetTickCount64();
+            ss.ActivateTrayIcon(entry, true);
+        } else {
+            ClosePopup();
+            ss.ActivateTrayIcon(entry, false);
+        }
         return;
     }
 
@@ -923,6 +942,11 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         case WM_TIMER:
             if (wParam == kTimerPoll) OnPollTick();
             else if (wParam == kTimerOutside) OnOutsideClickTick();
+            else if (wParam == kTimerClockSec) {
+                if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
+                    RenderFrame(true);
+                }
+            }
             else if (wParam == kTimerWifiScan) {
                 KillTimer(hwnd, kTimerWifiScan);
                 if (popup_ == MenuBarPopup::Network) {
@@ -947,6 +971,7 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             StopOutsideClickWatch();
             KillTimer(hwnd, kTimerPoll);
             KillTimer(hwnd, kTimerWifiScan);
+            KillTimer(hwnd, kTimerClockSec);
             UnregisterTopAppBar();
             return 0;
         default:
@@ -2004,7 +2029,7 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         const float gap = 6.0f;
         const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
 
-        // Compact header: live hovered icon name (or total count) + right "系统托盘" pill button.
+        // Compact header: live hovered icon name (or total count), NO native tray button.
         std::wstring headerText;
         if (hoveredPopupId_.rfind("tray-", 0) == 0) {
             const int hovIdx = std::atoi(hoveredPopupId_.c_str() + 5);
@@ -2017,13 +2042,8 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
             swprintf_s(head, L"后台图标 (%zu)", trayItems_.size());
             headerText = head;
         }
-        const D2D1_RECT_F nativeBtn = D2D1::RectF(pr.right - pad - 62.0f, pr.top + 8.0f, pr.right - pad, pr.top + 28.0f);
         drawText(headerText, fontSub_.Get(),
-                 D2D1::RectF(pr.left + pad, pr.top + 8.0f, nativeBtn.left - 8.0f, pr.top + 28.0f), muted);
-
-        DrawBentoCard(rt, nativeBtn, 7.0f, hoveredPopupId_ == "open-native-tray");
-        popupHits_.push_back({"open-native-tray", nativeBtn, -1, -1});
-        drawText(L"系统托盘", fontSmallCenter_.Get(), nativeBtn, fg);
+                 D2D1::RectF(pr.left + pad, pr.top + 8.0f, pr.right - pad, pr.top + 28.0f), muted);
 
         // Compact horizontal uniform-size icon bar (max 8 per row, ALL icons strictly uniform 16 DIP).
         const float gridTop = pr.top + 34.0f;
@@ -2063,10 +2083,115 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         return;
     }
 
+    if (popup_ == MenuBarPopup::Clock) {
+        const float pad = 12.0f;
+        std::time_t now = std::time(nullptr);
+        std::tm tmLocal{};
+        localtime_s(&tmLocal, &now);
+
+        static const wchar_t* kWeekFull[] = {
+            L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六"
+        };
+        static const wchar_t* kWeekShort[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
+
+        // Top hero time & date Bento card.
+        const D2D1_RECT_F heroCard = D2D1::RectF(pr.left + pad, pr.top + pad, pr.right - pad, pr.top + 88.0f);
+        DrawBentoCard(rt, heroCard, 14.0f);
+
+        wchar_t timeBuf[32]{};
+        swprintf_s(timeBuf, L"%02d:%02d:%02d", tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
+        drawText(timeBuf, fontClockHero_.Get(),
+                 D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 6.0f, heroCard.right - 8.0f, heroCard.top + 48.0f),
+                 fg);
+
+        wchar_t dateBuf[64]{};
+        swprintf_s(dateBuf, L"%d年%d月%d日 · %s",
+                   tmLocal.tm_year + 1900,
+                   tmLocal.tm_mon + 1,
+                   tmLocal.tm_mday,
+                   kWeekFull[tmLocal.tm_wday % 7]);
+        if (fontSub_) {
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            drawText(dateBuf, fontSub_.Get(),
+                     D2D1::RectF(heroCard.left + 8.0f, heroCard.top + 48.0f, heroCard.right - 8.0f, heroCard.bottom - 6.0f),
+                     muted);
+            fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        // Bottom monthly calendar Bento card.
+        const D2D1_RECT_F calCard = D2D1::RectF(pr.left + pad, pr.top + 98.0f, pr.right - pad, pr.bottom - pad);
+        DrawBentoCard(rt, calCard, 14.0f);
+
+        wchar_t monthBuf[32]{};
+        swprintf_s(monthBuf, L"%d年 %d月", tmLocal.tm_year + 1900, tmLocal.tm_mon + 1);
+        drawText(monthBuf, fontTitle_.Get(),
+                 D2D1::RectF(calCard.left + 12.0f, calCard.top + 7.0f, calCard.right - 12.0f, calCard.top + 28.0f),
+                 fg);
+
+        const float gridLeft = calCard.left + 10.0f;
+        const float gridW = (calCard.right - 10.0f) - gridLeft;
+        const float colW = gridW / 7.0f;
+
+        for (int c = 0; c < 7; ++c) {
+            const float cx0 = gridLeft + static_cast<float>(c) * colW;
+            drawText(kWeekShort[c], fontSmallCenter_.Get(),
+                     D2D1::RectF(cx0, calCard.top + 29.0f, cx0 + colW, calCard.top + 48.0f),
+                     muted);
+        }
+
+        // Compute first weekday & total days in current month.
+        std::tm firstDay{};
+        firstDay.tm_year = tmLocal.tm_year;
+        firstDay.tm_mon = tmLocal.tm_mon;
+        firstDay.tm_mday = 1;
+        firstDay.tm_hour = 12;
+        std::mktime(&firstDay);
+        const int startCol = firstDay.tm_wday; // 0=Sun..6=Sat
+
+        const int year = tmLocal.tm_year + 1900;
+        const int mon = tmLocal.tm_mon + 1;
+        const bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        const int totalDays = (mon == 2 && isLeap) ? 29 : kDaysInMonth[(mon - 1) % 12];
+
+        const float rowTop = calCard.top + 50.0f;
+        const float rowH = 21.0f;
+        for (int d = 1; d <= totalDays; ++d) {
+            const int cellIdx = startCol + (d - 1);
+            const int r = cellIdx / 7;
+            const int c = cellIdx % 7;
+            if (r >= 6) break;
+
+            const float cx0 = gridLeft + static_cast<float>(c) * colW;
+            const float cy0 = rowTop + static_cast<float>(r) * rowH;
+            const D2D1_RECT_F dayRect = D2D1::RectF(cx0, cy0, cx0 + colW, cy0 + rowH);
+
+            const bool isToday = (d == tmLocal.tm_mday);
+            if (isToday) {
+                DrawCircleBadge(rt, cx0 + colW * 0.5f, cy0 + rowH * 0.5f, 10.0f, appleBlue);
+            }
+            wchar_t dBuf[8]{};
+            swprintf_s(dBuf, L"%d", d);
+            drawText(dBuf, fontSmallCenter_.Get(), dayRect,
+                     isToday ? D2D1::ColorF(1, 1, 1, 1) : fg);
+        }
+        return;
+    }
+
     if (popup_ == MenuBarPopup::Volume) {
         const float pad = 14.0f;
-        drawText(L"声音", fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 12.0f, pr.left + 90.0f, pr.top + 34.0f), fg);
+        drawText(L"声音", fontTitle_.Get(), D2D1::RectF(pr.left + pad, pr.top + 12.0f, pr.left + 60.0f, pr.top + 34.0f), fg);
         const D2D1_RECT_F muteBtn = D2D1::RectF(pr.right - pad - 56.0f, pr.top + 12.0f, pr.right - pad, pr.top + 34.0f);
+        wchar_t volTxt[32]{};
+        if (volume_.muted) wcscpy_s(volTxt, L"已静音");
+        else swprintf_s(volTxt, L"%d%%", volume_.volume);
+        if (fontBody_) {
+            fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            drawText(volTxt, fontBody_.Get(),
+                     D2D1::RectF(pr.left + 62.0f, pr.top + 12.0f, muteBtn.left - 10.0f, pr.top + 34.0f),
+                     volume_.muted ? Rgba(255, 59, 48, 0.92f) : muted);
+            fontBody_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
         DrawBentoCard(rt, muteBtn, 11.0f, volume_.muted || hoveredPopupId_ == "toggle-mute");
         popupHits_.push_back({"toggle-mute", muteBtn, -1});
         drawText(volume_.muted ? L"已静音" : L"静音", fontSmallCenter_.Get(), muteBtn, volume_.muted ? appleBlue : fg);
@@ -2326,7 +2451,8 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
             (h.id == "network" && popup_ == MenuBarPopup::Network) ||
             (h.id == "battery" && popup_ == MenuBarPopup::Battery) ||
             (h.id == "volume" && popup_ == MenuBarPopup::Volume) ||
-            (h.id == "control" && popup_ == MenuBarPopup::ControlCenter);
+            (h.id == "control" && popup_ == MenuBarPopup::ControlCenter) ||
+            (h.id == "clock" && popup_ == MenuBarPopup::Clock);
         if (isActive || hoveredBarId_ == h.id) {
             brush_->SetColor(isActive ? activeBg : hoverBg);
             rt->FillRoundedRectangle(D2D1::RoundedRect(h.rect, 6.0f, 6.0f), brush_.Get());
