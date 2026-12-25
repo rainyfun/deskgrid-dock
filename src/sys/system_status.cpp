@@ -458,6 +458,44 @@ bool SystemStatus::SetPowerPlan(const std::string& plan) {
     return false;
 }
 
+namespace {
+
+bool IsVirtualAdapter(const wchar_t* friendlyName, const wchar_t* description) {
+    std::wstring combined;
+    if (friendlyName) {
+        combined += friendlyName;
+        combined.push_back(L' ');
+    }
+    if (description) {
+        combined += description;
+    }
+    const std::wstring low = ToLowerW(std::move(combined));
+    static const wchar_t* kVirtualKeywords[] = {
+        L"vethernet", L"hyper-v", L"vmware", L"vmnet", L"virtualbox", L"vbox",
+        L"wsl", L"docker", L"tailscale", L"zerotier", L"wireguard", L"wintun",
+        L"tap-windows", L"bluetooth", L"npcap", L"virtual",
+    };
+    for (const wchar_t* kw : kVirtualKeywords) {
+        if (low.find(kw) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+bool HasIpv4Gateway(PIP_ADAPTER_ADDRESSES addr) {
+    if (!addr) return false;
+    auto* gw = addr->FirstGatewayAddress;
+    while (gw) {
+        if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(gw->Address.lpSockaddr);
+            if (sin->sin_addr.s_addr != 0) return true;
+        }
+        gw = gw->Next;
+    }
+    return false;
+}
+
+} // namespace
+
 NetworkState SystemStatus::GetNetworkState(bool force) {
     const ULONGLONG now = GetTickCount64();
     if (!force && netCacheAt_ != 0 && (now - netCacheAt_ < 4000)) {
@@ -466,12 +504,15 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
 
     NetworkState out{};
 
-    // 1. Inspect Ethernet & Wi-Fi IPv4 adapters via GetAdaptersAddresses (zero child process).
+    // 1. Inspect physical Ethernet & Wi-Fi IPv4 adapters via GetAdaptersAddresses (exclude virtual NICs,
+    //    prefer adapters with a real IPv4 default gateway and lowest Ipv4Metric).
+    constexpr ULONG kAdapterFlags =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     ULONG bufLen = 16384;
     std::vector<BYTE> buf(bufLen);
     DWORD ret = GetAdaptersAddresses(
         AF_INET,
-        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+        kAdapterFlags,
         nullptr,
         reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()),
         &bufLen);
@@ -479,18 +520,24 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
         buf.resize(bufLen);
         ret = GetAdaptersAddresses(
             AF_INET,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            kAdapterFlags,
             nullptr,
             reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()),
             &bufLen);
     }
 
     if (ret == NO_ERROR) {
+        int bestEthGw = -1;
+        ULONG bestEthMetric = UINT_MAX;
+        int bestWifiGw = -1;
+        ULONG bestWifiMetric = UINT_MAX;
+
         auto* addr = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
         while (addr) {
             if (addr->OperStatus == IfOperStatusUp &&
                 addr->IfType != IF_TYPE_SOFTWARE_LOOPBACK &&
-                addr->IfType != IF_TYPE_TUNNEL) {
+                addr->IfType != IF_TYPE_TUNNEL &&
+                !IsVirtualAdapter(addr->FriendlyName, addr->Description)) {
                 std::wstring ipv4;
                 auto* ua = addr->FirstUnicastAddress;
                 while (ua) {
@@ -505,15 +552,20 @@ NetworkState SystemStatus::GetNetworkState(bool force) {
                     ua = ua->Next;
                 }
                 if (!ipv4.empty() && ipv4.rfind(L"169.254.", 0) != 0) {
-                    const bool isWifi = (addr->IfType == IF_TYPE_IEEE80211);
-                    if (isWifi) {
-                        if (!out.wifiConnected) {
+                    const int gwScore = HasIpv4Gateway(addr) ? 1 : 0;
+                    const ULONG metric = addr->Ipv4Metric;
+                    if (addr->IfType == IF_TYPE_IEEE80211) {
+                        if (gwScore > bestWifiGw || (gwScore == bestWifiGw && metric < bestWifiMetric)) {
+                            bestWifiGw = gwScore;
+                            bestWifiMetric = metric;
                             out.wifiConnected = true;
                             out.wifiAdapterName = addr->FriendlyName ? addr->FriendlyName : L"WLAN";
                             out.wifiIpv4 = ipv4;
                         }
-                    } else {
-                        if (!out.ethernetConnected) {
+                    } else if (addr->IfType == IF_TYPE_ETHERNET_CSMACD) {
+                        if (gwScore > bestEthGw || (gwScore == bestEthGw && metric < bestEthMetric)) {
+                            bestEthGw = gwScore;
+                            bestEthMetric = metric;
                             out.ethernetConnected = true;
                             out.ethernetAdapter = addr->FriendlyName ? addr->FriendlyName : L"以太网";
                             out.ethernetIpv4 = ipv4;
