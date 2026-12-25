@@ -601,7 +601,7 @@ void DockWindow::RecomputeWindowBounds() {
     fittedBaseSize_ = fitted.baseSize;
     fittedMaxScale_ = fitted.maxScale;
 
-    const double maxIconH = fittedBaseSize_ * fittedMaxScale_;
+    const double maxIconH = (std::max)(fittedBaseSize_ * fittedMaxScale_, fittedBaseSize_ * 2.0 + 14.0);
     const double winDipW = (std::max)(kMinWindowWidthDip, maxOuterSpan_ + kShadowSide * 2.0);
     const double winDipH = kTooltipReserve + maxIconH + kShelfPadV * 2.0 + kDotReserve + dockBottomOffset_ + kShadowBottom;
 
@@ -940,7 +940,7 @@ void DockWindow::StepFrame(double dtSeconds) {
         for (size_t i = 0; i < targets.size(); ++i) {
             targets[i] = fittedBaseSize_;
         }
-        targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * 1.20;
+        targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * 2.0;
     }
 
     // Time-independent exponential smoothing: identical silky feel at 60/144/200 Hz!
@@ -993,7 +993,7 @@ void DockWindow::StepFrame(double dtSeconds) {
             visualChanged = true;
         }
 
-        const double targetLift = (draggingSlot_ && static_cast<int>(i) == dragSlotIndex_) ? -10.0 : 0.0;
+        const double targetLift = (draggingSlot_ && static_cast<int>(i) == dragSlotIndex_) ? -12.0 : 0.0;
         const double liftDiff = targetLift - s.liftOffset;
         if (std::abs(liftDiff) < 0.12) {
             if (s.liftOffset != targetLift) {
@@ -1123,7 +1123,7 @@ void DockWindow::OnMouseMove(int px, int py) {
     (void)py;
 
     if (pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
-        if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 8.0) {
+        if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             draggingSlot_ = true;
             dragSlotIndex_ = pressSlotIndex_;
             dragCursorDipX_ = curDipX - grabOffsetDipX_;
@@ -1257,11 +1257,23 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
 }
 
 void DockWindow::OnLeftButtonUp(int px, int py) {
+    // Capture drag state BEFORE ReleaseCapture() because Win32 synchronously dispatches WM_CAPTURECHANGED,
+    // which clears draggingSlot_ / dragOrderChanged_ immediately!
+    const bool wasDragging = draggingSlot_;
+    const int finalDragIdx = dragSlotIndex_;
+    const bool orderChanged = dragOrderChanged_;
+    const double releaseCursorX = dragCursorDipX_;
+
+    pressSlotIndex_ = -1;
+    draggingSlot_ = false;
+    dragSlotIndex_ = -1;
+    dragOrderChanged_ = false;
+
     if (GetCapture() == surface_.Handle()) {
         ReleaseCapture();
     }
 
-    if (draggingSlot_) {
+    if (wasDragging) {
         const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
         const double winDipW = static_cast<double>(surface_.Width()) / scale;
         std::vector<int> divs;
@@ -1276,16 +1288,11 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
             maxOuterSpan_);
         const auto restCenters = magnify::CentersFromSizes(restSizes, winDipW * 0.5, divs);
 
-        if (dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(slots_.size())) {
-            auto& dropped = slots_[static_cast<size_t>(dragSlotIndex_)];
-            dropped.visualOffsetX = dragCursorDipX_ - restCenters[static_cast<size_t>(dragSlotIndex_)];
-            dropped.liftOffset = -10.0;
+        if (finalDragIdx >= 0 && finalDragIdx < static_cast<int>(slots_.size())) {
+            auto& dropped = slots_[static_cast<size_t>(finalDragIdx)];
+            dropped.visualOffsetX = releaseCursorX - restCenters[static_cast<size_t>(finalDragIdx)];
+            dropped.liftOffset = -12.0;
         }
-        const bool orderChanged = dragOrderChanged_;
-        pressSlotIndex_ = -1;
-        draggingSlot_ = false;
-        dragSlotIndex_ = -1;
-        dragOrderChanged_ = false;
         if (orderChanged) {
             SaveNativeConfig();
         }
@@ -1294,7 +1301,6 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
-    pressSlotIndex_ = -1;
     const double dipX = static_cast<double>(px) / surface_.Scale();
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
