@@ -1,4 +1,5 @@
 #include "sys/app_launcher.h"
+#include "sys/icon_loader.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -219,9 +220,36 @@ void AppLauncher::ActivateOrLaunchItem(const DockItemTarget& target, const Runni
 }
 
 void AppLauncher::OpenFileLocation(const DockItemTarget& target) {
-    const std::wstring& p = !target.resolvedExePath.empty() ? target.resolvedExePath : target.launchPath;
-    if (p.empty()) return;
-    const std::wstring args = L"/select,\"" + p + L"\"";
+    auto isLnk = [](const std::wstring& s) {
+        return s.size() >= 4 && _wcsicmp(s.c_str() + (s.size() - 4), L".lnk") == 0;
+    };
+
+    std::wstring realPath;
+    if (!target.resolvedExePath.empty() && !isLnk(target.resolvedExePath)) {
+        if (GetFileAttributesW(target.resolvedExePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            realPath = target.resolvedExePath;
+        }
+    }
+    if (realPath.empty() && !target.launchPath.empty()) {
+        const std::wstring resolved = IconLoader::ResolveShortcutTarget(target.launchPath);
+        if (!resolved.empty() && !isLnk(resolved) &&
+            GetFileAttributesW(resolved.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            realPath = resolved;
+        }
+    }
+    if (realPath.empty()) {
+        realPath = !target.resolvedExePath.empty() ? target.resolvedExePath : target.launchPath;
+    }
+    if (realPath.empty()) return;
+
+    const DWORD attrs = GetFileAttributesW(realPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        const std::wstring quotedDir = L"\"" + realPath + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", quotedDir.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    const std::wstring args = L"/select,\"" + realPath + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 

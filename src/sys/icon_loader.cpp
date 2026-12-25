@@ -470,15 +470,51 @@ std::wstring IconLoader::ResolveShortcutTarget(const std::wstring& path) {
     }
 
     wchar_t target[MAX_PATH]{};
-    if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)) && target[0] != L'\0') {
+    auto expandIfNeeded = [](const wchar_t* raw) -> std::wstring {
+        if (!raw || raw[0] == L'\0') return {};
         wchar_t expanded[MAX_PATH]{};
-        const DWORD n = ExpandEnvironmentStringsW(target, expanded, MAX_PATH);
+        const DWORD n = ExpandEnvironmentStringsW(raw, expanded, MAX_PATH);
         if (n > 0 && n < MAX_PATH) {
             return std::wstring(expanded);
         }
-        return std::wstring(target);
+        return std::wstring(raw);
+    };
+
+    std::wstring resolved;
+    if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)) && target[0] != L'\0') {
+        resolved = expandIfNeeded(target);
     }
-    return {};
+    if (resolved.empty()) {
+        ZeroMemory(target, sizeof(target));
+        if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, 0)) && target[0] != L'\0') {
+            resolved = expandIfNeeded(target);
+        }
+    }
+    if (resolved.empty()) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(link->GetIDList(&pidl)) && pidl) {
+            ZeroMemory(target, sizeof(target));
+            if (SHGetPathFromIDListW(pidl, target) && target[0] != L'\0') {
+                resolved = expandIfNeeded(target);
+            }
+            CoTaskMemFree(pidl);
+        }
+    }
+
+    if (!resolved.empty() && GetFileAttributesW(resolved.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return resolved;
+    }
+
+    // Fallback to the shortcut's real working directory if it exists on disk.
+    wchar_t wd[MAX_PATH]{};
+    if (SUCCEEDED(link->GetWorkingDirectory(wd, MAX_PATH)) && wd[0] != L'\0') {
+        const std::wstring wdExpanded = expandIfNeeded(wd);
+        const DWORD attrs = GetFileAttributesW(wdExpanded.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            return wdExpanded;
+        }
+    }
+    return resolved;
 }
 
 namespace {

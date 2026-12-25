@@ -2,6 +2,7 @@
 
 #include <d2d1helper.h>
 #include <dwmapi.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <chrono>
@@ -338,6 +339,668 @@ bool ShowTrashConfirmModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, bo
 
     st.surface.Destroy();
     return st.accepted;
+}
+
+// ---------------------------------------------------------------------------
+// Pure Direct2D Liquid Glass 3-Item App Context Menu (reliable WM_LBUTTONDOWN)
+// ---------------------------------------------------------------------------
+
+constexpr int kDockActOpenLoc = 1;
+constexpr int kDockActRename = 2;
+constexpr int kDockActRemove = 3;
+
+void DrawLiquidGlassMenuCard(
+    ID2D1DCRenderTarget* rt,
+    ID2D1SolidColorBrush* brush,
+    const D2D1_RECT_F& card,
+    float radius,
+    bool isDark) {
+    struct Sh { float ex; float ey; float oy; float a; };
+    const Sh layers[] = {
+        {12.0f, 12.0f, 9.0f, isDark ? 0.06f : 0.018f},
+        { 9.0f,  9.0f, 7.0f, isDark ? 0.07f : 0.022f},
+        { 7.0f,  7.0f, 5.0f, isDark ? 0.09f : 0.028f},
+        { 5.0f,  5.0f, 4.0f, isDark ? 0.10f : 0.030f},
+        { 3.0f,  3.0f, 2.0f, isDark ? 0.11f : 0.030f},
+        { 1.5f,  1.5f, 1.5f, isDark ? 0.11f : 0.028f},
+        { 0.5f,  0.5f, 0.5f, isDark ? 0.09f : 0.022f},
+    };
+    for (const auto& s : layers) {
+        brush->SetColor(D2D1::ColorF(0.02f, 0.04f, 0.09f, s.a));
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f,
+                            card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f),
+                radius + s.ex * 0.45f, radius + s.ey * 0.45f),
+            brush);
+    }
+
+    D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, isDark ? ColorFromRgba(46, 50, 62, 0.95f) : ColorFromRgba(252, 253, 255, 0.97f)},
+        {1.0f, isDark ? ColorFromRgba(28, 31, 41, 0.94f) : ColorFromRgba(238, 243, 251, 0.95f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> sc;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc))) {
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(card.left, card.top), D2D1::Point2F(card.left, card.bottom)),
+                sc.Get(), &grad))) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(card, radius, radius), grad.Get());
+        }
+    }
+    brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.18f) : ColorFromRgba(255, 255, 255, 0.96f));
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f),
+                          radius - 1.0f, radius - 1.0f),
+        brush, 1.0f);
+    brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.14f) : ColorFromRgba(15, 23, 42, 0.10f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(card, radius, radius), brush, 0.9f);
+}
+
+void UpdateDockImePosition(HWND hwnd, float caretDipX, float inputTopDip, float inputBottomDip, float scale) {
+    if (!hwnd) return;
+    HIMC himc = ImmGetContext(hwnd);
+    if (!himc) return;
+    const float safeScale = scale > 0.0f ? scale : 1.0f;
+    const int pxX = static_cast<int>(std::round(caretDipX * safeScale));
+    const int pxTop = static_cast<int>(std::round((inputTopDip + 6.0f) * safeScale));
+    const int pxBot = static_cast<int>(std::round((inputBottomDip + 4.0f) * safeScale));
+
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = POINT{pxX, pxTop};
+    ImmSetCompositionWindow(himc, &cf);
+
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos = POINT{pxX, pxBot};
+    cand.rcArea = RECT{pxX, pxTop, pxX + 2, pxBot};
+    ImmSetCandidateWindow(himc, &cand);
+
+    ImmReleaseContext(hwnd, himc);
+}
+
+struct DockCtxMenuItem {
+    int id = 0;
+    std::wstring label;
+    bool separator = false;
+    bool destructive = false;
+};
+
+struct DockCtxMenuState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    bool isDark = false;
+    bool done = false;
+    int selectedId = 0;
+    int hoverIdx = -1;
+    bool wasOutsideDown = false;
+    ULONGLONG openedAt = 0;
+
+    std::vector<DockCtxMenuItem> items;
+    std::vector<D2D1_RECT_F> rowRects;
+    D2D1_RECT_F cardRect{};
+    float winW = 212.0f;
+    float winH = 120.0f;
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontLabel;
+
+    static constexpr float kShadowPad = 14.0f;
+    static constexpr float kCardW = 184.0f;
+    static constexpr float kPadV = 7.0f;
+    static constexpr float kPadH = 6.0f;
+    static constexpr float kRowH = 31.0f;
+    static constexpr float kSepH = 9.0f;
+    static constexpr UINT_PTR kTimerOutside = 811;
+
+    void ComputeLayout() {
+        float contentH = kPadV * 2.0f;
+        for (const auto& it : items) {
+            contentH += it.separator ? kSepH : kRowH;
+        }
+        winW = kCardW + kShadowPad * 2.0f;
+        winH = contentH + kShadowPad * 2.0f;
+        cardRect = D2D1::RectF(kShadowPad, kShadowPad - 2.0f, kShadowPad + kCardW, kShadowPad - 2.0f + contentH);
+
+        rowRects.clear();
+        rowRects.reserve(items.size());
+        float y = cardRect.top + kPadV;
+        for (const auto& it : items) {
+            if (it.separator) {
+                rowRects.push_back(D2D1::RectF(cardRect.left + 12.0f, y, cardRect.right - 12.0f, y + kSepH));
+                y += kSepH;
+            } else {
+                rowRects.push_back(D2D1::RectF(cardRect.left + kPadH, y, cardRect.right - kPadH, y + kRowH));
+                y += kRowH;
+            }
+        }
+    }
+
+    void EnsureResources() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
+        if (!rt || !dw) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        if (!fontLabel) {
+            dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                 13.0f, L"zh-CN", &fontLabel);
+            if (fontLabel) {
+                fontLabel->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                fontLabel->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                fontLabel->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+    }
+
+    void Render(bool updateWindow = true) {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt) return;
+        EnsureResources();
+        rt = surface.BeginDraw();
+        if (!rt) return;
+
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        DrawLiquidGlassMenuCard(rt, brush.Get(), cardRect, 14.0f, isDark);
+
+        const D2D1_COLOR_F fg = isDark ? ColorFromRgba(248, 250, 252, 0.95f) : ColorFromRgba(17, 24, 39, 0.94f);
+        const D2D1_COLOR_F appleRed = ColorFromRgba(255, 59, 48, 1.0f);
+        const D2D1_COLOR_F sepCol = isDark ? ColorFromRgba(255, 255, 255, 0.12f) : ColorFromRgba(15, 23, 42, 0.09f);
+
+        for (size_t i = 0; i < items.size() && i < rowRects.size(); ++i) {
+            const auto& it = items[i];
+            const auto& rr = rowRects[i];
+            if (it.separator) {
+                const float sy = std::round((rr.top + rr.bottom) * 0.5f) + 0.5f;
+                brush->SetColor(sepCol);
+                rt->DrawLine(D2D1::Point2F(rr.left, sy), D2D1::Point2F(rr.right, sy), brush.Get(), 1.0f);
+                continue;
+            }
+            const bool isHov = (static_cast<int>(i) == hoverIdx);
+            if (isHov) {
+                if (it.destructive) {
+                    brush->SetColor(isDark ? ColorFromRgba(255, 69, 58, 0.24f) : ColorFromRgba(255, 59, 48, 0.12f));
+                } else {
+                    brush->SetColor(isDark ? ColorFromRgba(10, 132, 255, 0.30f) : ColorFromRgba(0, 122, 255, 0.14f));
+                }
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 8.0f, 8.0f), brush.Get());
+            }
+
+            D2D1_COLOR_F textCol = fg;
+            if (it.destructive) textCol = appleRed;
+            else if (isHov) textCol = isDark ? D2D1::ColorF(1, 1, 1, 1) : ColorFromRgba(0, 92, 210, 1.0f);
+
+            brush->SetColor(textCol);
+            rt->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()), fontLabel.Get(),
+                          D2D1::RectF(rr.left + 12.0f, rr.top, rr.right - 12.0f, rr.bottom),
+                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        surface.EndDrawAndPresent(updateWindow);
+    }
+
+    void MoveHover(int delta) {
+        if (items.empty()) return;
+        const int n = static_cast<int>(items.size());
+        int idx = hoverIdx;
+        for (int tries = 0; tries < n; ++tries) {
+            idx = (idx + delta + n) % n;
+            if (!items[static_cast<size_t>(idx)].separator) {
+                hoverIdx = idx;
+                Render(true);
+                return;
+            }
+        }
+    }
+};
+
+LRESULT CALLBACK DockCtxMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<DockCtxMenuState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<DockCtxMenuState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+    switch (msg) {
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            int hov = -1;
+            for (size_t i = 0; i < st->items.size() && i < st->rowRects.size(); ++i) {
+                if (!st->items[i].separator && HitRectF(st->rowRects[i], dx, dy)) {
+                    hov = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (hov != st->hoverIdx) {
+                st->hoverIdx = hov;
+                st->Render(true);
+            }
+            return 0;
+        }
+        // Select immediately on WM_LBUTTONDOWN for 100% reliability (no lost mouse-up, no WA_INACTIVE race).
+        case WM_LBUTTONDOWN: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            for (size_t i = 0; i < st->items.size() && i < st->rowRects.size(); ++i) {
+                if (!st->items[i].separator && HitRectF(st->rowRects[i], dx, dy)) {
+                    st->selectedId = st->items[i].id;
+                    st->done = true;
+                    return 0;
+                }
+            }
+            if (!HitRectF(st->cardRect, dx, dy)) {
+                st->selectedId = 0;
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->selectedId = 0; st->done = true; return 0; }
+            if (wParam == VK_UP) { st->MoveHover(-1); return 0; }
+            if (wParam == VK_DOWN) { st->MoveHover(1); return 0; }
+            if (wParam == VK_RETURN && st->hoverIdx >= 0 && st->hoverIdx < static_cast<int>(st->items.size())) {
+                if (!st->items[static_cast<size_t>(st->hoverIdx)].separator) {
+                    st->selectedId = st->items[static_cast<size_t>(st->hoverIdx)].id;
+                    st->done = true;
+                }
+                return 0;
+            }
+            break;
+        case WM_TIMER:
+            if (wParam == DockCtxMenuState::kTimerOutside) {
+                const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                                  (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (down && !st->wasOutsideDown && (GetTickCount64() - st->openedAt > 120)) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    RECT wr{};
+                    GetWindowRect(hwnd, &wr);
+                    if (!PtInRect(&wr, pt)) {
+                        st->selectedId = 0;
+                        st->done = true;
+                    }
+                }
+                st->wasOutsideDown = down;
+            }
+            return 0;
+        case WM_CLOSE:
+            st->selectedId = 0;
+            st->done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int ShowDockItemGlassMenu(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    HWND owner,
+    POINT screenPt,
+    bool isDark,
+    bool canOpenLocation,
+    bool canRemove) {
+    DockCtxMenuState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    if (canOpenLocation) {
+        st.items.push_back({kDockActOpenLoc, L"打开文件所在位置"});
+    }
+    st.items.push_back({kDockActRename, L"重命名…"});
+    if (canRemove) {
+        st.items.push_back({0, L"", true});
+        st.items.push_back({kDockActRemove, L"从 Dock 移除", false, true});
+    }
+    st.ComputeLayout();
+
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+    const int pxW = static_cast<int>(std::ceil(st.winW * scale));
+    const int pxH = static_cast<int>(std::ceil(st.winH * scale));
+    const int margin = static_cast<int>(std::round(8.0f * scale));
+    const int shPad = static_cast<int>(std::round(DockCtxMenuState::kShadowPad * scale));
+
+    int x = screenPt.x - pxW / 2;
+    int y = screenPt.y - pxH + shPad - static_cast<int>(std::round(8.0f * scale));
+    x = std::clamp(x, static_cast<int>(mi.rcMonitor.left) + margin - shPad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - pxW - margin + shPad));
+    y = std::clamp(y, static_cast<int>(mi.rcMonitor.top) + margin - shPad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom) - pxH - margin + shPad));
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_DockItemGlassMenu",
+            L"DockMenu",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &DockCtxMenuWndProc,
+            &st))) {
+        return 0;
+    }
+    st.surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    st.openedAt = GetTickCount64();
+    st.wasOutsideDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), DockCtxMenuState::kTimerOutside, 20, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(st.surface.Handle(), DockCtxMenuState::kTimerOutside);
+    st.surface.Destroy();
+    return st.selectedId;
+}
+
+// ---------------------------------------------------------------------------
+// Pure Direct2D Liquid Glass Rename Modal (with Chinese IME caret tracking)
+// ---------------------------------------------------------------------------
+
+struct DockRenameModalState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    bool isDark = false;
+    bool caretVisible = true;
+    bool accepted = false;
+    bool done = false;
+    std::wstring text;
+    std::string hoveredBtn;
+
+    D2D1_RECT_F inputRect{};
+    D2D1_RECT_F cancelRect{};
+    D2D1_RECT_F saveRect{};
+    float lastCaretDipX = 48.0f;
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontTitle;
+    ComPtr<IDWriteTextFormat> fontSub;
+    ComPtr<IDWriteTextFormat> fontInput;
+    ComPtr<IDWriteTextFormat> fontBtn;
+
+    static constexpr float kWinW = 364.0f;
+    static constexpr float kWinH = 214.0f;
+    static constexpr float kPad = 18.0f;
+    static constexpr UINT_PTR kCaretTimer = 821;
+
+    void EnsureResources() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
+        if (!rt || !dw) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha) {
+            if (out) return;
+            dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                 DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+            if (out) {
+                out->SetTextAlignment(ha);
+                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        };
+        makeFmt(fontTitle, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontSub, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontInput, 13.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+        makeFmt(fontBtn, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    void PasteFromClipboard(HWND hwnd) {
+        if (!OpenClipboard(hwnd)) return;
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t* s = static_cast<const wchar_t*>(GlobalLock(h));
+            if (s) {
+                for (const wchar_t* p = s; *p; ++p) {
+                    if (*p >= 32 && text.size() < 64) text.push_back(*p);
+                }
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
+
+    void Render(bool updateWindow = true) {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt) return;
+        EnsureResources();
+        rt = surface.BeginDraw();
+        if (!rt) return;
+
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        const D2D1_RECT_F card = D2D1::RectF(kPad, kPad - 4.0f, kWinW - kPad, kWinH - kPad - 4.0f);
+        DrawLiquidGlassMenuCard(rt, brush.Get(), card, 20.0f, isDark);
+
+        const D2D1_COLOR_F fg = isDark ? ColorFromRgba(248, 250, 252, 0.96f) : ColorFromRgba(17, 24, 39, 0.96f);
+        const D2D1_COLOR_F muted = isDark ? ColorFromRgba(241, 245, 249, 0.62f) : ColorFromRgba(15, 23, 42, 0.56f);
+        const D2D1_COLOR_F appleBlue = ColorFromRgba(0, 122, 255, 1.0f);
+
+        brush->SetColor(fg);
+        rt->DrawTextW(L"重命名应用", 5, fontTitle.Get(),
+                      D2D1::RectF(card.left + 16.0f, card.top + 16.0f, card.right - 16.0f, card.top + 42.0f),
+                      brush.Get());
+        brush->SetColor(muted);
+        rt->DrawTextW(L"修改在 Dock 栏上显示的名称", 14, fontSub.Get(),
+                      D2D1::RectF(card.left + 16.0f, card.top + 40.0f, card.right - 16.0f, card.top + 60.0f),
+                      brush.Get());
+
+        inputRect = D2D1::RectF(card.left + 22.0f, card.top + 68.0f, card.right - 22.0f, card.top + 104.0f);
+        brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.09f) : ColorFromRgba(255, 255, 255, 0.96f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(D2D1::ColorF(appleBlue.r, appleBlue.g, appleBlue.b, 0.28f));
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(inputRect.left - 1.5f, inputRect.top - 1.5f, inputRect.right + 1.5f, inputRect.bottom + 1.5f), 11.5f, 11.5f),
+            brush.Get(), 3.0f);
+        brush->SetColor(appleBlue);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get(), 1.4f);
+
+        const D2D1_RECT_F textArea = D2D1::RectF(inputRect.left + 12.0f, inputRect.top, inputRect.right - 12.0f, inputRect.bottom);
+        const std::wstring disp = text.empty() ? L"输入新名称" : text;
+        brush->SetColor(text.empty() ? muted : fg);
+        rt->DrawTextW(disp.c_str(), static_cast<UINT32>(disp.size()), fontInput.Get(),
+                      textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        float cx = textArea.left;
+        if (!text.empty() && ctx && ctx->DWriteFactory()) {
+            ComPtr<IDWriteTextLayout> lay;
+            if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()),
+                    fontInput.Get(), 400.0f, 36.0f, &lay)) && lay) {
+                DWRITE_TEXT_METRICS tm{};
+                lay->GetMetrics(&tm);
+                cx = (std::min)(textArea.right - 2.0f, textArea.left + tm.widthIncludingTrailingWhitespace + 1.5f);
+            }
+        }
+        lastCaretDipX = cx;
+        UpdateDockImePosition(surface.Handle(), lastCaretDipX, inputRect.top, inputRect.bottom, surface.Scale());
+
+        if (caretVisible) {
+            brush->SetColor(appleBlue);
+            rt->DrawLine(D2D1::Point2F(cx, inputRect.top + 9.0f), D2D1::Point2F(cx, inputRect.bottom - 9.0f), brush.Get(), 1.6f);
+        }
+
+        const float btnY = card.bottom - 52.0f;
+        const float btnH = 34.0f;
+        const float halfW = (card.right - card.left - 44.0f - 10.0f) * 0.5f;
+        cancelRect = D2D1::RectF(card.left + 22.0f, btnY, card.left + 22.0f + halfW, btnY + btnH);
+        saveRect = D2D1::RectF(cancelRect.right + 10.0f, btnY, card.right - 22.0f, btnY + btnH);
+
+        brush->SetColor(hoveredBtn == "cancel"
+            ? (isDark ? ColorFromRgba(255, 255, 255, 0.16f) : ColorFromRgba(15, 23, 42, 0.10f))
+            : (isDark ? ColorFromRgba(255, 255, 255, 0.10f) : ColorFromRgba(15, 23, 42, 0.06f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(cancelRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(fg);
+        rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRect, brush.Get());
+
+        const bool canSave = !text.empty();
+        brush->SetColor(canSave
+            ? (hoveredBtn == "save" ? ColorFromRgba(0, 108, 232, 1.0f) : appleBlue)
+            : (isDark ? ColorFromRgba(0, 122, 255, 0.36f) : ColorFromRgba(0, 122, 255, 0.42f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(saveRect, 10.0f, 10.0f), brush.Get());
+        brush->SetColor(D2D1::ColorF(1, 1, 1, canSave ? 1.0f : 0.85f));
+        rt->DrawTextW(L"保存", 2, fontBtn.Get(), saveRect, brush.Get());
+
+        surface.EndDrawAndPresent(updateWindow);
+    }
+};
+
+LRESULT CALLBACK DockRenameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<DockRenameModalState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<DockRenameModalState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+    switch (msg) {
+        case WM_SETFOCUS:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+            UpdateDockImePosition(hwnd, st->lastCaretDipX, st->inputRect.top, st->inputRect.bottom, scale);
+            break;
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            if (ch == 27) { st->accepted = false; st->done = true; return 0; }
+            if (ch == L'\r' || ch == L'\n') {
+                if (!st->text.empty()) { st->accepted = true; st->done = true; }
+                return 0;
+            }
+            if (ch == 8) {
+                if (!st->text.empty()) {
+                    st->text.pop_back();
+                    st->caretVisible = true;
+                    st->Render(true);
+                }
+                return 0;
+            }
+            if (ch == 22) {
+                st->PasteFromClipboard(hwnd);
+                st->caretVisible = true;
+                st->Render(true);
+                return 0;
+            }
+            if (ch >= 32 && st->text.size() < 64) {
+                st->text.push_back(ch);
+                st->caretVisible = true;
+                st->Render(true);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            std::string hov;
+            if (HitRectF(st->cancelRect, dx, dy)) hov = "cancel";
+            else if (HitRectF(st->saveRect, dx, dy)) hov = "save";
+            if (hov != st->hoveredBtn) {
+                st->hoveredBtn = hov;
+                st->Render(true);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (HitRectF(st->cancelRect, dx, dy)) {
+                st->accepted = false;
+                st->done = true;
+            } else if (HitRectF(st->saveRect, dx, dy) && !st->text.empty()) {
+                st->accepted = true;
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (wParam == DockRenameModalState::kCaretTimer) {
+                st->caretVisible = !st->caretVisible;
+                st->Render(true);
+            }
+            return 0;
+        case WM_CLOSE:
+            st->accepted = false;
+            st->done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ShowDockRenameModal(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    bool isDark,
+    const std::wstring& currentName,
+    std::wstring& outName) {
+    DockRenameModalState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.text = currentName;
+
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    const UINT dpi = GetDpiForSystem();
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+    const int pxW = static_cast<int>(std::ceil(DockRenameModalState::kWinW * scale));
+    const int pxH = static_cast<int>(std::ceil(DockRenameModalState::kWinH * scale));
+    const int x = mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - pxW) / 2;
+    const int y = mi.rcMonitor.top + ((mi.rcMonitor.bottom - mi.rcMonitor.top) - pxH) / 2 - static_cast<int>(30 * scale);
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_DockRenameGlass",
+            L"重命名应用",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST,
+            &DockRenameWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), DockRenameModalState::kCaretTimer, 530, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(st.surface.Handle(), DockRenameModalState::kCaretTimer);
+    st.surface.Destroy();
+    if (st.accepted) {
+        outName = st.text;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -1335,19 +1998,54 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipX = static_cast<double>(px) / surface_.Scale();
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
-
-    // Only right-clicking the Recycle Bin opens our custom Liquid Glass empty-trash confirmation modal.
-    // Normal app icons and empty Dock areas intentionally show no right-click popup per user request.
-    if (idx < 0 || idx >= static_cast<int>(slots_.size()) || !slots_[static_cast<size_t>(idx)].isTrash) {
+    if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
         return;
     }
 
-    trashEmpty_ = IconLoader::IsRecycleBinEmpty();
-    const bool confirmed = ShowTrashConfirmModal(ctx_, hInstance_, isDark_, trashEmpty_);
-    if (!trashEmpty_ && confirmed) {
-        AppLauncher::EmptyRecycleBinSilent(surface_.Handle());
+    if (slots_[static_cast<size_t>(idx)].isTrash) {
         trashEmpty_ = IconLoader::IsRecycleBinEmpty();
-        RenderFrame(true);
+        const bool confirmed = ShowTrashConfirmModal(ctx_, hInstance_, isDark_, trashEmpty_);
+        if (!trashEmpty_ && confirmed) {
+            AppLauncher::EmptyRecycleBinSilent(surface_.Handle());
+            trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+            RenderFrame(true);
+        }
+        return;
+    }
+
+    const std::string slotId = slots_[static_cast<size_t>(idx)].id;
+    const std::wstring slotName = slots_[static_cast<size_t>(idx)].displayName;
+    const DockItemTarget slotTarget = slots_[static_cast<size_t>(idx)].target;
+    const bool isExplorer = (slotId == "explorer");
+
+    POINT screenPt{px, py};
+    ClientToScreen(surface_.Handle(), &screenPt);
+
+    const int act = ShowDockItemGlassMenu(
+        ctx_, hInstance_, surface_.Handle(), screenPt, isDark_,
+        /*canOpenLocation=*/!isExplorer,
+        /*canRemove=*/!isExplorer);
+
+    if (act == kDockActOpenLoc) {
+        AppLauncher::OpenFileLocation(slotTarget);
+    } else if (act == kDockActRename) {
+        std::wstring newName;
+        if (ShowDockRenameModal(ctx_, hInstance_, isDark_, slotName, newName)) {
+            while (!newName.empty() && newName.front() == L' ') newName.erase(newName.begin());
+            while (!newName.empty() && newName.back() == L' ') newName.pop_back();
+            if (!newName.empty() && idx < dividerBeforeIndex_ && static_cast<size_t>(idx) < config_.items.size()) {
+                slots_[static_cast<size_t>(idx)].displayName = newName;
+                config_.items[static_cast<size_t>(idx)].name = AppLauncher::WideToUtf8(newName);
+                SaveNativeConfig();
+                RenderFrame(true);
+            }
+        }
+    } else if (act == kDockActRemove) {
+        if (!isExplorer && idx < dividerBeforeIndex_ && static_cast<size_t>(idx) < config_.items.size()) {
+            config_.items.erase(config_.items.begin() + idx);
+            SaveNativeConfig();
+            ReloadConfig(config_);
+        }
     }
 }
 
