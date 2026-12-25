@@ -186,7 +186,9 @@ void MenuBarWindow::Destroy() {
         KillTimer(surface_.Handle(), kTimerPoll);
         KillTimer(surface_.Handle(), kTimerFgWatch);
         KillTimer(surface_.Handle(), kTimerClockSec);
+        KillTimer(surface_.Handle(), kTimerMenuPos);
     }
+    pendingMenuTries_ = 0;
     UnregisterTopAppBar();
     ReleaseResources();
     trayItems_.clear();
@@ -544,7 +546,9 @@ void MenuBarWindow::ClosePopup() {
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerWifiScan);
         KillTimer(surface_.Handle(), kTimerClockSec);
+        KillTimer(surface_.Handle(), kTimerMenuPos);
     }
+    pendingMenuTries_ = 0;
     StopOutsideClickWatch();
     UpdateWindowBounds();
     RenderFrame(!hiddenByFullscreen_);
@@ -923,7 +927,8 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     if (hit.trayIndex >= 0 && hit.trayIndex < static_cast<int>(trayItems_.size())) {
         const TrayIconEntry entry = trayItems_[static_cast<size_t>(hit.trayIndex)].entry;
         if (rightClick) {
-            // Anchor right-click context menu cleanly BELOW the horizontal tray bar so it never covers icons.
+            // NEVER move the user's mouse cursor! Pass anchorPt for uVersion>=4 apps AND watch briefly
+            // to nudge any overlapping popup menu window cleanly below the tray bar bottom edge.
             POINT curPt{};
             GetCursorPos(&curPt);
             POINT botPt{0, static_cast<LONG>(std::ceil(lastPopupRect_.bottom * surface_.Scale()))};
@@ -933,8 +938,14 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
                 (std::min)(static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN) - 8),
                            botPt.y + static_cast<LONG>(std::round(4.0f * surface_.Scale())))
             };
-            SetCursorPos(anchorPt.x, anchorPt.y);
             popupOpenedAt_ = GetTickCount64();
+            pendingMenuPid_ = entry.ownerPid;
+            pendingMenuOwnerHwnd_ = entry.ownerHwnd;
+            pendingMenuMinY_ = anchorPt.y;
+            pendingMenuTries_ = 14;
+            if (surface_.Handle()) {
+                SetTimer(surface_.Handle(), kTimerMenuPos, 25, nullptr);
+            }
             ss.ActivateTrayIcon(entry, true, &anchorPt);
         } else {
             ClosePopup();
@@ -1087,6 +1098,71 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     }
                 }
             }
+            else if (wParam == kTimerMenuPos) {
+                --pendingMenuTries_;
+                if (pendingMenuTries_ <= 0 || popup_ != MenuBarPopup::Tray) {
+                    pendingMenuTries_ = 0;
+                    KillTimer(hwnd, kTimerMenuPos);
+                    return 0;
+                }
+                // 1. Standard Win32 popup menu (#32768)
+                HWND movedWnd = nullptr;
+                HWND menu32768 = FindWindowW(L"#32768", nullptr);
+                if (menu32768 && IsWindowVisible(menu32768)) {
+                    DWORD mPid = 0;
+                    GetWindowThreadProcessId(menu32768, &mPid);
+                    if (mPid != GetCurrentProcessId()) {
+                        RECT rc{};
+                        if (GetWindowRect(menu32768, &rc) && rc.top >= 0 && rc.top < pendingMenuMinY_) {
+                            SetWindowPos(menu32768, nullptr, rc.left, pendingMenuMinY_, 0, 0,
+                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            movedWnd = menu32768;
+                        }
+                    }
+                }
+                // 2. Custom owner-drawn / Electron / Qt topmost popup menu belonging to target PID
+                if (!movedWnd && pendingMenuPid_ != 0 && pendingMenuPid_ != GetCurrentProcessId()) {
+                    struct FindPopupCtx {
+                        DWORD targetPid;
+                        HWND ownerHwnd;
+                        int minY;
+                        HWND found;
+                        RECT foundRc;
+                    } ctx{pendingMenuPid_, pendingMenuOwnerHwnd_, pendingMenuMinY_, nullptr, {}};
+                    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+                        auto* c = reinterpret_cast<FindPopupCtx*>(lp);
+                        if (!IsWindowVisible(w) || w == c->ownerHwnd) return TRUE;
+                        DWORD pid = 0;
+                        GetWindowThreadProcessId(w, &pid);
+                        if (pid != c->targetPid) return TRUE;
+                        if ((GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return TRUE;
+                        wchar_t cls[64]{};
+                        GetClassNameW(w, cls, 64);
+                        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                            wcscmp(cls, L"NotifyIconOverflowWindow") == 0) return TRUE;
+                        RECT rc{};
+                        if (!GetWindowRect(w, &rc)) return TRUE;
+                        const int ww = rc.right - rc.left;
+                        const int hh = rc.bottom - rc.top;
+                        if (ww >= 60 && ww <= 420 && hh >= 40 && hh <= 560 &&
+                            rc.top >= 0 && rc.top < c->minY) {
+                            c->found = w;
+                            c->foundRc = rc;
+                            return FALSE;
+                        }
+                        return TRUE;
+                    }, reinterpret_cast<LPARAM>(&ctx));
+                    if (ctx.found) {
+                        SetWindowPos(ctx.found, nullptr, ctx.foundRc.left, pendingMenuMinY_, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        movedWnd = ctx.found;
+                    }
+                }
+                if (movedWnd) {
+                    pendingMenuTries_ = 0;
+                    KillTimer(hwnd, kTimerMenuPos);
+                }
+            }
             else if (wParam == kTimerClockSec) {
                 if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
                     RenderFrame(true);
@@ -1118,6 +1194,8 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             KillTimer(hwnd, kTimerFgWatch);
             KillTimer(hwnd, kTimerWifiScan);
             KillTimer(hwnd, kTimerClockSec);
+            KillTimer(hwnd, kTimerMenuPos);
+            pendingMenuTries_ = 0;
             UnregisterTopAppBar();
             return 0;
         default:

@@ -159,6 +159,10 @@ private:
     bool wasOutsideDown_ = false;
     bool modalOpen_ = false;
     ULONGLONG popupOpenedAt_ = 0;
+    DWORD pendingMenuPid_ = 0;
+    HWND pendingMenuOwnerHwnd_ = nullptr;
+    int pendingMenuMinY_ = 0;
+    int pendingMenuTries_ = 0;
 
     MenuBarPopup popup_ = MenuBarPopup::None;
     std::string hoveredBarId_;
@@ -199,6 +203,7 @@ private:
     static constexpr UINT_PTR kTimerWifiScan = 12;
     static constexpr UINT_PTR kTimerClockSec = 13;
     static constexpr UINT_PTR kTimerFgWatch = 14;
+    static constexpr UINT_PTR kTimerMenuPos = 15;
 };
 
 } // namespace dg
