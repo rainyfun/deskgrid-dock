@@ -1386,7 +1386,7 @@ void DockWindow::RecomputeWindowBounds() {
     fittedBaseSize_ = fitted.baseSize;
     fittedMaxScale_ = fitted.maxScale;
 
-    const double maxIconH = (std::max)(fittedBaseSize_ * fittedMaxScale_, fittedBaseSize_ * 2.0 + 14.0);
+    const double maxIconH = fittedBaseSize_ * fittedMaxScale_ + 14.0;
     const double winDipW = (std::max)(kMinWindowWidthDip, maxOuterSpan_ + kShadowSide * 2.0);
     const double winDipH = kTooltipReserve + maxIconH + kShelfPadV * 2.0 + kDotReserve + dockBottomOffset_ + kShadowBottom;
 
@@ -1769,7 +1769,7 @@ void DockWindow::StepFrame(double dtSeconds) {
         for (size_t i = 0; i < targets.size(); ++i) {
             targets[i] = fittedBaseSize_;
         }
-        targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * 2.0;
+        targets[static_cast<size_t>(dragSlotIndex_)] = fittedBaseSize_ * fittedMaxScale_;
     } else if (trashDragHover_ && !slots_.empty() && slots_.back().isTrash) {
         targets.back() = fittedBaseSize_ * 1.45;
     }
