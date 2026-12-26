@@ -734,15 +734,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                 const std::string text = bundle.dump(2);
                                 out.write(text.data(), static_cast<std::streamsize>(text.size()));
                                 out.close();
-                                MessageBoxW(settingsWin.Handle(), L"配置备份已成功导出！", L"DeskGrid 设置",
-                                            MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+                                settingsWin.ShowToast(true, L"配置备份已导出", savePath.filename().wstring());
                             } else {
-                                MessageBoxW(settingsWin.Handle(), L"写入备份文件失败，请检查目标目录权限。", L"DeskGrid 设置",
-                                            MB_OK | MB_ICONERROR | MB_TOPMOST);
+                                settingsWin.ShowToast(false, L"导出失败", L"无法写入目标文件，请检查目录权限");
                             }
                         } catch (...) {
-                            MessageBoxW(settingsWin.Handle(), L"生成备份数据时发生错误。", L"DeskGrid 设置",
-                                        MB_OK | MB_ICONERROR | MB_TOPMOST);
+                            settingsWin.ShowToast(false, L"导出失败", L"生成备份数据时发生错误");
                         }
                     }
                 }
@@ -790,8 +787,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                             dg::AppConfig imported;
                             std::string parseErr;
                             if (!dg::ConfigStore::Parse(cfgText, imported, &parseErr)) {
-                                MessageBoxW(settingsWin.Handle(), L"备份文件格式无效，未改动当前配置。", L"DeskGrid 设置",
-                                            MB_OK | MB_ICONERROR | MB_TOPMOST);
+                                settingsWin.ShowToast(false, L"备份文件无效", L"文件格式不正确，未改动当前配置");
                             } else {
                                 cfg = std::move(imported);
                                 dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
@@ -841,12 +837,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                 widgets.Initialize(hInstance, curDark, cfg.settings.desktopWidgetsEnabled, std::move(wCbs));
                                 settingsWin.UpdateTheme(curDark);
                                 settingsWin.UpdateSettingsSnapshot(cfg.settings);
-                                MessageBoxW(settingsWin.Handle(), L"配置已成功导入并立即生效！", L"DeskGrid 设置",
-                                            MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+                                settingsWin.ShowToast(true, L"配置已导入并生效", loadPath.filename().wstring());
                             }
                         } catch (...) {
-                            MessageBoxW(settingsWin.Handle(), L"读取或解析备份文件失败，未改动当前配置。", L"DeskGrid 设置",
-                                        MB_OK | MB_ICONERROR | MB_TOPMOST);
+                            settingsWin.ShowToast(false, L"导入失败", L"读取或解析备份文件失败，未改动当前配置");
                         }
                     }
                 }

@@ -61,6 +61,7 @@ public:
 
     void UpdateTheme(bool isDark);
     void UpdateSettingsSnapshot(const AppSettings& settings);
+    void ShowToast(bool success, const std::wstring& title, const std::wstring& detail = L"");
     void RefreshIfVisible();
     void Hide();
     void Destroy();
@@ -115,6 +116,7 @@ private:
         DriveChip,
         BtnAddExcludeDir,
         BtnRemoveExcludeDir,
+        ToastCard,
     };
 
     struct HitRect {
@@ -156,6 +158,10 @@ private:
     bool visible_ = false;
     bool isDark_ = false;
     bool hasCustomPosition_ = false;
+    bool toastVisible_ = false;
+    bool toastSuccess_ = true;
+    std::wstring toastTitle_;
+    std::wstring toastDetail_;
     HitKind recordingHotkey_ = HitKind::None;
 
     std::vector<HitRect> hits_;
@@ -194,6 +200,7 @@ private:
     static constexpr float kSidebarW = 196.0f;
     static constexpr float kGlassOpacity = 0.92f;
     static constexpr UINT_PTR kTimerIndexRefresh = 701;
+    static constexpr UINT_PTR kTimerToast = 702;
 };
 
 } // namespace dg

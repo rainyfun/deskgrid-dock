@@ -210,11 +210,26 @@ void SettingsWindow::UpdateSettingsSnapshot(const AppSettings& settings) {
     if (visible_ && created_) Render(true);
 }
 
+void SettingsWindow::ShowToast(bool success, const std::wstring& title, const std::wstring& detail) {
+    toastSuccess_ = success;
+    toastTitle_ = title;
+    toastDetail_ = detail;
+    toastVisible_ = true;
+    if (created_ && surface_.Handle()) {
+        SetTimer(surface_.Handle(), kTimerToast, 3200, nullptr);
+        if (visible_) Render(true);
+    }
+}
+
 void SettingsWindow::Hide() {
     if (!created_ || !visible_) return;
     draggingSlider_ = HitKind::None;
     recordingHotkey_ = HitKind::None;
-    if (surface_.Handle()) KillTimer(surface_.Handle(), kTimerIndexRefresh);
+    toastVisible_ = false;
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerIndexRefresh);
+        KillTimer(surface_.Handle(), kTimerToast);
+    }
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
@@ -222,7 +237,12 @@ void SettingsWindow::Hide() {
 
 void SettingsWindow::Destroy() {
     visible_ = false;
+    toastVisible_ = false;
     draggingSlider_ = HitKind::None;
+    if (surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerIndexRefresh);
+        KillTimer(surface_.Handle(), kTimerToast);
+    }
     ReleaseResources();
     if (created_) {
         surface_.Destroy();
@@ -526,6 +546,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
                 if (!PtInRectF(it->rect, dx, dy)) continue;
                 switch (it->kind) {
+                    case HitKind::ToastCard:
+                        toastVisible_ = false;
+                        KillTimer(hwnd, kTimerToast);
+                        Render(true);
+                        return 0;
                     case HitKind::Close:
                         Hide();
                         return 0;
@@ -753,6 +778,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             draggingSlider_ = HitKind::None;
             return 0;
         case WM_TIMER:
+            if (wParam == kTimerToast) {
+                KillTimer(hwnd, kTimerToast);
+                toastVisible_ = false;
+                if (visible_) Render(true);
+                return 0;
+            }
             if (wParam == kTimerIndexRefresh) {
                 if (visible_ && activeTab_ == SettingsTab::SearchIndex) {
                     Render(true);
@@ -1872,6 +1903,62 @@ void SettingsWindow::Render(bool updateWindow) {
             case SettingsTab::Shortcuts:  DrawTabShortcuts(rt, body);  break;
             case SettingsTab::SearchIndex:DrawTabSearchIndex(rt, body);break;
             case SettingsTab::About:      DrawTabAbout(rt, body);      break;
+        }
+
+        if (toastVisible_) {
+            const float tw = 356.0f;
+            const float th = 54.0f;
+            const float tx = sb.right + ((win.right - sb.right) - tw) * 0.5f;
+            const float ty = win.bottom - th - 16.0f;
+            const D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
+
+            // Soft layered shadow under floating toast
+            brush_->SetColor(D2D1::ColorF(0, 0, 0, isDark_ ? 0.24f : 0.08f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left - 3.0f, tr.top + 3.0f, tr.right + 3.0f, tr.bottom + 8.0f), 17.0f, 17.0f), brush_.Get());
+            brush_->SetColor(D2D1::ColorF(0, 0, 0, isDark_ ? 0.18f : 0.06f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left - 1.0f, tr.top + 1.5f, tr.right + 1.0f, tr.bottom + 4.0f), 15.0f, 15.0f), brush_.Get());
+
+            // Liquid glass body
+            brush_->SetColor(isDark_ ? Rgba(30, 36, 50, 0.96f) : Rgba(255, 255, 255, 0.96f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 14.0f, 14.0f), brush_.Get());
+
+            const D2D1_COLOR_F accent0 = toastSuccess_ ? Rgba(16, 185, 129) : Rgba(248, 113, 113);
+            const D2D1_COLOR_F accent1 = toastSuccess_ ? Rgba(5, 150, 105)  : Rgba(220, 38, 38);
+            brush_->SetColor(toastSuccess_
+                ? Rgba(16, 185, 129, isDark_ ? 0.42f : 0.34f)
+                : Rgba(239, 68, 68,  isDark_ ? 0.48f : 0.36f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 14.0f, 14.0f), brush_.Get(), 1.1f);
+
+            // Status circular vector badge
+            const D2D1_RECT_F badgeRc = D2D1::RectF(tr.left + 13.0f, ty + (th - 26.0f) * 0.5f, tr.left + 39.0f, ty + (th + 26.0f) * 0.5f);
+            FillGradRect(rt, badgeRc, 13.0f, accent0, accent1, true);
+            const float bx = (badgeRc.left + badgeRc.right) * 0.5f;
+            const float by = (badgeRc.top + badgeRc.bottom) * 0.5f;
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+            if (toastSuccess_) {
+                rt->DrawLine(D2D1::Point2F(bx - 5.2f, by + 0.3f), D2D1::Point2F(bx - 1.4f, by + 4.1f), brush_.Get(), 2.0f);
+                rt->DrawLine(D2D1::Point2F(bx - 1.4f, by + 4.1f), D2D1::Point2F(bx + 5.6f, by - 3.9f), brush_.Get(), 2.0f);
+            } else {
+                rt->DrawLine(D2D1::Point2F(bx, by - 5.5f), D2D1::Point2F(bx, by + 1.2f), brush_.Get(), 2.1f);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by + 4.6f), 1.3f, 1.3f), brush_.Get());
+            }
+
+            // Two-line crisp text
+            const float textL = badgeRc.right + 11.0f;
+            const float textR = tr.right - 14.0f;
+            if (!toastDetail_.empty()) {
+                brush_->SetColor(fg);
+                rt->DrawTextW(toastTitle_.c_str(), static_cast<UINT32>(toastTitle_.size()), fontRowTitle_.Get(),
+                              D2D1::RectF(textL, ty + 8.0f, textR, ty + 27.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                brush_->SetColor(muted);
+                rt->DrawTextW(toastDetail_.c_str(), static_cast<UINT32>(toastDetail_.size()), fontRowSub_.Get(),
+                              D2D1::RectF(textL, ty + 27.0f, textR, ty + 46.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                brush_->SetColor(fg);
+                rt->DrawTextW(toastTitle_.c_str(), static_cast<UINT32>(toastTitle_.size()), fontRowTitle_.Get(),
+                              D2D1::RectF(textL, ty, textR, tr.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            hits_.push_back({HitKind::ToastCard, tr, 0});
         }
 
         rt->PopLayer();
