@@ -966,9 +966,18 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
     const RECT wa = GetPrimaryWorkArea();
     const float dpi = moved.surface.Handle() ? static_cast<float>(GetDpiForWindow(moved.surface.Handle())) : static_cast<float>(GetDpiForSystem());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
-    const BentoGrid grid(wa, scale, kUnitDip, kGapDip);
-    const auto obstacles = CollectDesktopIconScreenRects(scale);
+    const int gap = static_cast<int>(std::lround(kGapDip * scale));
+    const int snapThresh = static_cast<int>(std::lround(22.0f * scale));
+    const int minTop = wa.top + static_cast<int>(std::lround(36.0f * scale));
+    const int maxBot = wa.bottom - static_cast<int>(std::lround(96.0f * scale));
 
+    auto sizePxOf = [&](const WidgetCard& c) -> SIZE {
+        const D2D1_SIZE_F sz = SizeDipFor(c.size);
+        return SIZE{static_cast<LONG>(std::lround(sz.width * scale)), static_cast<LONG>(std::lround(sz.height * scale))};
+    };
+    auto rectAt = [](int x, int y, SIZE sz) -> RECT {
+        return RECT{x, y, x + sz.cx, y + sz.cy};
+    };
     auto applyPos = [&](WidgetCard& c) {
         if (!c.created || !c.surface.Handle()) return;
         c.surface.SyncPosition(c.x, c.y);
@@ -981,49 +990,122 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         return false;
     };
 
-    // Snap every card strictly onto the unified macOS Bento Grid so S/M/L edges always line up.
-    // Desktop icons & files ALWAYS have strictly higher priority than widgets.
-    auto placeOnGrid = [&](WidgetCard& c, const std::vector<RECT>& placed) {
-        const auto [prefCol, prefRow] = grid.PosToNearestCell(c.x, c.y, c.size);
-        const int maxCol = (std::max)(0, grid.cols - BentoGrid::SpanCols(c.size));
-        const int maxRow = (std::max)(0, grid.rows - BentoGrid::SpanRows(c.size));
-        const POINT origPt = grid.CellToPos(prefCol, prefRow);
+    const auto obstacles = CollectDesktopIconScreenRects(scale);
+
+    // Step A: Figma/macOS-style magnetic edge & small-gap (14 DIP) snap for `moved`.
+    // Allows free fine positioning anywhere — NO forced full-card jumps!
+    if (moved.enabled && moved.created) {
+        ClampCardToWorkArea(moved);
+        const SIZE mSz = sizePxOf(moved);
+        int bestDx = snapThresh + 1;
+        int snapX = moved.x;
+        int bestDy = snapThresh + 1;
+        int snapY = moved.y;
+
+        auto testX = [&](int candX) {
+            const int d = std::abs(candX - moved.x);
+            if (d <= snapThresh && d < bestDx) { bestDx = d; snapX = candX; }
+        };
+        auto testY = [&](int candY) {
+            const int d = std::abs(candY - moved.y);
+            if (d <= snapThresh && d < bestDy) { bestDy = d; snapY = candY; }
+        };
+
+        for (const auto& o : cards_) {
+            if (&o == &moved || !o.enabled || !o.created) continue;
+            const RECT orRc = rectAt(o.x, o.y, sizePxOf(o));
+            testX(orRc.left);                   // left edge flush
+            testX(orRc.right - mSz.cx);         // right edge flush
+            testX(orRc.right + gap);            // dock right with exact small gap
+            testX(orRc.left - mSz.cx - gap);    // dock left with exact small gap
+
+            testY(orRc.top);                    // top edge flush
+            testY(orRc.bottom - mSz.cy);        // bottom edge flush
+            testY(orRc.bottom + gap);           // dock below with exact small gap
+            testY(orRc.top - mSz.cy - gap);     // dock above with exact small gap
+        }
+        moved.x = snapX;
+        moved.y = snapY;
+        ClampCardToWorkArea(moved);
+    }
+
+    // Step B: Free-coordinate zero-overlap placement (desktop icons strictly higher priority).
+    auto placeAvoidingAll = [&](WidgetCard& c, const std::vector<RECT>& placed) {
+        const SIZE sz = sizePxOf(c);
+        const int origX = c.x;
+        const int origY = c.y;
+        ClampCardToWorkArea(c);
+        const int minX = static_cast<int>(wa.left + 8);
+        const int maxX = (std::max)(minX, static_cast<int>(wa.right - sz.cx - 8));
+        const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
+
+        const RECT curRc = rectAt(c.x, c.y, sz);
+        if (!overlapsAny(curRc, placed) && CountOverlaps(curRc, obstacles) == 0) {
+            applyPos(c);
+            return rectAt(c.x, c.y, sz);
+        }
 
         bool found = false;
-        int bestCol = prefCol;
-        int bestRow = prefRow;
+        int bestX = c.x;
+        int bestY = c.y;
         long long bestScore = (1LL << 60);
 
-        for (int r = 0; r <= maxRow; ++r) {
-            for (int col = 0; col <= maxCol; ++col) {
-                const RECT cand = grid.CellRect(col, r, c.size);
-                if (overlapsAny(cand, placed)) continue;
-                const long long dist = std::llabs(static_cast<long long>(cand.left) - origPt.x) +
-                                       std::llabs(static_cast<long long>(cand.top) - origPt.y);
+        auto tryCandidate = [&](int cx, int cy) {
+            const int px = std::clamp(cx, minX, maxX);
+            const int py = std::clamp(cy, minTop, maxY);
+            const RECT cand = rectAt(px, py, sz);
+            if (!overlapsAny(cand, placed)) {
+                const long long dist = std::llabs(static_cast<long long>(px) - origX) +
+                                       std::llabs(static_cast<long long>(py) - origY);
                 const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 1000000LL + dist;
                 if (!found || score < bestScore) {
                     found = true;
                     bestScore = score;
-                    bestCol = col;
-                    bestRow = r;
+                    bestX = px;
+                    bestY = py;
+                }
+            }
+        };
+
+        for (const auto& p : placed) {
+            if (!RectsOverlap(curRc, p)) continue;
+            tryCandidate(p.left, p.bottom + gap);
+            tryCandidate(p.left - sz.cx - gap, p.top);
+            tryCandidate(p.right + gap, p.top);
+            tryCandidate(p.left, p.top - sz.cy - gap);
+            tryCandidate(p.right - sz.cx, p.bottom + gap);
+            tryCandidate(p.right - sz.cx, p.top - sz.cy - gap);
+            tryCandidate(p.left - sz.cx - gap, p.bottom - sz.cy);
+            tryCandidate(p.right + gap, p.bottom - sz.cy);
+        }
+        for (const auto& ob : obstacles) {
+            if (!RectsOverlap(curRc, ob)) continue;
+            tryCandidate(ob.right + gap, origY);
+            tryCandidate(ob.left - sz.cx - gap, origY);
+            tryCandidate(origX, ob.bottom + gap);
+            tryCandidate(origX, ob.top - sz.cy - gap);
+        }
+        if (!found || bestScore >= 1000000LL) {
+            const int step = (std::max)(16, static_cast<int>(std::lround(20.0f * scale)));
+            for (int y = minTop; y <= maxY; y += step) {
+                for (int x = maxX; x >= minX; x -= step) {
+                    tryCandidate(x, y);
                 }
             }
         }
-
-        const POINT snapped = grid.CellToPos(bestCol, bestRow);
-        c.x = snapped.x;
-        c.y = snapped.y;
+        c.x = bestX;
+        c.y = bestY;
         applyPos(c);
-        return grid.CellRect(bestCol, bestRow, c.size);
+        return rectAt(c.x, c.y, sz);
     };
 
     std::vector<RECT> placed;
     if (moved.enabled && moved.created) {
-        placed.push_back(placeOnGrid(moved, placed));
+        placed.push_back(placeAvoidingAll(moved, placed));
     }
     for (auto& c : cards_) {
         if (&c == &moved || !c.enabled || !c.created) continue;
-        placed.push_back(placeOnGrid(c, placed));
+        placed.push_back(placeAvoidingAll(c, placed));
     }
 }
 
