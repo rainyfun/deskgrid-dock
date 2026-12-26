@@ -69,6 +69,7 @@ private:
         std::string id;
         D2D1_RECT_F rect{};
         int index = 0;
+        bool truncated = false;
     };
 
     struct WidgetCard {
@@ -117,6 +118,8 @@ private:
     void SampleMonitorMetrics();
     void RefreshWeatherState(bool triggerFetch);
     void ShowCardContextMenu(WidgetCard& card, POINT screenPt);
+    void ShowTodoTooltip(const WidgetCard& card, const std::wstring& fullText, const D2D1_RECT_F& rowRectDip);
+    void HideTodoTooltip();
     void EnsureFonts();
     void ReleaseFonts();
 
@@ -172,6 +175,13 @@ private:
     WidgetCard cards_[4];
     std::vector<WidgetTodoItem> todos_;
 
+    // 1.2s dwell full-text preview tooltip for truncated Todo items
+    LayeredSurface todoTipSurface_;
+    bool todoTipVisible_ = false;
+    int hoverTodoIdx_ = -1;
+    bool hoverTodoTruncated_ = false;
+    D2D1_RECT_F hoverTodoRect_{};
+
     WeatherSnapshot weather_{};
     MonitorSnapshot mon_{};
     std::vector<int> cpuHistory_;
@@ -200,6 +210,7 @@ private:
     static constexpr float kGapDip = 14.0f;
     static constexpr float kRadiusDip = 20.0f;
     static constexpr UINT_PTR kTimerTick = 1;
+    static constexpr UINT_PTR kTimerTodoTip = 2;
     static constexpr UINT kWmWeatherDone = WM_APP + 211;
 };
 

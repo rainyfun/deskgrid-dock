@@ -1,5 +1,7 @@
 #include "ui/desktop_widgets.h"
 
+#include <Windows.h>
+#include <imm.h>
 #include <iphlpapi.h>
 #include <ShlObj.h>
 
@@ -440,6 +442,43 @@ struct TodoInputState {
     ComPtr<IDWriteTextFormat> fTitle;
     ComPtr<IDWriteTextFormat> fBody;
     ComPtr<IDWriteTextFormat> fBtn;
+
+    float MeasureTextWidth() const {
+        if (text.empty() || !ctx || !ctx->DWriteFactory() || !fBody) return 0.0f;
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), fBody.Get(), 600.0f, 34.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            tl->GetMetrics(&tm);
+            return tm.widthIncludingTrailingWhitespace;
+        }
+        return 0.0f;
+    }
+
+    void SyncImePos(HWND hwnd) const {
+        if (!hwnd) return;
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) return;
+        const float scale = surface.Scale() > 0.0f ? surface.Scale() : 1.0f;
+        const float textW = MeasureTextWidth();
+        const float maxW = (std::max)(10.0f, inputRc.right - inputRc.left - 22.0f);
+        const int pxX = static_cast<int>(std::lround((inputRc.left + 10.0f + (std::min)(textW, maxW)) * scale));
+        const int pxTop = static_cast<int>(std::lround((inputRc.top + 8.0f) * scale));
+        const int pxBot = static_cast<int>(std::lround((inputRc.bottom + 4.0f) * scale));
+
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = POINT{pxX, pxTop};
+        ImmSetCompositionWindow(himc, &cf);
+
+        CANDIDATEFORM cand{};
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos = POINT{pxX, pxBot};
+        cand.rcArea = RECT{pxX, pxTop, pxX + 2, pxBot};
+        ImmSetCandidateWindow(himc, &cand);
+        ImmReleaseContext(hwnd, himc);
+    }
 };
 
 LRESULT CALLBACK TodoInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -523,12 +562,20 @@ LRESULT CALLBACK TodoInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         rt->DrawTextW(L"添加", 2, st->fBtn.Get(), st->okRc, st->br.Get());
 
         st->surface.EndDrawAndPresent(true);
+        st->SyncImePos(hwnd);
     };
 
     switch (msg) {
         case WM_CREATE:
             SetTimer(hwnd, 1, 530, nullptr);
             return 0;
+        case WM_SETFOCUS:
+        case WM_IME_SETCONTEXT:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+            st->caretVisible = true;
+            st->SyncImePos(hwnd);
+            break;
         case WM_TIMER:
             if (wParam == 1) {
                 st->caretVisible = !st->caretVisible;
@@ -557,6 +604,7 @@ LRESULT CALLBACK TodoInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 if (!st->text.empty()) st->text.pop_back();
                 st->caretVisible = true;
                 paint();
+                st->SyncImePos(hwnd);
                 return 0;
             }
             if (wParam == VK_RETURN) {
@@ -568,6 +616,7 @@ LRESULT CALLBACK TodoInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 st->text.push_back(static_cast<wchar_t>(wParam));
                 st->caretVisible = true;
                 paint();
+                st->SyncImePos(hwnd);
                 return 0;
             }
             break;
@@ -623,6 +672,7 @@ bool ShowAddTodoModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, float d
     ShowWindow(st.surface.Handle(), SW_SHOW);
     SetForegroundWindow(st.surface.Handle());
     SetFocus(st.surface.Handle());
+    st.SyncImePos(st.surface.Handle());
     PostMessageW(st.surface.Handle(), WM_PAINT, 0, 0);
 
     MSG msg{};
@@ -852,6 +902,7 @@ void DesktopWidgetsManager::Destroy() {
     if (cards_[0].surface.Handle()) {
         KillTimer(cards_[0].surface.Handle(), kTimerTick);
     }
+    HideTodoTooltip();
     for (auto& c : cards_) {
         DestroyCardWindow(c);
     }
@@ -1200,11 +1251,115 @@ void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
 }
 
 void DesktopWidgetsManager::DestroyCardWindow(WidgetCard& card) {
+    if (card.kind == WidgetKind::Todo && card.surface.Handle()) {
+        KillTimer(card.surface.Handle(), kTimerTodoTip);
+        hoverTodoIdx_ = -1;
+        hoverTodoTruncated_ = false;
+        HideTodoTooltip();
+    }
     card.brush.Reset();
     if (card.created) {
         card.surface.Destroy();
         card.created = false;
     }
+}
+
+void DesktopWidgetsManager::HideTodoTooltip() {
+    if (todoTipVisible_ && todoTipSurface_.Handle()) {
+        ShowWindow(todoTipSurface_.Handle(), SW_HIDE);
+    }
+    todoTipVisible_ = false;
+}
+
+void DesktopWidgetsManager::ShowTodoTooltip(
+    const WidgetCard& card,
+    const std::wstring& fullText,
+    const D2D1_RECT_F& rowRectDip) {
+    if (fullText.empty() || !card.surface.Handle()) return;
+    IDWriteFactory* dw = ctx_.DWriteFactory();
+    if (!dw) return;
+
+    const float scale = card.surface.Scale() > 0.0f ? card.surface.Scale() : 1.0f;
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(dw->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"zh-CN", &fmt)) || !fmt) {
+        return;
+    }
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    const float maxTextW = 248.0f;
+    ComPtr<IDWriteTextLayout> tl;
+    if (FAILED(dw->CreateTextLayout(
+            fullText.c_str(), static_cast<UINT32>(fullText.size()),
+            fmt.Get(), maxTextW, 400.0f, &tl)) || !tl) {
+        return;
+    }
+    DWRITE_TEXT_METRICS tm{};
+    tl->GetMetrics(&tm);
+
+    const float padX = 12.0f;
+    const float padY = 9.0f;
+    const float wDip = std::clamp(tm.widthIncludingTrailingWhitespace + padX * 2.0f + 4.0f, 80.0f, maxTextW + padX * 2.0f + 4.0f);
+    const float hDip = (std::max)(34.0f, tm.height + padY * 2.0f);
+    const int pxW = static_cast<int>(std::ceil(wDip * scale));
+    const int pxH = static_cast<int>(std::ceil(hDip * scale));
+
+    POINT anchorTop{
+        static_cast<LONG>(std::lround(rowRectDip.left * scale)),
+        static_cast<LONG>(std::lround(rowRectDip.top * scale))
+    };
+    POINT anchorBot{
+        static_cast<LONG>(std::lround(rowRectDip.left * scale)),
+        static_cast<LONG>(std::lround(rowRectDip.bottom * scale))
+    };
+    ClientToScreen(card.surface.Handle(), &anchorTop);
+    ClientToScreen(card.surface.Handle(), &anchorBot);
+
+    const RECT wa = GetPrimaryWorkArea();
+    int x = std::clamp<int>(anchorTop.x, wa.left + 8, (std::max)(static_cast<int>(wa.left + 8), static_cast<int>(wa.right - pxW - 8)));
+    int y = anchorTop.y - pxH - static_cast<int>(std::lround(6.0f * scale));
+    if (y < wa.top + 8) {
+        y = anchorBot.y + static_cast<int>(std::lround(6.0f * scale));
+    }
+
+    if (!todoTipSurface_.Handle()) {
+        if (FAILED(todoTipSurface_.Create(
+                ctx_, hInstance_,
+                L"DeskGridNativeV2_WidgetTodoTip",
+                L"TodoPreview",
+                x, y, pxW, pxH,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                nullptr, nullptr))) {
+            return;
+        }
+    } else {
+        todoTipSurface_.Resize(pxW, pxH);
+    }
+    todoTipSurface_.SetDpi(card.surface.Dpi());
+    todoTipSurface_.SyncPosition(x, y);
+
+    ID2D1DCRenderTarget* rt = todoTipSurface_.BeginDraw();
+    if (!rt) return;
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+    ComPtr<ID2D1SolidColorBrush> br;
+    rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &br);
+    const D2D1_RECT_F box = D2D1::RectF(0.8f, 0.8f, wDip - 0.8f, hDip - 0.8f);
+    br->SetColor(isDark_ ? Rgba(24, 30, 44, 0.96f) : Rgba(250, 252, 255, 0.97f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(box, 11.0f, 11.0f), br.Get());
+    br->SetColor(isDark_ ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.14f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 11.0f, 11.0f), br.Get(), 1.0f);
+
+    br->SetColor(isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.95f));
+    rt->DrawTextW(fullText.c_str(), static_cast<UINT32>(fullText.size()), fmt.Get(),
+                  D2D1::RectF(padX, padY, wDip - padX, hDip - padY), br.Get());
+
+    todoTipSurface_.EndDrawAndPresent(true);
+    SetWindowPos(todoTipSurface_.Handle(), HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    todoTipVisible_ = true;
 }
 
 LRESULT CALLBACK DesktopWidgetsManager::CardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1257,6 +1412,12 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 if (tickCounter_ % 2 == 0) {
                     EnforceDesktopIconExclusion(false);
                 }
+            } else if (wParam == kTimerTodoTip && card.kind == WidgetKind::Todo) {
+                KillTimer(hwnd, kTimerTodoTip);
+                if (hoverTodoIdx_ >= 0 && hoverTodoIdx_ < static_cast<int>(todos_.size()) &&
+                    hoverTodoTruncated_ && !card.dragging && !gActiveWidgetMenu) {
+                    ShowTodoTooltip(card, todos_[static_cast<size_t>(hoverTodoIdx_)].text, hoverTodoRect_);
+                }
             }
             return 0;
         case kWmWeatherDone:
@@ -1265,6 +1426,11 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             return 0;
         case WM_MOUSEMOVE: {
             if (card.dragging) {
+                if (card.kind == WidgetKind::Todo) {
+                    KillTimer(hwnd, kTimerTodoTip);
+                    HideTodoTooltip();
+                    hoverTodoIdx_ = -1;
+                }
                 POINT cur{};
                 GetCursorPos(&cur);
                 card.x = card.dragStartWin.x + (cur.x - card.dragStartCursor.x);
@@ -1274,12 +1440,52 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 SetWindowPos(hwnd, HWND_BOTTOM, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
             }
+            if (card.kind == WidgetKind::Todo) {
+                if (!card.hovering) {
+                    card.hovering = true;
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                }
+                const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+                const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+                int hitIdx = -1;
+                bool hitTrunc = false;
+                D2D1_RECT_F hitRc{};
+                for (auto it = card.hits.rbegin(); it != card.hits.rend(); ++it) {
+                    if (it->id == "todo-toggle" && PtInRectF(it->rect, dx, dy)) {
+                        hitIdx = it->index;
+                        hitTrunc = it->truncated;
+                        hitRc = it->rect;
+                        break;
+                    }
+                }
+                if (hitIdx != hoverTodoIdx_) {
+                    KillTimer(hwnd, kTimerTodoTip);
+                    HideTodoTooltip();
+                    hoverTodoIdx_ = hitIdx;
+                    hoverTodoTruncated_ = hitTrunc;
+                    hoverTodoRect_ = hitRc;
+                    if (hoverTodoIdx_ >= 0 && hoverTodoTruncated_) {
+                        SetTimer(hwnd, kTimerTodoTip, 1200, nullptr);
+                    }
+                }
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
             card.hovering = false;
+            if (card.kind == WidgetKind::Todo) {
+                KillTimer(hwnd, kTimerTodoTip);
+                hoverTodoIdx_ = -1;
+                hoverTodoTruncated_ = false;
+                HideTodoTooltip();
+            }
             return 0;
         case WM_LBUTTONDOWN: {
+            if (card.kind == WidgetKind::Todo) {
+                KillTimer(hwnd, kTimerTodoTip);
+                HideTodoTooltip();
+            }
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             for (auto it = card.hits.rbegin(); it != card.hits.rend(); ++it) {
@@ -1329,6 +1535,10 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             }
             return 0;
         case WM_RBUTTONUP: {
+            if (card.kind == WidgetKind::Todo) {
+                KillTimer(hwnd, kTimerTodoTip);
+                HideTodoTooltip();
+            }
             if (gActiveWidgetMenu) {
                 gActiveWidgetMenu->done = true;
                 return 0;
@@ -2032,12 +2242,23 @@ void DesktopWidgetsManager::DrawTodoContent(
             br->SetColor(muted);
             rt->DrawEllipse(D2D1::Ellipse(cc, 6.8f, 6.8f), br, 1.4f);
         }
+        IDWriteTextFormat* rowFmt = (card.size == WidgetSize::L) ? fontBodyL_.Get() : fontBody_.Get();
+        const D2D1_RECT_F textRc = D2D1::RectF(36.0f, rowRc.top, rowRc.right - 4.0f, rowRc.bottom);
+        bool isTruncated = false;
+        if (ctx_.DWriteFactory() && rowFmt && !t.text.empty()) {
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(ctx_.DWriteFactory()->CreateTextLayout(
+                    t.text.c_str(), static_cast<UINT32>(t.text.size()),
+                    rowFmt, 2000.0f, rowRc.bottom - rowRc.top, &tl)) && tl) {
+                DWRITE_TEXT_METRICS tm{};
+                tl->GetMetrics(&tm);
+                isTruncated = (tm.widthIncludingTrailingWhitespace > (textRc.right - textRc.left) - 1.0f);
+            }
+        }
         br->SetColor(t.done ? muted : fg);
         rt->DrawTextW(t.text.c_str(), static_cast<UINT32>(t.text.size()),
-                      card.size == WidgetSize::L ? fontBodyL_.Get() : fontBody_.Get(),
-                      D2D1::RectF(36.0f, rowRc.top, rowRc.right - 4.0f, rowRc.bottom),
-                      br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        card.hits.push_back({"todo-toggle", rowRc, static_cast<int>(i)});
+                      rowFmt, textRc, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        card.hits.push_back({"todo-toggle", rowRc, static_cast<int>(i), isTruncated});
     }
 
     br->SetColor(muted);
