@@ -512,57 +512,98 @@ void SpotlightWindow::RefreshFiltered() {
         return;
     }
 
-    struct Scored { int enc; int score; std::wstring dedupKey; };
+    struct Scored { int enc; int tier; int score; };
     std::vector<Scored> matches;
     std::unordered_set<std::wstring> seen;
 
-    // 1. Fast in-memory catalog (Dock items, Start Menu, Organizer groups, Quick Actions)
+    auto tierOf = [](ItemKind k) -> int {
+        switch (k) {
+            case ItemKind::App:            return 0; // 应用
+            case ItemKind::Folder:
+            case ItemKind::OrganizerGroup: return 1; // 文件夹
+            case ItemKind::Document:       return 2; // 文件
+            case ItemKind::Action:         return 3; // 快捷操作 (always after 3 tiers)
+        }
+        return 2;
+    };
+
+    auto labelOfTier = [](int tier) -> const char* {
+        switch (tier) {
+            case 0:  return "应用";
+            case 1:  return "文件夹";
+            case 2:  return "文件";
+            default: return "快捷操作";
+        }
+    };
+
+    // 1. Fast in-memory catalog (Dock items, Desktop/Start Menu shortcuts, Organizer groups, Quick Actions)
     for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
         const auto& it = catalog_[static_cast<size_t>(i)];
         const std::wstring titleLo = ToLowerW(it.title);
         int score = 0;
-        if (titleLo == qt) score = 108;
-        else if (titleLo.rfind(qt, 0) == 0) score = 92;
-        else if (titleLo.find(qt) != std::wstring::npos) score = 74;
-        else if (it.searchKeysLower.find(qt) != std::wstring::npos) score = 40;
+        if (titleLo == qt) score = 120;
+        else if (titleLo.rfind(qt, 0) == 0) score = 100;
+        else if (titleLo.find(qt) != std::wstring::npos) score = 80;
+        else if (it.searchKeysLower.find(qt) != std::wstring::npos) score = 42;
         else continue;
-        if (it.sectionLabel == "常用应用") score += 10;
-        else if (it.kind == ItemKind::Folder || it.kind == ItemKind::OrganizerGroup) score += 6;
-        else if (it.kind == ItemKind::Action) score += 2;
+
+        const int tier = tierOf(it.kind);
+        if (tier == 0) {
+            // Boost primary App shortcuts (Dock/Desktop/Start Menu) so main App is always #1
+            score += (it.sectionLabel == "常用应用") ? 30 : 22;
+        } else if (tier == 1) {
+            score += 8;
+        }
         const std::wstring key = !it.path.empty() ? ToLowerW(it.path) : (L"__act__" + titleLo);
         if (seen.insert(key).second) {
-            matches.push_back({i, score, key});
+            matches.push_back({i, tier, score});
         }
     }
 
     // 2. Everything-style background disk index search (files & folders across all fixed drives!)
-    const auto fileHits = FileIndex::Instance().Search(qt, 36);
+    const auto fileHits = FileIndex::Instance().Search(qt, 64);
     for (const auto& fh : fileHits) {
         const std::wstring key = ToLowerW(fh.fullPath);
         if (!seen.insert(key).second) continue;
         CatalogItem ci;
-        ci.kind = fh.isDir ? ItemKind::Folder : ItemKind::Document;
         const std::wstring ext = fh.isDir ? L"" : ToLowerW(std::filesystem::path(fh.fullPath).extension().wstring());
-        if (!fh.isDir && (ext == L".exe" || ext == L".lnk" || ext == L".url")) {
+        if (fh.isDir) {
+            ci.kind = ItemKind::Folder;
+            ci.sectionLabel = "文件夹";
+        } else if (ext == L".exe" || ext == L".lnk" || ext == L".url") {
             ci.kind = ItemKind::App;
-            ci.sectionLabel = "应用程序";
+            ci.sectionLabel = "应用";
         } else {
-            ci.sectionLabel = fh.isDir ? "文件夹" : "文件";
+            ci.kind = ItemKind::Document;
+            ci.sectionLabel = "文件";
         }
         ci.title = fh.name;
         ci.path = fh.fullPath;
         ci.subtitle = fh.fullPath;
+        const int tier = tierOf(ci.kind);
         const int enc = -static_cast<int>(dynamicItems_.size()) - 1;
         dynamicItems_.push_back(std::move(ci));
-        matches.push_back({enc, fh.score, key});
+        matches.push_back({enc, tier, fh.score});
     }
 
+    // Strict 3-tier ordering: 应用 (0) -> 文件夹 (1) -> 文件 (2) -> 快捷操作 (3)
     std::sort(matches.begin(), matches.end(), [](const Scored& a, const Scored& b) {
+        if (a.tier != b.tier) return a.tier < b.tier;
         if (a.score != b.score) return a.score > b.score;
         return a.enc > b.enc;
     });
+
+    int tierCounts[4] = {0, 0, 0, 0};
+    const int tierCaps[4] = {8, 8, 12, 4};
     for (const auto& m : matches) {
+        if (m.tier >= 0 && m.tier < 4 && tierCounts[m.tier] >= tierCaps[m.tier]) continue;
+        if (m.tier == 0 && m.enc >= 0) {
+            catalog_[static_cast<size_t>(m.enc)].sectionLabel = labelOfTier(0);
+        } else if (m.enc >= 0) {
+            catalog_[static_cast<size_t>(m.enc)].sectionLabel = labelOfTier(m.tier);
+        }
         filteredIndices_.push_back(m.enc);
+        if (m.tier >= 0 && m.tier < 4) ++tierCounts[m.tier];
         if (filteredIndices_.size() >= 30) break;
     }
 
@@ -1560,17 +1601,17 @@ bool SpotlightWindow::RenderPreview(
         activeIdx_ = 0;
     } else {
         catalog_ = {
-            {ItemKind::App, ActionId::None, L"Google Chrome", L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", L"", L"", L"", "常用应用"},
-            {ItemKind::App, ActionId::None, L"微信 WeChat", L"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe", L"", L"", L"", "常用应用"},
-            {ItemKind::App, ActionId::None, L"Visual Studio Code", L"C:\\Users\\admin\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", L"", L"", L"", "常用应用"},
-            {ItemKind::Folder, ActionId::None, L"工作文档", L"桌面文件夹 · C:\\Users\\admin\\Desktop\\工作文档", L"C:\\Users\\admin\\Desktop\\工作文档", L"", L"", "文件夹与文档"},
-            {ItemKind::Action, ActionId::OpenSettings, L"打开 DeskGrid 设置", L"打开 7 分类原生设置中心", L"", L"", L"", "快捷操作"},
-            {ItemKind::Action, ActionId::ToggleTheme, L"切换浅色 / 深色主题", L"同步切换顶栏、Dock 与小组件外观", L"", L"", L"", "快捷操作"},
+            {ItemKind::App, ActionId::None, L"QQ", L"C:\\Program Files\\Tencent\\QQNT\\QQ.exe", L"", L"", L"", "应用"},
+            {ItemKind::App, ActionId::None, L"QQ音乐", L"C:\\Program Files\\Tencent\\QQMusic\\QQMusic.exe", L"", L"", L"", "应用"},
+            {ItemKind::Folder, ActionId::None, L"QQNT", L"C:\\Program Files\\Tencent\\QQNT", L"C:\\Program Files\\Tencent\\QQNT", L"", L"", "文件夹"},
+            {ItemKind::Folder, ActionId::None, L"Tencent Files", L"C:\\Users\\admin\\Documents\\Tencent Files", L"C:\\Users\\admin\\Documents\\Tencent Files", L"", L"", "文件夹"},
+            {ItemKind::Document, ActionId::None, L"QQ_聊天备份记录.docx", L"C:\\Users\\admin\\Documents\\QQ_聊天备份记录.docx", L"", L"", L"", "文件"},
+            {ItemKind::Document, ActionId::None, L"QQ皮肤配置.json", L"C:\\Users\\admin\\Documents\\QQ皮肤配置.json", L"", L"", L"", "文件"},
         };
         filteredIndices_ = {0, 1, 2, 3, 4, 5};
-        query_ = previewFolderSplit ? L"工作" : L"Chrome";
+        query_ = L"QQ";
         hasCalc_ = false;
-        activeIdx_ = previewFolderSplit ? 3 : 0;
+        activeIdx_ = previewFolderSplit ? 2 : 0;
         UpdateFolderChildrenForActive();
     }
 

@@ -327,7 +327,25 @@ std::vector<FileSearchHit> FileIndex::Search(const std::wstring& query, size_t m
             score = 70;
         }
         score += static_cast<int>(node.priority) * 6;
-        if (node.isDir) score += 6;
+        if (node.isDir) {
+            score += 6;
+        } else {
+            const size_t dot = node.nameLower.rfind(L'.');
+            if (dot != std::wstring::npos) {
+                const std::wstring ext = node.nameLower.substr(dot);
+                if (ext == L".lnk" || ext == L".url") {
+                    score += 18;
+                } else if (ext == L".exe") {
+                    score += 10;
+                } else if (ext == L".dll" || ext == L".sys" || ext == L".dat" || ext == L".db" ||
+                           ext == L".tmp" || ext == L".log" || ext == L".obj" || ext == L".pdb" ||
+                           ext == L".pak" || ext == L".bin" || ext == L".cache" || ext == L".manifest" ||
+                           ext == L".mui" || ext == L".cat" || ext == L".tlb" || ext == L".lib" ||
+                           ext == L".exp" || ext == L".node" || ext == L".asar") {
+                    score -= 25;
+                }
+            }
+        }
         // Prefer shorter, cleaner names
         if (node.name.size() <= 24) score += 3;
 
