@@ -217,9 +217,13 @@ struct WidgetMenuState {
     int hoverIdx = -1;
     UINT selectedId = 0;
     bool done = false;
+    bool prevLDown = true;
+    bool prevRDown = true;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> font;
 };
+
+WidgetMenuState* gActiveWidgetMenu = nullptr;
 
 LRESULT CALLBACK WidgetMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
@@ -282,6 +286,29 @@ LRESULT CALLBACK WidgetMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     };
 
     switch (msg) {
+        case WM_CREATE:
+            SetTimer(hwnd, 1, 30, nullptr);
+            return 0;
+        case WM_TIMER:
+            if (wParam == 1) {
+                const bool lDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                const bool rDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if ((lDown && !st->prevLDown) || (rDown && !st->prevRDown)) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    RECT wrc{};
+                    GetWindowRect(hwnd, &wrc);
+                    if (!PtInRect(&wrc, pt)) {
+                        st->done = true;
+                    }
+                }
+                st->prevLDown = lDown;
+                st->prevRDown = rDown;
+            }
+            return 0;
+        case WM_CLOSE:
+            st->done = true;
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             BeginPaint(hwnd, &ps);
@@ -336,10 +363,16 @@ UINT RunWidgetGlassMenu(
     float dpi,
     POINT screenPt,
     const std::vector<WidgetMenuItem>& items) {
+    if (gActiveWidgetMenu) {
+        gActiveWidgetMenu->done = true;
+        return 0;
+    }
     WidgetMenuState st;
     st.ctx = &ctx;
     st.items = items;
     st.isDark = isDark;
+    st.prevLDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    st.prevRDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const float wDip = 176.0f;
     float y = 7.0f;
@@ -374,11 +407,14 @@ UINT RunWidgetGlassMenu(
     SetForegroundWindow(st.surface.Handle());
     PostMessageW(st.surface.Handle(), WM_PAINT, 0, 0);
 
+    gActiveWidgetMenu = &st;
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    gActiveWidgetMenu = nullptr;
+    KillTimer(st.surface.Handle(), 1);
     st.surface.Destroy();
     return st.selectedId;
 }
@@ -1293,6 +1329,10 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             }
             return 0;
         case WM_RBUTTONUP: {
+            if (gActiveWidgetMenu) {
+                gActiveWidgetMenu->done = true;
+                return 0;
+            }
             POINT pt{};
             GetCursorPos(&pt);
             ShowCardContextMenu(card, pt);
