@@ -31,6 +31,7 @@ struct MenuBarCallbacks {
     std::function<void(bool hideTaskbar)> onHideTaskbarChanged;
     std::function<void()> onReloadConfig;
     std::function<void()> onOpenSettings;
+    std::function<void()> onWeatherUpdated;
     std::function<void(POINT anchorPt)> onSelfTrayContextMenu;
     std::function<void()> onQuit;
     std::function<double()> getDisplayHz;
@@ -60,6 +61,7 @@ public:
     void SetCallbacks(MenuBarCallbacks callbacks) { callbacks_ = std::move(callbacks); }
     void SetVisibleForFullscreen(bool hiddenByFs);
     void RefreshStateAndDraw(bool force = false);
+    void OpenWeatherLocationPicker();
 
     bool RenderPreview(MenuBarPopup popup, bool forceDark, const std::wstring& pngPath);
     bool RenderWifiDialogPreview(const std::wstring& ssid, bool forceDark, const std::wstring& pngPath, const std::wstring& errorText = L"");

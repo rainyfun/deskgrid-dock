@@ -23,6 +23,7 @@
 #include "sys/system_status.h"
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
+#include "ui/desktop_widgets.h"
 #include "ui/menubar_window.h"
 #include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
@@ -281,6 +282,15 @@ int RunRenderOrganizerPreview(HINSTANCE hInstance, const std::wstring& outPath, 
     return ok ? 0 : 5;
 }
 
+int RunRenderWidgetsPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::DesktopWidgetsManager wm(ctx);
+    const bool ok = wm.RenderPreviewShowcase(hInstance, forceDark, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderSettingsPreview(
     HINSTANCE hInstance,
     const std::wstring& outPath,
@@ -334,6 +344,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderWifiDlgPreview = false;
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
+    bool renderWidgetsPreview = false;
     bool restoreDesktopAndExit = false;
     bool quitRunning = false;
     bool restoreTaskbarAndExit = false;
@@ -364,6 +375,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-organizer-preview" && i + 1 < argc) {
                 renderOrganizerPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-widgets-preview" && i + 1 < argc) {
+                renderWidgetsPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--restore-desktop") {
                 restoreDesktopAndExit = true;
@@ -459,6 +473,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (renderWidgetsPreview) {
+        const int rc = RunRenderWidgetsPreview(hInstance, previewPath, forceDark);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
     if (renderSettingsPreview) {
         const int rc = RunRenderSettingsPreview(hInstance, previewPath, forceDark, tabName);
         if (comOwned) OleUninitialize();
@@ -497,10 +517,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         dg::TaskbarShield::Instance().Hide();
     }
 
-    // 3. Initialize Dock & macOS MenuBar with synchronized theme / reload / quit callbacks.
+    // 3. Initialize Dock, macOS MenuBar, Desktop Widgets & Settings with synchronized callbacks.
     dg::DockWindow dock(ctx);
     dg::MenuBarWindow menubar(ctx);
     dg::SettingsWindow settingsWin(ctx);
+    dg::DesktopWidgetsManager widgets(ctx);
 
     dg::MenuBarCallbacks menuCbs;
     auto applyGlobalHotkeys = [&]() {
@@ -523,6 +544,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             dock.ReloadConfig(cfg);
             menubar.SetDarkTheme(dock.IsDarkTheme(), true);
             menubar.RefreshStateAndDraw(true);
+            widgets.SetDarkTheme(dock.IsDarkTheme(), true);
+            widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
+            widgets.RefreshWeather();
             settingsWin.UpdateTheme(dock.IsDarkTheme());
             settingsWin.UpdateSettingsSnapshot(cfg.settings);
         }
@@ -534,6 +558,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const bool prevBar = cfg.settings.topMenuBar;
             const bool prevLogin = cfg.settings.launchAtLogin;
             cfg.settings = nextSettings;
+            cfg.widgets.enabled = cfg.settings.desktopWidgetsEnabled;
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
             dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
             if (cfg.settings.launchAtLogin != prevLogin) {
@@ -542,6 +567,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             applyGlobalHotkeys();
             dock.ReloadConfig(cfg);
             menubar.SetDarkTheme(dock.IsDarkTheme(), true);
+            widgets.SetDarkTheme(dock.IsDarkTheme(), true);
+            widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
             settingsWin.UpdateTheme(dock.IsDarkTheme());
             if (cfg.settings.topMenuBar != prevBar) {
                 if (cfg.settings.topMenuBar) {
@@ -606,6 +633,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     dock.SetThemeChangedCallback([&](bool isDark) {
         menubar.SetDarkTheme(isDark, true);
+        widgets.SetDarkTheme(isDark, true);
         settingsWin.UpdateTheme(isDark);
     });
     dock.SetFullscreenChangedCallback([&](bool hideMenuBar) {
@@ -623,6 +651,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     menuCbs.onThemeChanged = [&](bool isDark) {
         dock.SetDarkTheme(isDark);
+        widgets.SetDarkTheme(isDark, true);
         settingsWin.UpdateTheme(isDark);
     };
     menuCbs.onHideTaskbarChanged = [&](bool hide) {
@@ -632,6 +661,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
     menuCbs.onReloadConfig = reloadAll;
     menuCbs.onOpenSettings = openSettings;
+    menuCbs.onWeatherUpdated = [&]() {
+        widgets.RefreshWeather();
+    };
     menuCbs.onSelfTrayContextMenu = [&](POINT anchorPt) {
         dock.ShowTrayContextMenu(&anchorPt);
     };
@@ -646,6 +678,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (cfg.settings.topMenuBar) {
         menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
     }
+    dg::DesktopWidgetsCallbacks widgetCbs;
+    widgetCbs.onOpenWeatherLocation = [&]() {
+        if (menubar.Handle()) {
+            menubar.OpenWeatherLocationPicker();
+        }
+    };
+    widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
     applyGlobalHotkeys();
 
     HANDLE waitTimer = CreateWaitableTimerExW(
@@ -751,8 +790,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     UnregisterHotKey(nullptr, kHotkeyOpenSettings);
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
-    // Strict shutdown order: destroy Settings -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    // Strict shutdown order: destroy Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
     settingsWin.Destroy();
+    widgets.Destroy();
     menubar.Destroy();
     dg::TaskbarShield::Instance().Restore();
     dock.Destroy();

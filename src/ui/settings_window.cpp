@@ -491,6 +491,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         EmitSettingsApplied();
                         Render(true);
                         return 0;
+                    case HitKind::SwitchDesktopWidgets:
+                        settings_.desktopWidgetsEnabled = !settings_.desktopWidgetsEnabled;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
                     case HitKind::SliderIconSize:
                     case HitKind::SliderMagnify:
                     case HitKind::SliderBottomOffset:
@@ -722,11 +727,11 @@ void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_
     rt->DrawTextW(L"显示", 2, fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 62.0f);
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
     DrawInsetCard(rt, card2);
 
     // Refresh rate readout
-    const D2D1_RECT_F r2 = card2;
+    const D2D1_RECT_F r2 = D2D1::RectF(card2.left, card2.top, card2.right, card2.top + 62.0f);
     brush_->SetColor(fg);
     rt->DrawTextW(L"刷新率策略", 5, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
     brush_->SetColor(muted);
@@ -738,6 +743,20 @@ void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_
     brush_->SetColor(blue);
     rt->DrawTextW(hzBuf, static_cast<UINT32>(wcslen(hzBuf)), fontValueRight_.Get(),
                   D2D1::RectF(r2.right - 96.0f, r2.top, r2.right - 16.0f, r2.bottom), brush_.Get());
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, r2.bottom + 0.5f), D2D1::Point2F(card2.right - 14.0f, r2.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    // Desktop widgets toggle
+    const D2D1_RECT_F r3 = D2D1::RectF(card2.left, r2.bottom, card2.right, card2.bottom);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"桌面小组件", 5, fontRowTitle_.Get(), D2D1::RectF(r3.left + 14.0f, r3.top + 11.0f, r3.left + 210.0f, r3.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* wgSub = L"贴合壁纸层的时钟、天气、监控与待办卡片（无阴影、防重叠）";
+    rt->DrawTextW(wgSub, static_cast<UINT32>(wcslen(wgSub)), fontRowSub_.Get(), D2D1::RectF(r3.left + 14.0f, r3.top + 31.0f, r3.right - 74.0f, r3.top + 51.0f), brush_.Get());
+    const D2D1_RECT_F swWg = D2D1::RectF(r3.right - 56.0f, r3.top + 19.0f, r3.right - 16.0f, r3.top + 43.0f);
+    DrawSwitch(rt, swWg, settings_.desktopWidgetsEnabled);
+    hits_.push_back({HitKind::SwitchDesktopWidgets, D2D1::RectF(swWg.left - 8.0f, swWg.top - 8.0f, swWg.right + 8.0f, swWg.bottom + 8.0f), 0});
 }
 
 void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {

@@ -47,6 +47,7 @@ struct AppSettings {
     std::string newWindowTrigger = "middle-or-shift";
     bool hoverSwitcherEnabled = true;
     bool dragReorderEnabled = true;
+    bool desktopWidgetsEnabled = true;
     nlohmann::json extra = nlohmann::json::object();
 };
 

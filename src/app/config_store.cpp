@@ -176,7 +176,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
                 "dockRevealShortcut", "settingsShortcut", "newWindowTrigger",
-                "hoverSwitcherEnabled", "dragReorderEnabled"
+                "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
             ReadField(s, "magnifyScale", cfg.settings.magnifyScale);
@@ -202,6 +202,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "newWindowTrigger", cfg.settings.newWindowTrigger);
             ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
             ReadField(s, "dragReorderEnabled", cfg.settings.dragReorderEnabled);
+            ReadField(s, "desktopWidgetsEnabled", cfg.settings.desktopWidgetsEnabled);
             cfg.settings.extra = ExtractExtra(s, known);
         }
 
@@ -281,6 +282,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"newWindowTrigger", config.settings.newWindowTrigger},
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
         {"dragReorderEnabled", config.settings.dragReorderEnabled},
+        {"desktopWidgetsEnabled", config.settings.desktopWidgetsEnabled},
     };
     MergeExtra(settingsJson, config.settings.extra);
     root["settings"] = std::move(settingsJson);

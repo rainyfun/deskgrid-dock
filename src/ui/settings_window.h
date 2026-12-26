@@ -85,6 +85,7 @@ private:
         CycleNewWindowTrigger,
         SwitchHoverSwitcher,
         SwitchDragReorder,
+        SwitchDesktopWidgets,
     };
 
     struct HitRect {

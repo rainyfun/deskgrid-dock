@@ -1210,6 +1210,9 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (!hiddenByFullscreen_) {
                 RenderFrame(true);
             }
+            if (callbacks_.onWeatherUpdated) {
+                callbacks_.onWeatherUpdated();
+            }
             return 0;
         }
         case WM_TIMER:
@@ -2448,6 +2451,24 @@ LRESULT CALLBACK CityModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 }
 
 } // namespace
+
+void MenuBarWindow::OpenWeatherLocationPicker() {
+    if (PromptWeatherLocation()) {
+        weather_ = CalendarWeather::Instance().GetCachedWeather();
+        if (weather_.locationMode != LocationMode::Unset) {
+            weather_.loading = true;
+            UpdateWindowBounds();
+            RenderFrame(true);
+            CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, true);
+        } else {
+            UpdateWindowBounds();
+            RenderFrame(true);
+        }
+        if (callbacks_.onWeatherUpdated) {
+            callbacks_.onWeatherUpdated();
+        }
+    }
+}
 
 bool MenuBarWindow::PromptWeatherLocation() {
     modalOpen_ = true;
