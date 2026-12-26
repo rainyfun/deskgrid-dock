@@ -95,6 +95,7 @@ public:
     void ToggleOrganizerPopup();
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
+    const std::vector<std::string>& LeftToolOrder() const { return config_.settings.leftToolOrder; }
     const LayeredSurface& Surface() const { return surface_; }
 
 private:
@@ -168,6 +169,7 @@ private:
     int appStartIndex_ = 3; // first user app slot (after Spotlight, Organizer, Settings)
     int appEndIndex_ = 3;   // one past last user app slot (equals Recycle Bin index)
     std::vector<int> DividerIndices() const;
+    bool IsLeftToolSlot(int slotIdx) const { return slotIdx >= 0 && slotIdx < appStartIndex_; }
     bool IsUserAppSlot(int slotIdx) const { return slotIdx >= appStartIndex_ && slotIdx < appEndIndex_; }
     int UserAppIndex(int slotIdx) const { return slotIdx - appStartIndex_; }
     static bool IsSystemSlot(const SlotState& s) { return s.isSpotlight || s.isOrganizer || s.isSettings || s.isTrash; }

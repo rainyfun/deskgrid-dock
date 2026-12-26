@@ -2052,27 +2052,42 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
     preferredMaxScale_ = std::clamp(config.settings.magnifyScale, 1.0, 2.2);
     dockBottomOffset_ = std::clamp(static_cast<double>(config.settings.dockBottomOffset), 0.0, 96.0);
 
-    // Zone 1 (Left fixed utility zone): 搜索 · 收纳箱 · 设置
-    SlotState spotlightSlot;
-    spotlightSlot.id = "__spotlight__";
-    spotlightSlot.displayName = L"搜索";
-    spotlightSlot.isSpotlight = true;
-    spotlightSlot.target.id = "__spotlight__";
-    slots_.push_back(std::move(spotlightSlot));
+    // Zone 1 (Left customizable utility zone): user-orderable [搜索 · 收纳箱 · 设置]
+    std::vector<std::string> cleanOrder;
+    const std::string validTools[3] = {"spotlight", "organizer", "settings"};
+    for (const auto& t : config.settings.leftToolOrder) {
+        if ((t == validTools[0] || t == validTools[1] || t == validTools[2]) &&
+            std::find(cleanOrder.begin(), cleanOrder.end(), t) == cleanOrder.end()) {
+            cleanOrder.push_back(t);
+        }
+    }
+    for (const auto& t : validTools) {
+        if (std::find(cleanOrder.begin(), cleanOrder.end(), t) == cleanOrder.end()) {
+            cleanOrder.push_back(t);
+        }
+    }
+    config_.settings.leftToolOrder = cleanOrder;
 
-    SlotState organizerSlot;
-    organizerSlot.id = "__organizer__";
-    organizerSlot.displayName = L"收纳箱";
-    organizerSlot.isOrganizer = true;
-    organizerSlot.target.id = "__organizer__";
-    slots_.push_back(std::move(organizerSlot));
-
-    SlotState settingsSlot;
-    settingsSlot.id = "__settings__";
-    settingsSlot.displayName = L"设置";
-    settingsSlot.isSettings = true;
-    settingsSlot.target.id = "__settings__";
-    slots_.push_back(std::move(settingsSlot));
+    for (const auto& key : cleanOrder) {
+        SlotState ts;
+        if (key == "spotlight") {
+            ts.id = "__spotlight__";
+            ts.displayName = L"搜索";
+            ts.isSpotlight = true;
+            ts.target.id = "__spotlight__";
+        } else if (key == "organizer") {
+            ts.id = "__organizer__";
+            ts.displayName = L"收纳箱";
+            ts.isOrganizer = true;
+            ts.target.id = "__organizer__";
+        } else {
+            ts.id = "__settings__";
+            ts.displayName = L"设置";
+            ts.isSettings = true;
+            ts.target.id = "__settings__";
+        }
+        slots_.push_back(std::move(ts));
+    }
 
     // Zone 2 (Middle user-managed applications)
     appStartIndex_ = static_cast<int>(slots_.size());
@@ -3268,7 +3283,7 @@ void DockWindow::OnMouseMove(int px, int py) {
     const double curDipX = static_cast<double>(px) / scale;
     const double curDipY = static_cast<double>(py) / scale;
 
-    if (config_.settings.dragReorderEnabled && IsUserAppSlot(pressSlotIndex_)) {
+    if (config_.settings.dragReorderEnabled && (IsUserAppSlot(pressSlotIndex_) || IsLeftToolSlot(pressSlotIndex_))) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             HideWindowSwitcher();
             draggingSlot_ = true;
@@ -3284,7 +3299,7 @@ void DockWindow::OnMouseMove(int px, int py) {
             const double winDipH = static_cast<double>(surface_.Height()) / scale;
             const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
             const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
-            const bool canRestoreOut = (dragSlotIndex_ >= 0 &&
+            const bool canRestoreOut = (IsUserAppSlot(dragSlotIndex_) &&
                                         dragSlotIndex_ < static_cast<int>(slots_.size()) &&
                                         slots_[static_cast<size_t>(dragSlotIndex_)].id != "explorer");
             const bool wantRestore = (canRestoreOut && curDipY < shelfTop - 44.0);
@@ -3341,7 +3356,10 @@ void DockWindow::OnMouseMove(int px, int py) {
                 }
             }
         }
-        if (draggingSlot_ && (appEndIndex_ - appStartIndex_) > 1) {
+        const bool draggingLeft = IsLeftToolSlot(dragSlotIndex_);
+        const int zoneStart = draggingLeft ? 0 : appStartIndex_;
+        const int zoneEnd = draggingLeft ? appStartIndex_ : appEndIndex_;
+        if (draggingSlot_ && (zoneEnd - zoneStart) > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const double centerX = winDipW * 0.5;
             const auto divs = DividerIndices();
@@ -3355,12 +3373,12 @@ void DockWindow::OnMouseMove(int px, int py) {
                 maxOuterSpan_);
             const auto restCenters = magnify::CentersFromSizes(restSizes, centerX, divs);
 
-            const double minX = restCenters[static_cast<size_t>(appStartIndex_)] - 12.0;
-            const double maxX = restCenters[static_cast<size_t>(appEndIndex_ - 1)] + 12.0;
+            const double minX = restCenters[static_cast<size_t>(zoneStart)] - 12.0;
+            const double maxX = restCenters[static_cast<size_t>(zoneEnd - 1)] + 12.0;
             dragCursorDipX_ = std::clamp(curDipX - grabOffsetDipX_, minX, maxX);
 
             int targetIdx = magnify::NearestIndex(restSizes, dragCursorDipX_, centerX, divs);
-            targetIdx = std::clamp(targetIdx, appStartIndex_, appEndIndex_ - 1);
+            targetIdx = std::clamp(targetIdx, zoneStart, zoneEnd - 1);
             if (targetIdx != dragSlotIndex_) {
                 const int from = dragSlotIndex_;
                 const int to = targetIdx;
@@ -3379,8 +3397,16 @@ void DockWindow::OnMouseMove(int px, int py) {
                     oldVisualX[static_cast<size_t>(k - lo)] = restCenters[static_cast<size_t>(k)] + slots_[static_cast<size_t>(k)].visualOffsetX;
                 }
                 moveElem(slots_, from, to);
-                moveElem(items_, UserAppIndex(from), UserAppIndex(to));
-                moveElem(config_.items, UserAppIndex(from), UserAppIndex(to));
+                if (draggingLeft) {
+                    if (from >= 0 && to >= 0 &&
+                        from < static_cast<int>(config_.settings.leftToolOrder.size()) &&
+                        to < static_cast<int>(config_.settings.leftToolOrder.size())) {
+                        moveElem(config_.settings.leftToolOrder, from, to);
+                    }
+                } else {
+                    moveElem(items_, UserAppIndex(from), UserAppIndex(to));
+                    moveElem(config_.items, UserAppIndex(from), UserAppIndex(to));
+                }
 
                 // Map each displaced neighbor back to its pre-move visual position.
                 for (int k = lo; k <= hi; ++k) {
@@ -3613,7 +3639,7 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
         dragSlotIndex_ = -1;
         dragOrderChanged_ = false;
 
-        if (config_.settings.dragReorderEnabled && IsUserAppSlot(idx)) {
+        if (config_.settings.dragReorderEnabled && (IsUserAppSlot(idx) || IsLeftToolSlot(idx))) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const auto divs = DividerIndices();
             std::vector<double> curSizes;

@@ -594,11 +594,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
 
     auto openSettings = [&]() {
+        if (settingsWin.IsVisible()) {
+            settingsWin.Hide();
+            return;
+        }
+        cfg.settings.leftToolOrder = dock.LeftToolOrder();
         dg::SettingsCallbacks sc;
         sc.onSettingsApplied = [&](const dg::AppSettings& nextSettings) {
             const bool prevBar = cfg.settings.topMenuBar;
             const bool prevLogin = cfg.settings.launchAtLogin;
             cfg.settings = nextSettings;
+            cfg.settings.leftToolOrder = dock.LeftToolOrder();
             cfg.widgets.enabled = cfg.settings.desktopWidgetsEnabled;
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
             dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);

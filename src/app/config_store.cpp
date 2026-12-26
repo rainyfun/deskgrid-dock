@@ -175,7 +175,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
-                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "newWindowTrigger",
+                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "leftToolOrder", "newWindowTrigger",
                 "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
@@ -200,6 +200,24 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "dockRevealShortcut", cfg.settings.dockRevealShortcut);
             ReadField(s, "settingsShortcut", cfg.settings.settingsShortcut);
             ReadField(s, "spotlightShortcut", cfg.settings.spotlightShortcut);
+            if (s.contains("leftToolOrder") && s["leftToolOrder"].is_array()) {
+                std::vector<std::string> clean;
+                const std::string valid[3] = {"spotlight", "organizer", "settings"};
+                for (const auto& el : s["leftToolOrder"]) {
+                    if (!el.is_string()) continue;
+                    const std::string v = el.get<std::string>();
+                    const bool isOk = (v == valid[0] || v == valid[1] || v == valid[2]);
+                    if (isOk && std::find(clean.begin(), clean.end(), v) == clean.end()) {
+                        clean.push_back(v);
+                    }
+                }
+                for (const auto& v : valid) {
+                    if (std::find(clean.begin(), clean.end(), v) == clean.end()) {
+                        clean.push_back(v);
+                    }
+                }
+                cfg.settings.leftToolOrder = std::move(clean);
+            }
             ReadField(s, "newWindowTrigger", cfg.settings.newWindowTrigger);
             ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
             ReadField(s, "dragReorderEnabled", cfg.settings.dragReorderEnabled);
@@ -281,6 +299,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"dockRevealShortcut", config.settings.dockRevealShortcut},
         {"settingsShortcut", config.settings.settingsShortcut},
         {"spotlightShortcut", config.settings.spotlightShortcut},
+        {"leftToolOrder", config.settings.leftToolOrder},
         {"newWindowTrigger", config.settings.newWindowTrigger},
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
         {"dragReorderEnabled", config.settings.dragReorderEnabled},

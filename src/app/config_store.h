@@ -45,6 +45,7 @@ struct AppSettings {
     std::string dockRevealShortcut = "Alt+D";
     std::string settingsShortcut = "Alt+,";
     std::string spotlightShortcut = "Alt+Space";
+    std::vector<std::string> leftToolOrder = {"spotlight", "organizer", "settings"};
     std::string newWindowTrigger = "middle-or-shift";
     bool hoverSwitcherEnabled = true;
     bool dragReorderEnabled = true;
