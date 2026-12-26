@@ -777,6 +777,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         };
         spotlightWin.ShowOrToggle(hInstance, dock.IsDarkTheme(), cfg.settings.spotlightShortcut, std::move(spCbs));
     };
+    dock.SetOpenSpotlightCallback(openSpotlight);
 
     HANDLE waitTimer = CreateWaitableTimerExW(
         nullptr,

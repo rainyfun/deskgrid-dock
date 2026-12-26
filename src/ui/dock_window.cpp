@@ -1879,8 +1879,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
 
     // Snap initial sizes straight to resting layout (zero jump on first frame).
     const double centerX = (static_cast<double>(surface_.Width()) / surface_.Scale()) * 0.5;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     const auto restSizes = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
         std::nullopt,
@@ -2032,6 +2031,18 @@ void DockWindow::ReleaseResources() {
     trashStops_.Reset();
 }
 
+std::vector<int> DockWindow::DividerIndices() const {
+    std::vector<int> divs;
+    const int n = static_cast<int>(slots_.size());
+    if (appStartIndex_ > 0 && appStartIndex_ < n) {
+        divs.push_back(appStartIndex_);
+    }
+    if (appEndIndex_ > appStartIndex_ && appEndIndex_ < n) {
+        divs.push_back(appEndIndex_);
+    }
+    return divs;
+}
+
 void DockWindow::ApplyConfig(const AppConfig& config) {
     slots_.clear();
     items_.clear();
@@ -2041,6 +2052,30 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
     preferredMaxScale_ = std::clamp(config.settings.magnifyScale, 1.0, 2.2);
     dockBottomOffset_ = std::clamp(static_cast<double>(config.settings.dockBottomOffset), 0.0, 96.0);
 
+    // Zone 1 (Left fixed utility zone): 搜索 · 收纳箱 · 设置
+    SlotState spotlightSlot;
+    spotlightSlot.id = "__spotlight__";
+    spotlightSlot.displayName = L"搜索";
+    spotlightSlot.isSpotlight = true;
+    spotlightSlot.target.id = "__spotlight__";
+    slots_.push_back(std::move(spotlightSlot));
+
+    SlotState organizerSlot;
+    organizerSlot.id = "__organizer__";
+    organizerSlot.displayName = L"收纳箱";
+    organizerSlot.isOrganizer = true;
+    organizerSlot.target.id = "__organizer__";
+    slots_.push_back(std::move(organizerSlot));
+
+    SlotState settingsSlot;
+    settingsSlot.id = "__settings__";
+    settingsSlot.displayName = L"设置";
+    settingsSlot.isSettings = true;
+    settingsSlot.target.id = "__settings__";
+    slots_.push_back(std::move(settingsSlot));
+
+    // Zone 2 (Middle user-managed applications)
+    appStartIndex_ = static_cast<int>(slots_.size());
     for (const auto& it : config.items) {
         SlotState slot;
         slot.id = it.id;
@@ -2060,23 +2095,9 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         items_.push_back(slot.target);
         slots_.push_back(std::move(slot));
     }
+    appEndIndex_ = static_cast<int>(slots_.size());
 
-    dividerBeforeIndex_ = static_cast<int>(slots_.size());
-
-    SlotState organizerSlot;
-    organizerSlot.id = "__organizer__";
-    organizerSlot.displayName = L"收纳箱";
-    organizerSlot.isOrganizer = true;
-    organizerSlot.target.id = "__organizer__";
-    slots_.push_back(std::move(organizerSlot));
-
-    SlotState settingsSlot;
-    settingsSlot.id = "__settings__";
-    settingsSlot.displayName = L"设置";
-    settingsSlot.isSettings = true;
-    settingsSlot.target.id = "__settings__";
-    slots_.push_back(std::move(settingsSlot));
-
+    // Zone 3 (Right): 回收站
     SlotState trash;
     trash.id = "__trash__";
     trash.displayName = L"回收站";
@@ -2116,8 +2137,7 @@ void DockWindow::RecomputeWindowBounds() {
     const double monDipH = static_cast<double>(mi.rcMonitor.bottom - mi.rcMonitor.top) / scale;
     maxOuterSpan_ = monDipW * magnify::DOCK_MAX_SPAN_RATIO;
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
 
     const auto fitted = magnify::FitDockMetrics(
         static_cast<int>(slots_.size()),
@@ -2174,7 +2194,7 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
-        if (slot.isTrash || slot.isSettings || slot.isOrganizer) continue; // vector-rendered macOS icons
+        if (IsSystemSlot(slot)) continue; // vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
@@ -2196,8 +2216,7 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
     hoveredIndex_ = -1;
 
     const double centerX = (static_cast<double>(surface_.Width()) / surface_.Scale()) * 0.5;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     const auto restSizes = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
         std::nullopt,
@@ -2284,8 +2303,7 @@ DockDropZone DockWindow::ClassifyDropZone(POINT screenPt, int* outInsertIdx) con
     const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
     const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> curSizes;
     curSizes.reserve(slots_.size());
     for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -2293,17 +2311,17 @@ DockDropZone DockWindow::ClassifyDropZone(POINT screenPt, int* outInsertIdx) con
 
     auto computeInsertIdx = [&]() -> int {
         int idx = 0;
-        for (int i = 0; i < dividerBeforeIndex_ && i < static_cast<int>(centers.size()); ++i) {
-            if (dipX >= centers[static_cast<size_t>(i)]) idx = i + 1;
+        for (int i = appStartIndex_; i < appEndIndex_ && i < static_cast<int>(centers.size()); ++i) {
+            if (dipX >= centers[static_cast<size_t>(i)]) ++idx;
         }
-        return std::clamp(idx, 0, (std::max)(0, dividerBeforeIndex_));
+        return std::clamp(idx, 0, (std::max)(0, appEndIndex_ - appStartIndex_));
     };
 
     const int idx = HitTestSlot(dipX, dipY);
     if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
         if (slots_[static_cast<size_t>(idx)].isTrash) return DockDropZone::Trash;
         if (slots_[static_cast<size_t>(idx)].isOrganizer) return DockDropZone::Organizer;
-        if (!slots_[static_cast<size_t>(idx)].isSettings) {
+        if (!slots_[static_cast<size_t>(idx)].isSettings && !slots_[static_cast<size_t>(idx)].isSpotlight) {
             if (outInsertIdx) *outInsertIdx = computeInsertIdx();
             return DockDropZone::AppZone;
         }
@@ -2419,8 +2437,7 @@ void DockWindow::ToggleOrganizerPopup() {
     POINT anchor{(shelf.left + shelf.right) / 2, shelf.top};
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const double winDipW = static_cast<double>(surface_.Width()) / scale;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> curSizes;
     curSizes.reserve(slots_.size());
     for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -2533,10 +2550,10 @@ void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& path
 
 void DockWindow::SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex) {
     runningMap_.clear();
-    if (activeIndex >= 0 && activeIndex < static_cast<int>(slots_.size()) && !slots_[activeIndex].isTrash) {
+    if (activeIndex >= 0 && activeIndex < static_cast<int>(slots_.size()) && !IsSystemSlot(slots_[activeIndex])) {
         runningMap_[slots_[activeIndex].id] = RunningEntry{RunningStatus::Running, nullptr, true};
     }
-    if (minimizedIndex >= 0 && minimizedIndex < static_cast<int>(slots_.size()) && !slots_[minimizedIndex].isTrash) {
+    if (minimizedIndex >= 0 && minimizedIndex < static_cast<int>(slots_.size()) && !IsSystemSlot(slots_[minimizedIndex])) {
         runningMap_[slots_[minimizedIndex].id] = RunningEntry{RunningStatus::Minimized, nullptr, false};
     }
 }
@@ -2544,8 +2561,7 @@ void DockWindow::SetPreviewRunningStatesForRender(int activeIndex, int minimized
 bool DockWindow::RenderWithHoverIndex(int hoverSlotIndex, bool updateWindow) {
     const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
     const double centerX = winDipW * 0.5;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
 
     if (hoverSlotIndex >= 0 && hoverSlotIndex < static_cast<int>(slots_.size())) {
         const auto rest = magnify::LayoutSizes(
@@ -2591,8 +2607,7 @@ bool DockWindow::IsCursorInActiveDockRect(double& outDipX, double& outDipY) cons
     const double winDipW = static_cast<double>(surface_.Width()) / scale;
     const double winDipH = static_cast<double>(surface_.Height()) / scale;
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> curSizes;
     curSizes.reserve(slots_.size());
     for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -2612,8 +2627,7 @@ bool DockWindow::IsCursorInActiveDockRect(double& outDipX, double& outDipY) cons
 void DockWindow::UpdateTargetsAndStartAnim() {
     const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
     const double centerX = winDipW * 0.5;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
 
     const auto targets = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
@@ -2762,8 +2776,7 @@ void DockWindow::StepFrame(double dtSeconds) {
 
     const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
     const double centerX = winDipW * 0.5;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
 
     auto targets = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
@@ -2940,8 +2953,7 @@ RECT DockWindow::ComputeDockShelfScreenRect() const {
     const double winDipW = static_cast<double>(surface_.Width()) / scale;
     const double winDipH = static_cast<double>(surface_.Height()) / scale;
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     const auto restSizes = magnify::LayoutSizes(
         static_cast<int>(slots_.size()),
         std::nullopt,
@@ -3236,8 +3248,7 @@ int DockWindow::HitTestSlot(double dipX, double dipY) const {
         return -1;
     }
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> curSizes;
     curSizes.reserve(slots_.size());
     for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -3257,7 +3268,7 @@ void DockWindow::OnMouseMove(int px, int py) {
     const double curDipX = static_cast<double>(px) / scale;
     const double curDipY = static_cast<double>(py) / scale;
 
-    if (config_.settings.dragReorderEnabled && pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
+    if (config_.settings.dragReorderEnabled && IsUserAppSlot(pressSlotIndex_)) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             HideWindowSwitcher();
             draggingSlot_ = true;
@@ -3309,8 +3320,9 @@ void DockWindow::OnMouseMove(int px, int py) {
                             std::filesystem::remove_all(dragFile, ec);
                         }
                         DesktopOrganizer::Instance().RemoveEntryByArchivedPath(itemPath);
-                        if (dragIdx >= 0 && dragIdx < static_cast<int>(config_.items.size())) {
-                            config_.items.erase(config_.items.begin() + dragIdx);
+                        const int appIdx = UserAppIndex(dragIdx);
+                        if (appIdx >= 0 && appIdx < static_cast<int>(config_.items.size())) {
+                            config_.items.erase(config_.items.begin() + appIdx);
                             SaveNativeConfig();
                             ReloadConfig(config_);
                         }
@@ -3329,11 +3341,10 @@ void DockWindow::OnMouseMove(int px, int py) {
                 }
             }
         }
-        if (draggingSlot_ && dividerBeforeIndex_ > 1) {
+        if (draggingSlot_ && (appEndIndex_ - appStartIndex_) > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const double centerX = winDipW * 0.5;
-            std::vector<int> divs;
-            if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+            const auto divs = DividerIndices();
             const auto restSizes = magnify::LayoutSizes(
                 static_cast<int>(slots_.size()),
                 std::nullopt,
@@ -3344,12 +3355,12 @@ void DockWindow::OnMouseMove(int px, int py) {
                 maxOuterSpan_);
             const auto restCenters = magnify::CentersFromSizes(restSizes, centerX, divs);
 
-            const double minX = restCenters[0] - 12.0;
-            const double maxX = restCenters[static_cast<size_t>(dividerBeforeIndex_ - 1)] + 12.0;
+            const double minX = restCenters[static_cast<size_t>(appStartIndex_)] - 12.0;
+            const double maxX = restCenters[static_cast<size_t>(appEndIndex_ - 1)] + 12.0;
             dragCursorDipX_ = std::clamp(curDipX - grabOffsetDipX_, minX, maxX);
 
             int targetIdx = magnify::NearestIndex(restSizes, dragCursorDipX_, centerX, divs);
-            targetIdx = std::clamp(targetIdx, 0, dividerBeforeIndex_ - 1);
+            targetIdx = std::clamp(targetIdx, appStartIndex_, appEndIndex_ - 1);
             if (targetIdx != dragSlotIndex_) {
                 const int from = dragSlotIndex_;
                 const int to = targetIdx;
@@ -3368,8 +3379,8 @@ void DockWindow::OnMouseMove(int px, int py) {
                     oldVisualX[static_cast<size_t>(k - lo)] = restCenters[static_cast<size_t>(k)] + slots_[static_cast<size_t>(k)].visualOffsetX;
                 }
                 moveElem(slots_, from, to);
-                moveElem(items_, from, to);
-                moveElem(config_.items, from, to);
+                moveElem(items_, UserAppIndex(from), UserAppIndex(to));
+                moveElem(config_.items, UserAppIndex(from), UserAppIndex(to));
 
                 // Map each displaced neighbor back to its pre-move visual position.
                 for (int k = lo; k <= hi; ++k) {
@@ -3460,7 +3471,7 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     }
 
     const auto& slot = slots_[static_cast<size_t>(hoveredIndex_)];
-    if (slot.isTrash || slot.isSettings || slot.isOrganizer) {
+    if (IsSystemSlot(slot)) {
         HideWindowSwitcher();
         return;
     }
@@ -3511,8 +3522,7 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const double winDipW = static_cast<double>(surface_.Width()) / scale;
     const double winDipH = static_cast<double>(surface_.Height()) / scale;
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> sizes;
     sizes.reserve(slots_.size());
     for (const auto& s : slots_) sizes.push_back(s.currentSize);
@@ -3582,7 +3592,7 @@ void DockWindow::OnMiddleButtonUp(int px, int py) {
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
     auto& slot = slots_[static_cast<size_t>(idx)];
-    if (slot.isTrash || slot.isSettings || slot.isOrganizer) return;
+    if (IsSystemSlot(slot)) return;
     const std::string& trigger = config_.settings.newWindowTrigger;
     if (trigger != "middle-or-shift" && trigger != "middle") return;
     slot.bounceVel = -7.5;
@@ -3603,14 +3613,9 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
         dragSlotIndex_ = -1;
         dragOrderChanged_ = false;
 
-        if (config_.settings.dragReorderEnabled &&
-            idx < dividerBeforeIndex_ &&
-            !slots_[static_cast<size_t>(idx)].isTrash &&
-            !slots_[static_cast<size_t>(idx)].isSettings &&
-            !slots_[static_cast<size_t>(idx)].isOrganizer) {
+        if (config_.settings.dragReorderEnabled && IsUserAppSlot(idx)) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
-            std::vector<int> divs;
-            if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+            const auto divs = DividerIndices();
             std::vector<double> curSizes;
             curSizes.reserve(slots_.size());
             for (const auto& s : slots_) curSizes.push_back(s.currentSize);
@@ -3647,15 +3652,15 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         ReleaseCapture();
     }
 
-    if (wasDragging && wasDragOut && finalDragIdx >= 0 && finalDragIdx < dividerBeforeIndex_ &&
-        finalDragIdx < static_cast<int>(config_.items.size())) {
+    if (wasDragging && wasDragOut && IsUserAppSlot(finalDragIdx) &&
+        UserAppIndex(finalDragIdx) < static_cast<int>(config_.items.size())) {
         POINT dropScreenPt{};
         GetCursorPos(&dropScreenPt);
         const std::wstring itemPath = slots_[static_cast<size_t>(finalDragIdx)].target.launchPath;
         const std::wstring itemName = slots_[static_cast<size_t>(finalDragIdx)].displayName;
         const std::string itemId = slots_[static_cast<size_t>(finalDragIdx)].id;
         if (itemId != "explorer") {
-            config_.items.erase(config_.items.begin() + finalDragIdx);
+            config_.items.erase(config_.items.begin() + UserAppIndex(finalDragIdx));
             SaveNativeConfig();
             DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
             ReloadConfig(config_);
@@ -3669,8 +3674,7 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     if (wasDragging) {
         const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
         const double winDipW = static_cast<double>(surface_.Width()) / scale;
-        std::vector<int> divs;
-        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+        const auto divs = DividerIndices();
         const auto restSizes = magnify::LayoutSizes(
             static_cast<int>(slots_.size()),
             std::nullopt,
@@ -3711,6 +3715,11 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     slot.bounceVel = -7.5;
     animRunning_ = true;
     forceRedraw_ = true;
+
+    if (slot.isSpotlight) {
+        if (onOpenSpotlight_) onOpenSpotlight_();
+        return;
+    }
 
     if (slot.isOrganizer) {
         ToggleOrganizerPopup();
@@ -3805,7 +3814,9 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         return;
     }
 
-    if (slots_[static_cast<size_t>(idx)].isOrganizer || slots_[static_cast<size_t>(idx)].isSettings) {
+    if (slots_[static_cast<size_t>(idx)].isSpotlight ||
+        slots_[static_cast<size_t>(idx)].isOrganizer ||
+        slots_[static_cast<size_t>(idx)].isSettings) {
         pressSlotIndex_ = -1;
         return;
     }
@@ -3850,16 +3861,18 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         if (ShowDockRenameModal(ctx_, hInstance_, isDark_, slotName, newName)) {
             while (!newName.empty() && newName.front() == L' ') newName.erase(newName.begin());
             while (!newName.empty() && newName.back() == L' ') newName.pop_back();
-            if (!newName.empty() && idx < dividerBeforeIndex_ && static_cast<size_t>(idx) < config_.items.size()) {
+            const int appIdx = UserAppIndex(idx);
+            if (!newName.empty() && IsUserAppSlot(idx) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
                 slots_[static_cast<size_t>(idx)].displayName = newName;
-                config_.items[static_cast<size_t>(idx)].name = AppLauncher::WideToUtf8(newName);
+                config_.items[static_cast<size_t>(appIdx)].name = AppLauncher::WideToUtf8(newName);
                 SaveNativeConfig();
                 RenderFrame(true);
             }
         }
     } else if (act == kDockActRemove) {
-        if (!isExplorer && idx < dividerBeforeIndex_ && static_cast<size_t>(idx) < config_.items.size()) {
-            config_.items.erase(config_.items.begin() + idx);
+        const int appIdx = UserAppIndex(idx);
+        if (!isExplorer && IsUserAppSlot(idx) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
+            config_.items.erase(config_.items.begin() + appIdx);
             SaveNativeConfig();
             ReloadConfig(config_);
             GetCursorPos(&hoverSuppressCursorPt_);
@@ -4372,8 +4385,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     const float winH = static_cast<float>(surface_.Height()) / surface_.Scale();
     rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    std::vector<int> divs;
-    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    const auto divs = DividerIndices();
     std::vector<double> sizes;
     sizes.reserve(slots_.size());
     for (const auto& s : slots_) sizes.push_back(s.currentSize);
@@ -4382,23 +4394,20 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     auto centers = magnify::CentersFromSizes(sizes, static_cast<double>(winW) * 0.5, divs);
 
     // Live neighbor parting + insertion gap when dragging an external file over the Dock AppZone.
-    const bool showInsertGap = (dockZoneDragHover_ && externalDragInsertIdx_ >= 0 && externalDragInsertIdx_ <= dividerBeforeIndex_);
+    const int appCount = (std::max)(0, appEndIndex_ - appStartIndex_);
+    const bool showInsertGap = (dockZoneDragHover_ && externalDragInsertIdx_ >= 0 && externalDragInsertIdx_ <= appCount);
     const float insertGapW = showInsertGap ? static_cast<float>(fittedBaseSize_ * 0.88) : 0.0f;
     float insertGapCenterX = 0.0f;
     if (showInsertGap) {
+        const int absIns = appStartIndex_ + externalDragInsertIdx_;
         const double halfGap = static_cast<double>(insertGapW) * 0.5;
         for (size_t i = 0; i < centers.size(); ++i) {
-            if (static_cast<int>(i) < externalDragInsertIdx_) centers[i] -= halfGap;
+            if (static_cast<int>(i) < absIns) centers[i] -= halfGap;
             else centers[i] += halfGap;
         }
-        if (externalDragInsertIdx_ == 0 && !centers.empty()) {
-            insertGapCenterX = static_cast<float>(centers[0] - sizes[0] * 0.5 - halfGap * 0.72);
-        } else if (externalDragInsertIdx_ >= dividerBeforeIndex_ && dividerBeforeIndex_ > 0) {
-            const size_t prev = static_cast<size_t>(dividerBeforeIndex_ - 1);
-            insertGapCenterX = static_cast<float>(centers[prev] + sizes[prev] * 0.5 + halfGap * 0.72);
-        } else if (externalDragInsertIdx_ > 0 && externalDragInsertIdx_ < static_cast<int>(centers.size())) {
-            const size_t prev = static_cast<size_t>(externalDragInsertIdx_ - 1);
-            const size_t next = static_cast<size_t>(externalDragInsertIdx_);
+        if (absIns > 0 && absIns < static_cast<int>(centers.size())) {
+            const size_t prev = static_cast<size_t>(absIns - 1);
+            const size_t next = static_cast<size_t>(absIns);
             insertGapCenterX = static_cast<float>((centers[prev] + sizes[prev] * 0.5 + centers[next] - sizes[next] * 0.5) * 0.5);
         }
     }
@@ -4436,9 +4445,10 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 2.0f, 2.0f), solidBrush_.Get());
     }
 
-    // Draw subtle vertical divider before Recycle Bin.
-    if (dividerBeforeIndex_ > 0 && dividerBeforeIndex_ < static_cast<int>(slots_.size())) {
-        const size_t idx = static_cast<size_t>(dividerBeforeIndex_);
+    // Draw subtle vertical dividers separating [搜索 收纳 设置] | [应用...] | [回收站].
+    for (int divIdx : divs) {
+        if (divIdx <= 0 || divIdx >= static_cast<int>(slots_.size())) continue;
+        const size_t idx = static_cast<size_t>(divIdx);
         const double divX = (centers[idx - 1] + sizes[idx - 1] * 0.5 +
                              centers[idx] - sizes[idx] * 0.5) * 0.5;
         solidBrush_->SetColor(isDark_
@@ -4609,6 +4619,51 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                                     solidBrush_.Get(), 2.8f * (1.0f - r * 0.55f));
                 }
             }
+        } else if (s.isSpotlight) {
+            // macOS-style vibrant indigo-to-blue Spotlight search squircle icon
+            const float pad = sz * 0.04f;
+            const D2D1_RECT_F sq = D2D1::RectF(
+                iconRect.left + pad, iconRect.top + pad,
+                iconRect.right - pad, iconRect.bottom - pad);
+            const float rad = (sq.right - sq.left) * 0.225f;
+            const float scx = (sq.left + sq.right) * 0.5f;
+            const float scy = (sq.top + sq.bottom) * 0.5f;
+            const float bodySz = sq.right - sq.left;
+
+            solidBrush_->SetColor(ColorFromRgba(0, 0, 0, isDark_ ? 0.28f : 0.14f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left, sq.top + 1.6f, sq.right, sq.bottom + 1.8f), rad, rad),
+                solidBrush_.Get());
+
+            D2D1_GRADIENT_STOP spStops[2] = {
+                {0.0f, ColorFromRgba(99, 102, 241, 1.0f)},
+                {1.0f, ColorFromRgba(37, 99, 235, 1.0f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> spSc;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(spStops, 2, &spSc)) && spSc) {
+                ComPtr<ID2D1LinearGradientBrush> spGb;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(sq.left, sq.top), D2D1::Point2F(sq.right, sq.bottom)),
+                        spSc.Get(), &spGb)) && spGb) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(sq, rad, rad), spGb.Get());
+                }
+            }
+            solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.34f));
+            rt->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left + 0.8f, sq.top + 0.8f, sq.right - 0.8f, sq.bottom - 0.8f),
+                                  rad - 0.8f, rad - 0.8f),
+                solidBrush_.Get(), 1.0f);
+
+            const float rGlass = bodySz * 0.19f;
+            const float stroke = (std::max)(2.0f, bodySz * 0.068f);
+            const float gcx = scx - bodySz * 0.045f;
+            const float gcy = scy - bodySz * 0.045f;
+            solidBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f));
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(gcx, gcy), rGlass, rGlass), solidBrush_.Get(), stroke);
+            rt->DrawLine(
+                D2D1::Point2F(gcx + rGlass * 0.72f, gcy + rGlass * 0.72f),
+                D2D1::Point2F(scx + bodySz * 0.24f, scy + bodySz * 0.24f),
+                solidBrush_.Get(), stroke);
         } else if (s.isOrganizer) {
             // Exact v1 HubLauncherGlyph: macOS stacked-tray-box gradient icon (#38bdf8 -> #2563eb -> #4f46e5)
             const float pad = sz * 0.04f;
@@ -4764,7 +4819,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         }
 
         // Running / foreground / minimized indicator dot.
-        if (!s.isTrash && !s.isSettings && !s.isOrganizer && !isDraggedTop) {
+        if (!IsSystemSlot(s) && !isDraggedTop) {
             auto it = runningMap_.find(s.id);
             if (it != runningMap_.end()) {
                 const float dotY = shelfBottom - 6.0f;

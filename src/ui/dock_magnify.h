@@ -12,7 +12,7 @@ inline constexpr double GAP = 6.0;
 inline constexpr double PADDING = 12.0;
 inline constexpr double DIVIDER_EXTRA = 15.0;
 inline constexpr double DOCK_BORDER_TOTAL = 2.0;
-inline constexpr double DOCK_MAX_SPAN_RATIO = 0.70;
+inline constexpr double DOCK_MAX_SPAN_RATIO = 0.68;
 inline constexpr double DEFAULT_RADIUS = 120.0;
 
 struct FittedMetrics {

@@ -57,6 +57,7 @@ public:
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
     void SetOpenSettingsCallback(std::function<void()> cb) { onOpenSettings_ = std::move(cb); }
+    void SetOpenSpotlightCallback(std::function<void()> cb) { onOpenSpotlight_ = std::move(cb); }
     void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
     void SetDisplayEnvironmentChangedCallback(std::function<void()> cb) { onDisplayEnvironmentChanged_ = std::move(cb); }
     void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
@@ -101,6 +102,7 @@ private:
         std::string id;
         std::wstring displayName;
         DockItemTarget target;
+        bool isSpotlight = false;
         bool isOrganizer = false;
         bool isSettings = false;
         bool isTrash = false;
@@ -163,7 +165,12 @@ private:
     std::vector<DockItemTarget> items_;
     std::unordered_map<std::string, RunningEntry> runningMap_;
 
-    int dividerBeforeIndex_ = -1;
+    int appStartIndex_ = 3; // first user app slot (after Spotlight, Organizer, Settings)
+    int appEndIndex_ = 3;   // one past last user app slot (equals Recycle Bin index)
+    std::vector<int> DividerIndices() const;
+    bool IsUserAppSlot(int slotIdx) const { return slotIdx >= appStartIndex_ && slotIdx < appEndIndex_; }
+    int UserAppIndex(int slotIdx) const { return slotIdx - appStartIndex_; }
+    static bool IsSystemSlot(const SlotState& s) { return s.isSpotlight || s.isOrganizer || s.isSettings || s.isTrash; }
     double preferredIconSize_ = magnify::BASE_SIZE;
     double preferredMaxScale_ = magnify::MAX_SCALE;
     double maxOuterSpan_ = 1400.0;
@@ -227,6 +234,7 @@ private:
     std::function<void(bool isDark)> onThemeChanged_;
     std::function<void()> onReloadCallback_;
     std::function<void()> onOpenSettings_;
+    std::function<void()> onOpenSpotlight_;
     std::function<void(bool hideMenuBar)> onFullscreenChanged_;
     std::function<void()> onDisplayEnvironmentChanged_;
     UINT wmTaskbarCreated_ = 0;
