@@ -40,18 +40,28 @@ D2D1_COLOR_F Rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
     return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
 }
 
-std::wstring FormatMacClock() {
+std::wstring FormatMacClock(bool showSeconds) {
     std::time_t now = std::time(nullptr);
     std::tm tmLocal{};
     localtime_s(&tmLocal, &now);
     static const wchar_t* kWeekdays[] = {L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"};
     wchar_t buf[64]{};
-    swprintf_s(buf, L"%d月%d日 %s %02d:%02d",
-               tmLocal.tm_mon + 1,
-               tmLocal.tm_mday,
-               kWeekdays[tmLocal.tm_wday % 7],
-               tmLocal.tm_hour,
-               tmLocal.tm_min);
+    if (showSeconds) {
+        swprintf_s(buf, L"%d月%d日 %s %02d:%02d:%02d",
+                   tmLocal.tm_mon + 1,
+                   tmLocal.tm_mday,
+                   kWeekdays[tmLocal.tm_wday % 7],
+                   tmLocal.tm_hour,
+                   tmLocal.tm_min,
+                   tmLocal.tm_sec);
+    } else {
+        swprintf_s(buf, L"%d月%d日 %s %02d:%02d",
+                   tmLocal.tm_mon + 1,
+                   tmLocal.tm_mday,
+                   kWeekdays[tmLocal.tm_wday % 7],
+                   tmLocal.tm_hour,
+                   tmLocal.tm_min);
+    }
     return buf;
 }
 
@@ -206,6 +216,9 @@ bool MenuBarWindow::Initialize(
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
         SetTimer(surface_.Handle(), kTimerFgWatch, 300, nullptr);
+        if (options_.showSeconds) {
+            SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+        }
         weather_ = CalendarWeather::Instance().GetCachedWeather();
         if (weather_.locationMode != LocationMode::Unset) {
             CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
@@ -368,9 +381,34 @@ void MenuBarWindow::SetDarkTheme(bool isDark, bool redraw) {
     }
 }
 
+void MenuBarWindow::SetOptions(const MenuBarOptions& opts, bool redraw) {
+    options_ = opts;
+    if (!options_.hideOnFullscreen && hiddenByFullscreen_) {
+        SetVisibleForFullscreen(false);
+    }
+    if ((popup_ == MenuBarPopup::Weather && !options_.showWeather) ||
+        (popup_ == MenuBarPopup::Network && !options_.showNetwork) ||
+        (popup_ == MenuBarPopup::Volume && !options_.showVolume) ||
+        (popup_ == MenuBarPopup::Battery && !options_.showBattery)) {
+        ClosePopup();
+    }
+    if (surface_.Handle()) {
+        if (options_.showSeconds || popup_ == MenuBarPopup::Clock) {
+            SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+        } else {
+            KillTimer(surface_.Handle(), kTimerClockSec);
+        }
+    }
+    if (redraw && surface_.Handle()) {
+        lastSig_.clear();
+        RefreshStateAndDraw(true);
+    }
+}
+
 void MenuBarWindow::SetVisibleForFullscreen(bool hiddenByFs) {
-    if (hiddenByFullscreen_ == hiddenByFs) return;
-    hiddenByFullscreen_ = hiddenByFs;
+    const bool wantHide = hiddenByFs && options_.hideOnFullscreen;
+    if (hiddenByFullscreen_ == wantHide) return;
+    hiddenByFullscreen_ = wantHide;
     if (hiddenByFullscreen_) {
         ClosePopup();
         surface_.Hide();
@@ -419,7 +457,7 @@ void MenuBarWindow::RefreshSystemSnapshot(bool forceTray) {
     network_ = ss.GetNetworkState(false);
     ime_ = ss.GetImeState(lastExternalFgHwnd_);
     activeAppName_ = ss.GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
-    clockText_ = FormatMacClock();
+    clockText_ = FormatMacClock(options_.showSeconds);
 
     if (forceTray || popup_ == MenuBarPopup::Tray) {
         const auto raw = ss.ListTrayIcons(forceTray, true);
@@ -536,7 +574,9 @@ void MenuBarWindow::ClosePopup() {
     wifiStatusText_.clear();
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerWifiScan);
-        KillTimer(surface_.Handle(), kTimerClockSec);
+        if (!options_.showSeconds) {
+            KillTimer(surface_.Handle(), kTimerClockSec);
+        }
         KillTimer(surface_.Handle(), kTimerMenuPos);
     }
     pendingMenuTries_ = 0;
@@ -620,8 +660,8 @@ void MenuBarWindow::BuildBarHitLayout(float winW) {
         }
     }
     pushRight("clock", clockW);
-    // Always display external weather pill beside date/time (shows "天气" before consent, live temp after).
-    {
+    // Optional weather pill beside date/time (shows "天气" before consent, live temp after).
+    if (options_.showWeather) {
         float labelW = 26.0f;
         std::wstring pillTxt = L"天气";
         if (weather_.ok) {
@@ -642,12 +682,18 @@ void MenuBarWindow::BuildBarHitLayout(float winW) {
         pushRight("weather", 22.0f + labelW + 8.0f);
     }
     pushRight("control", 28.0f);
-    pushRight("volume", 28.0f);
-    if (battery_.hasBattery) {
+    if (options_.showVolume) {
+        pushRight("volume", 28.0f);
+    }
+    if (options_.showBattery && battery_.hasBattery) {
         pushRight("battery", 62.0f);
     }
-    pushRight("network", 28.0f);
-    pushRight("ime", 28.0f);
+    if (options_.showNetwork) {
+        pushRight("network", 28.0f);
+    }
+    if (options_.showIme) {
+        pushRight("ime", 28.0f);
+    }
     pushRight("tray", 26.0f);
 }
 
@@ -1312,7 +1358,8 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }, reinterpret_cast<LPARAM>(&dctx));
             }
             else if (wParam == kTimerClockSec) {
-                if (popup_ == MenuBarPopup::Clock && !hiddenByFullscreen_) {
+                if ((popup_ == MenuBarPopup::Clock || options_.showSeconds) && !hiddenByFullscreen_) {
+                    clockText_ = FormatMacClock(options_.showSeconds);
                     RenderFrame(true);
                 }
             }

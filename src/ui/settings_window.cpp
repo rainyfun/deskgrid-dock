@@ -564,6 +564,24 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         EmitSettingsApplied();
                         Render(true);
                         return 0;
+                    case HitKind::SwitchTopBarHideFs:
+                        settings_.topBarHideOnFullscreen = !settings_.topBarHideOnFullscreen;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::SwitchTopBarModule:
+                        switch (it->index) {
+                            case 0: settings_.topBarShowWeather = !settings_.topBarShowWeather; break;
+                            case 1: settings_.topBarShowNetwork = !settings_.topBarShowNetwork; break;
+                            case 2: settings_.topBarShowVolume  = !settings_.topBarShowVolume;  break;
+                            case 3: settings_.topBarShowBattery = !settings_.topBarShowBattery; break;
+                            case 4: settings_.topBarShowIme     = !settings_.topBarShowIme;     break;
+                            case 5: settings_.topBarShowSeconds = !settings_.topBarShowSeconds; break;
+                            default: break;
+                        }
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
                     case HitKind::SwitchHideTaskbar:
                         settings_.hideTaskbar = !settings_.hideTaskbar;
                         EmitSettingsApplied();
@@ -1156,61 +1174,93 @@ void SettingsWindow::DrawTabBars(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
     const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
 
     brush_->SetColor(muted);
-    rt->DrawTextW(L"顶部状态栏与原生任务栏", 11, fontSection_.Get(),
+    const wchar_t* s1 = L"顶栏与任务栏核心";
+    rt->DrawTextW(s1, static_cast<UINT32>(wcslen(s1)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 186.0f);
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 22.0f, body.right, body.top + 22.0f + 156.0f);
     DrawInsetCard(rt, c1);
 
     auto drawRow = [&](const D2D1_RECT_F& rr, bool sep, const wchar_t* title, const wchar_t* sub,
-                       bool hasSwitch, bool onVal, HitKind swKind, const wchar_t* statusBadge) {
+                       bool onVal, HitKind swKind) {
         if (sep) {
             brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
             rt->DrawLine(D2D1::Point2F(rr.left + 14.0f, rr.top + 0.5f), D2D1::Point2F(rr.right - 14.0f, rr.top + 0.5f), brush_.Get(), 1.0f);
         }
         brush_->SetColor(fg);
         rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
-                      D2D1::RectF(rr.left + 14.0f, rr.top + 11.0f, rr.right - 90.0f, rr.top + 31.0f), brush_.Get());
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 7.0f, rr.right - 76.0f, rr.top + 26.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
-                      D2D1::RectF(rr.left + 14.0f, rr.top + 32.0f, rr.right - 90.0f, rr.top + 52.0f), brush_.Get());
-        if (hasSwitch) {
-            const float cy = (rr.top + rr.bottom) * 0.5f;
-            const D2D1_RECT_F swRc = D2D1::RectF(rr.right - 52.0f, cy - 11.0f, rr.right - 14.0f, cy + 11.0f);
-            DrawSwitch(rt, swRc, onVal);
-            hits_.push_back({swKind, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
-        } else if (statusBadge) {
-            const float cy = (rr.top + rr.bottom) * 0.5f;
-            const D2D1_RECT_F bRc = D2D1::RectF(rr.right - 66.0f, cy - 10.0f, rr.right - 14.0f, cy + 10.0f);
-            brush_->SetColor(Rgba(16, 185, 129, isDark_ ? 0.22f : 0.14f));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(bRc, 10.0f, 10.0f), brush_.Get());
-            brush_->SetColor(isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87));
-            rt->DrawTextW(statusBadge, static_cast<UINT32>(wcslen(statusBadge)), fontBadge_.Get(), bRc, brush_.Get());
-        }
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 27.0f, rr.right - 76.0f, rr.top + 45.0f), brush_.Get());
+        const float cy = (rr.top + rr.bottom) * 0.5f;
+        const D2D1_RECT_F swRc = D2D1::RectF(rr.right - 52.0f, cy - 11.0f, rr.right - 14.0f, cy + 11.0f);
+        DrawSwitch(rt, swRc, onVal);
+        hits_.push_back({swKind, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
     };
 
-    drawRow(D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 62.0f), false,
+    drawRow(D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 52.0f), false,
             L"显示顶部状态栏", L"统一毛玻璃顶栏，含天气、日历、Wi-Fi、音量与托盘",
-            true, settings_.topMenuBar, HitKind::SwitchTopMenuBar, nullptr);
-    drawRow(D2D1::RectF(c1.left, c1.top + 62.0f, c1.right, c1.top + 124.0f), true,
+            settings_.topMenuBar, HitKind::SwitchTopMenuBar);
+    drawRow(D2D1::RectF(c1.left, c1.top + 52.0f, c1.right, c1.top + 104.0f), true,
+            L"全屏应用时自动隐藏顶栏", L"播放全屏视频或游戏时让出顶部完整画面",
+            settings_.topBarHideOnFullscreen, HitKind::SwitchTopBarHideFs);
+    drawRow(D2D1::RectF(c1.left, c1.top + 104.0f, c1.right, c1.bottom), true,
             L"运行时隐藏原生任务栏", L"仅在软件运行期间隐藏，退出软件自动完整恢复",
-            true, settings_.hideTaskbar, HitKind::SwitchHideTaskbar, nullptr);
-    drawRow(D2D1::RectF(c1.left, c1.top + 124.0f, c1.right, c1.bottom), true,
-            L"最大化 / 全屏自动隐藏", L"优先按当前前台主窗口判定，切换时弹性弹出",
-            false, false, HitKind::None, L"已启用");
+            settings_.hideTaskbar, HitKind::SwitchHideTaskbar);
 
-    const float s2y = c1.bottom + 18.0f;
+    const float s2y = c1.bottom + 14.0f;
     brush_->SetColor(muted);
-    rt->DrawTextW(L"窗口防重叠策略", 7, fontSection_.Get(),
+    const wchar_t* s2 = L"顶栏状态模块";
+    rt->DrawTextW(s2, static_cast<UINT32>(wcslen(s2)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
-    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 22.0f, body.right, s2y + 22.0f + 168.0f);
     DrawInsetCard(rt, c2);
-    drawRow(D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 62.0f), false,
-            L"普通窗口自动避让 Dock", L"底部越过 Dock 时自动上移或收高，防止输入框被挡",
-            false, false, HitKind::None, L"已启用");
-    drawRow(D2D1::RectF(c2.left, c2.top + 62.0f, c2.right, c2.bottom), true,
-            L"禁止文件落入 Dock 区域", L"拖入回收站正常吸入；拖至 Dock 其他位置直接禁止",
-            false, false, HitKind::None, L"已启用");
+
+    struct ModSpec {
+        const wchar_t* title;
+        const wchar_t* sub;
+        bool on;
+    };
+    const ModSpec mods[6] = {
+        {L"天气胶囊",     L"温度与预报入口",   settings_.topBarShowWeather},
+        {L"网络 / Wi-Fi", L"连接状态与切网",   settings_.topBarShowNetwork},
+        {L"音量控制",     L"快捷滑块与静音",   settings_.topBarShowVolume},
+        {L"电池电量",     L"百分比与电源模式", settings_.topBarShowBattery},
+        {L"输入法指示",   L"中/英状态徽标",    settings_.topBarShowIme},
+        {L"时钟显示秒数", L"精确到秒实时时间", settings_.topBarShowSeconds},
+    };
+
+    const float colW = (c2.right - c2.left) * 0.5f;
+    const float rowH = 56.0f;
+    const float midX = c2.left + colW;
+
+    // Subtle internal grid dividers
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.06f) : Rgba(15, 23, 42, 0.055f));
+    rt->DrawLine(D2D1::Point2F(midX, c2.top + 12.0f), D2D1::Point2F(midX, c2.bottom - 12.0f), brush_.Get(), 1.0f);
+    rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, c2.top + rowH + 0.5f), D2D1::Point2F(c2.right - 14.0f, c2.top + rowH + 0.5f), brush_.Get(), 1.0f);
+    rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, c2.top + rowH * 2.0f + 0.5f), D2D1::Point2F(c2.right - 14.0f, c2.top + rowH * 2.0f + 0.5f), brush_.Get(), 1.0f);
+
+    for (int i = 0; i < 6; ++i) {
+        const int col = i % 2;
+        const int row = i / 2;
+        const float x0 = c2.left + col * colW;
+        const float y0 = c2.top + row * rowH;
+        const D2D1_RECT_F cell = D2D1::RectF(x0, y0, x0 + colW, y0 + rowH);
+
+        brush_->SetColor(fg);
+        rt->DrawTextW(mods[i].title, static_cast<UINT32>(wcslen(mods[i].title)), fontRowTitle_.Get(),
+                      D2D1::RectF(cell.left + 14.0f, cell.top + 9.0f, cell.right - 64.0f, cell.top + 28.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(mods[i].sub, static_cast<UINT32>(wcslen(mods[i].sub)), fontRowSub_.Get(),
+                      D2D1::RectF(cell.left + 14.0f, cell.top + 29.0f, cell.right - 64.0f, cell.top + 47.0f), brush_.Get());
+
+        const float cy = (cell.top + cell.bottom) * 0.5f;
+        const D2D1_RECT_F swRc = D2D1::RectF(cell.right - 52.0f, cy - 11.0f, cell.right - 14.0f, cy + 11.0f);
+        DrawSwitch(rt, swRc, mods[i].on);
+        hits_.push_back({HitKind::SwitchTopBarModule, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), i});
+    }
 }
 
 void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {

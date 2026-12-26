@@ -172,7 +172,9 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             const json& s = root["settings"];
             const std::unordered_set<std::string> known = {
                 "iconSize", "magnifyScale", "position", "dockBottomOffset", "dockMaxSpanRatio", "dockGlassOpacity", "autoHide",
-                "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
+                "hideTaskbar", "topMenuBar", "topBarShowWeather", "topBarShowNetwork",
+                "topBarShowVolume", "topBarShowBattery", "topBarShowIme",
+                "topBarShowSeconds", "topBarHideOnFullscreen", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
                 "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "indexDrives", "indexExcludedDirs", "leftToolOrder", "newWindowTrigger",
@@ -190,6 +192,13 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "autoHide", cfg.settings.autoHide);
             ReadField(s, "hideTaskbar", cfg.settings.hideTaskbar);
             ReadField(s, "topMenuBar", cfg.settings.topMenuBar);
+            ReadField(s, "topBarShowWeather", cfg.settings.topBarShowWeather);
+            ReadField(s, "topBarShowNetwork", cfg.settings.topBarShowNetwork);
+            ReadField(s, "topBarShowVolume", cfg.settings.topBarShowVolume);
+            ReadField(s, "topBarShowBattery", cfg.settings.topBarShowBattery);
+            ReadField(s, "topBarShowIme", cfg.settings.topBarShowIme);
+            ReadField(s, "topBarShowSeconds", cfg.settings.topBarShowSeconds);
+            ReadField(s, "topBarHideOnFullscreen", cfg.settings.topBarHideOnFullscreen);
             ReadField(s, "launchAtLogin", cfg.settings.launchAtLogin);
             ReadField(s, "theme", cfg.settings.theme);
             ReadField(s, "organizeStorageDir", cfg.settings.organizeStorageDir);
@@ -320,6 +329,13 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"autoHide", config.settings.autoHide},
         {"hideTaskbar", config.settings.hideTaskbar},
         {"topMenuBar", config.settings.topMenuBar},
+        {"topBarShowWeather", config.settings.topBarShowWeather},
+        {"topBarShowNetwork", config.settings.topBarShowNetwork},
+        {"topBarShowVolume", config.settings.topBarShowVolume},
+        {"topBarShowBattery", config.settings.topBarShowBattery},
+        {"topBarShowIme", config.settings.topBarShowIme},
+        {"topBarShowSeconds", config.settings.topBarShowSeconds},
+        {"topBarHideOnFullscreen", config.settings.topBarHideOnFullscreen},
         {"launchAtLogin", config.settings.launchAtLogin},
         {"theme", config.settings.theme},
         {"organizeStorageDir", config.settings.organizeStorageDir},

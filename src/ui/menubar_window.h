@@ -26,6 +26,16 @@ enum class MenuBarPopup {
     Weather,
 };
 
+struct MenuBarOptions {
+    bool showWeather = true;
+    bool showNetwork = true;
+    bool showVolume = true;
+    bool showBattery = true;
+    bool showIme = true;
+    bool showSeconds = false;
+    bool hideOnFullscreen = true;
+};
+
 struct MenuBarCallbacks {
     std::function<void(bool isDark)> onThemeChanged;
     std::function<void(bool hideTaskbar)> onHideTaskbarChanged;
@@ -58,6 +68,7 @@ public:
     void Destroy();
 
     void SetDarkTheme(bool isDark, bool redraw = true);
+    void SetOptions(const MenuBarOptions& opts, bool redraw = true);
     void SetCallbacks(MenuBarCallbacks callbacks) { callbacks_ = std::move(callbacks); }
     void SetVisibleForFullscreen(bool hiddenByFs);
     void RefreshStateAndDraw(bool force = false);
@@ -151,6 +162,7 @@ private:
     D2DContext& ctx_;
     LayeredSurface surface_;
     HINSTANCE hInstance_ = nullptr;
+    MenuBarOptions options_;
     MenuBarCallbacks callbacks_;
 
     bool isDark_ = false;

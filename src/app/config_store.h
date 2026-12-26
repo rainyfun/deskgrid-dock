@@ -33,6 +33,13 @@ struct AppSettings {
     bool autoHide = false;
     bool hideTaskbar = false;
     bool topMenuBar = false;
+    bool topBarShowWeather = true;
+    bool topBarShowNetwork = true;
+    bool topBarShowVolume = true;
+    bool topBarShowBattery = true;
+    bool topBarShowIme = true;
+    bool topBarShowSeconds = false;
+    bool topBarHideOnFullscreen = true;
     bool launchAtLogin = false;
     std::string theme = "system";
     std::string organizeStorageDir;

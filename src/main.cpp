@@ -614,6 +614,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const bool indexRulesChanged =
                 (nextSettings.indexDrives != cfg.settings.indexDrives ||
                  nextSettings.indexExcludedDirs != cfg.settings.indexExcludedDirs);
+            const bool barOptsChanged =
+                (nextSettings.topBarShowWeather != cfg.settings.topBarShowWeather ||
+                 nextSettings.topBarShowNetwork != cfg.settings.topBarShowNetwork ||
+                 nextSettings.topBarShowVolume != cfg.settings.topBarShowVolume ||
+                 nextSettings.topBarShowBattery != cfg.settings.topBarShowBattery ||
+                 nextSettings.topBarShowIme != cfg.settings.topBarShowIme ||
+                 nextSettings.topBarShowSeconds != cfg.settings.topBarShowSeconds ||
+                 nextSettings.topBarHideOnFullscreen != cfg.settings.topBarHideOnFullscreen);
 
             cfg.settings = nextSettings;
             cfg.settings.leftToolOrder = dock.LeftToolOrder();
@@ -645,16 +653,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (cfg.settings.desktopWidgetsEnabled != prevWidgets) {
                 widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
             }
+            auto buildBarOpts = [](const dg::AppSettings& s) {
+                dg::MenuBarOptions o;
+                o.showWeather = s.topBarShowWeather;
+                o.showNetwork = s.topBarShowNetwork;
+                o.showVolume = s.topBarShowVolume;
+                o.showBattery = s.topBarShowBattery;
+                o.showIme = s.topBarShowIme;
+                o.showSeconds = s.topBarShowSeconds;
+                o.hideOnFullscreen = s.topBarHideOnFullscreen;
+                return o;
+            };
             if (cfg.settings.topMenuBar != prevBar) {
                 if (cfg.settings.topMenuBar) {
                     if (!menubar.Handle()) {
+                        menubar.SetOptions(buildBarOpts(cfg.settings), false);
                         menubar.Initialize(hInstance, curDark, /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
                     } else {
+                        menubar.SetOptions(buildBarOpts(cfg.settings), true);
                         menubar.SetVisibleForFullscreen(false);
                     }
                 } else {
                     menubar.Destroy();
                 }
+            } else if (barOptsChanged && menubar.Handle()) {
+                menubar.SetOptions(buildBarOpts(cfg.settings), true);
             }
         };
         sc.onReloadConfig = reloadAll;
@@ -814,6 +837,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     menuCbs.getTaskbarHidden = []() { return dg::TaskbarShield::Instance().IsHidden(); };
 
     if (cfg.settings.topMenuBar) {
+        dg::MenuBarOptions initBarOpts;
+        initBarOpts.showWeather = cfg.settings.topBarShowWeather;
+        initBarOpts.showNetwork = cfg.settings.topBarShowNetwork;
+        initBarOpts.showVolume = cfg.settings.topBarShowVolume;
+        initBarOpts.showBattery = cfg.settings.topBarShowBattery;
+        initBarOpts.showIme = cfg.settings.topBarShowIme;
+        initBarOpts.showSeconds = cfg.settings.topBarShowSeconds;
+        initBarOpts.hideOnFullscreen = cfg.settings.topBarHideOnFullscreen;
+        menubar.SetOptions(initBarOpts, false);
         menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
     }
     dg::DesktopWidgetsCallbacks widgetCbs;

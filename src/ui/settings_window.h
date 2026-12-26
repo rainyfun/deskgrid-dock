@@ -83,6 +83,8 @@ private:
         ThemeCard,
         ScaleSeg,
         SwitchTopMenuBar,
+        SwitchTopBarHideFs,
+        SwitchTopBarModule,
         SwitchHideTaskbar,
         SwitchLaunchAtLogin,
         SliderIconSize,
