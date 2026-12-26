@@ -15,6 +15,7 @@
 #include "sys/desktop_organizer.h"
 #include "sys/file_index.h"
 #include "sys/icon_loader.h"
+#include "sys/system_status.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -28,6 +29,77 @@ inline D2D1_COLOR_F Rgba(int r, int g, int b, float a = 1.0f) {
 
 inline bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+bool LooksLikeUrl(const std::wstring& trimmedRaw, const std::wstring& trimmedLower, std::wstring& outFullUrl) {
+    if (trimmedRaw.empty() || trimmedRaw.find_first_of(L" \t\r\n\\") != std::wstring::npos) {
+        return false;
+    }
+    if (trimmedLower.rfind(L"http://", 0) == 0 || trimmedLower.rfind(L"https://", 0) == 0) {
+        outFullUrl = trimmedRaw;
+        return trimmedRaw.size() > 8;
+    }
+    if (trimmedLower == L"localhost" ||
+        trimmedLower.rfind(L"localhost:", 0) == 0 ||
+        trimmedLower.rfind(L"localhost/", 0) == 0 ||
+        trimmedLower == L"127.0.0.1" ||
+        trimmedLower.rfind(L"127.0.0.1:", 0) == 0 ||
+        trimmedLower.rfind(L"127.0.0.1/", 0) == 0) {
+        outFullUrl = L"http://" + trimmedRaw;
+        return true;
+    }
+    const size_t slashPos = trimmedLower.find(L'/');
+    const std::wstring hostPort = (slashPos == std::wstring::npos) ? trimmedLower : trimmedLower.substr(0, slashPos);
+    const size_t colonPos = hostPort.find(L':');
+    const std::wstring host = (colonPos == std::wstring::npos) ? hostPort : hostPort.substr(0, colonPos);
+    const size_t dotPos = host.rfind(L'.');
+    if (dotPos == std::wstring::npos || dotPos == 0 || dotPos + 1 >= host.size()) {
+        return false;
+    }
+    const std::wstring tld = host.substr(dotPos);
+    static const wchar_t* kTlds[] = {
+        L".com", L".cn", L".net", L".org", L".io", L".dev", L".ai", L".gov", L".edu",
+        L".cc", L".tv", L".me", L".app", L".gg", L".xyz", L".top", L".co", L".jp",
+        L".uk", L".hk", L".tw", L".info", L".vip",
+    };
+    for (const wchar_t* t : kTlds) {
+        if (tld == t) {
+            outFullUrl = L"https://" + trimmedRaw;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring UrlEncodeUtf8W(const std::wstring& text) {
+    const std::string utf8 = AppLauncher::WideToUtf8(text);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::wstring out;
+    out.reserve(utf8.size() * 2);
+    for (unsigned char c : utf8) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<wchar_t>(c));
+        } else if (c == ' ') {
+            out.append(L"%20");
+        } else {
+            out.push_back(L'%');
+            out.push_back(static_cast<wchar_t>(kHex[(c >> 4) & 0x0F]));
+            out.push_back(static_cast<wchar_t>(kHex[c & 0x0F]));
+        }
+    }
+    return out;
+}
+
+void TriggerSystemSleep() {
+    HMODULE hPowr = LoadLibraryW(L"PowrProf.dll");
+    if (!hPowr) return;
+    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    auto fn = reinterpret_cast<SetSuspendStateFn>(GetProcAddress(hPowr, "SetSuspendState"));
+    if (fn) {
+        fn(FALSE, FALSE, FALSE);
+    }
+    FreeLibrary(hPowr);
 }
 
 std::wstring ToLowerW(std::wstring s) {
@@ -483,23 +555,30 @@ void SpotlightWindow::RebuildCatalog() {
     }
 
     // 5. Built-in Quick Actions
-    addItem({ItemKind::Action, ActionId::OpenSettings, L"打开 DeskGrid 设置", L"打开 7 分类原生设置中心", L"", L"", L"settings 设置 deskgrid 偏好", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::OpenSettings, L"打开 DeskGrid 设置", L"打开原生设置中心", L"", L"", L"settings 设置 deskgrid 偏好", "快捷操作"});
     addItem({ItemKind::Action, ActionId::ToggleTheme, L"切换浅色 / 深色主题", L"同步切换顶栏、Dock 与小组件外观", L"", L"", L"theme dark light 主题 深色 浅色", "快捷操作"});
     addItem({ItemKind::Action, ActionId::ResetWidgets, L"重置桌面小组件位置", L"自动避开桌面图标并恢复默认对齐", L"", L"", L"widget 小组件 卡片 重置", "快捷操作"});
     addItem({ItemKind::Action, ActionId::OpenOrganizer, L"打开桌面收纳箱", L"浏览与管理已收纳的分组和应用", L"", L"", L"organizer 收纳箱", "快捷操作"});
     addItem({ItemKind::Action, ActionId::LockScreen, L"锁定屏幕", L"立即锁定当前 Windows 会话", L"", L"", L"lock 锁屏 锁定", "快捷操作"});
     addItem({ItemKind::Action, ActionId::EmptyTrash, L"清空回收站", L"弹出确认框后清理回收站", L"", L"", L"trash 回收站 清空", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::SleepSystem, L"睡眠 / 待机", L"让电脑立即进入低功耗睡眠状态", L"", L"", L"sleep suspend 睡眠 待机 休眠", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::RestartSystem, L"重启电脑", L"确认后立即重新启动 Windows", L"", L"", L"restart reboot 重启 重新启动", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::ShutdownSystem, L"关闭电脑 / 关机", L"确认后立即关闭计算机", L"", L"", L"shutdown poweroff 关机 电源", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::OpenTaskManager, L"任务管理器", L"查看进程、CPU 与内存占用", L"", L"", L"taskmgr task manager 任务管理器 进程 cpu 内存", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::OpenControlPanel, L"控制面板", L"打开传统 Windows 控制面板", L"", L"", L"control panel 控制面板", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::OpenWinSettings, L"Windows 系统设置", L"打开系统显示、网络与蓝牙设置", L"", L"", L"win settings ms-settings 系统设置 控制中心", "快捷操作"});
+    addItem({ItemKind::Action, ActionId::ToggleMute, L"静音 / 取消静音", L"一键切换当前系统音频静音状态", L"", L"", L"mute audio volume 静音 声音 音量", "快捷操作"});
 }
 
 void SpotlightWindow::RefreshFiltered() {
     hasCalc_ = TryEvalMath(query_, calcExpr_, calcValue_);
     filteredIndices_.clear();
     dynamicItems_.clear();
-    const std::wstring q = ToLowerW(query_);
-    size_t qStart = 0, qEnd = q.size();
-    while (qStart < qEnd && q[qStart] == L' ') ++qStart;
-    while (qEnd > qStart && q[qEnd - 1] == L' ') --qEnd;
-    const std::wstring qt = q.substr(qStart, qEnd - qStart);
+    size_t rStart = 0, rEnd = query_.size();
+    while (rStart < rEnd && query_[rStart] == L' ') ++rStart;
+    while (rEnd > rStart && query_[rEnd - 1] == L' ') --rEnd;
+    const std::wstring rawTrimmed = query_.substr(rStart, rEnd - rStart);
+    const std::wstring qt = ToLowerW(rawTrimmed);
 
     if (qt.empty()) {
         // Pure search-bar-only default state: zero clutter!
@@ -512,9 +591,28 @@ void SpotlightWindow::RefreshFiltered() {
         return;
     }
 
+    std::wstring normalizedUrl;
+    const bool isUrl = LooksLikeUrl(rawTrimmed, qt, normalizedUrl);
+    if (isUrl) {
+        hasCalc_ = false;
+    }
+
     struct Scored { int enc; int tier; int score; };
     std::vector<Scored> matches;
     std::unordered_set<std::wstring> seen;
+
+    if (isUrl) {
+        CatalogItem urlItem;
+        urlItem.kind = ItemKind::Action;
+        urlItem.action = ActionId::OpenUrl;
+        urlItem.title = L"打开网址：" + rawTrimmed;
+        urlItem.subtitle = normalizedUrl;
+        urlItem.path = normalizedUrl;
+        urlItem.sectionLabel = "网址直达";
+        const int enc = -static_cast<int>(dynamicItems_.size()) - 1;
+        dynamicItems_.push_back(std::move(urlItem));
+        matches.push_back({enc, -1, 999});
+    }
 
     auto tierOf = [](ItemKind k) -> int {
         switch (k) {
@@ -605,6 +703,19 @@ void SpotlightWindow::RefreshFiltered() {
         filteredIndices_.push_back(m.enc);
         if (m.tier >= 0 && m.tier < 4) ++tierCounts[m.tier];
         if (filteredIndices_.size() >= 30) break;
+    }
+
+    if (!hasCalc_ && !isUrl) {
+        CatalogItem webItem;
+        webItem.kind = ItemKind::Action;
+        webItem.action = ActionId::WebSearch;
+        webItem.title = L"网页搜索：" + rawTrimmed;
+        webItem.subtitle = L"使用默认浏览器打开网页搜索";
+        webItem.path = L"https://www.bing.com/search?q=" + UrlEncodeUtf8W(rawTrimmed);
+        webItem.sectionLabel = "网页搜索";
+        const int enc = -static_cast<int>(dynamicItems_.size()) - 1;
+        dynamicItems_.push_back(std::move(webItem));
+        filteredIndices_.push_back(enc);
     }
 
     activeIdx_ = 0;
@@ -932,8 +1043,36 @@ void SpotlightWindow::ExecuteActive(bool openLocation) {
             case ActionId::ToggleTheme:   if (callbacks_.onToggleTheme) callbacks_.onToggleTheme(); break;
             case ActionId::ResetWidgets:  if (callbacks_.onResetWidgets) callbacks_.onResetWidgets(); break;
             case ActionId::OpenOrganizer: if (callbacks_.onOpenOrganizer) callbacks_.onOpenOrganizer(); break;
-            case ActionId::LockScreen:    LockWorkStation(); break;
-            case ActionId::EmptyTrash:    if (callbacks_.onEmptyTrash) callbacks_.onEmptyTrash(); break;
+            case ActionId::LockScreen:       LockWorkStation(); break;
+            case ActionId::EmptyTrash:       if (callbacks_.onEmptyTrash) callbacks_.onEmptyTrash(); break;
+            case ActionId::SleepSystem:      TriggerSystemSleep(); break;
+            case ActionId::RestartSystem:
+                if (MessageBoxW(nullptr, L"确定要立即重启电脑吗？", L"DeskGrid Spotlight",
+                                MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST) == IDOK) {
+                    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+                }
+                break;
+            case ActionId::ShutdownSystem:
+                if (MessageBoxW(nullptr, L"确定要立即关闭电脑吗？", L"DeskGrid Spotlight",
+                                MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST) == IDOK) {
+                    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+                }
+                break;
+            case ActionId::OpenTaskManager:  ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
+            case ActionId::OpenControlPanel: ShellExecuteW(nullptr, L"open", L"control.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
+            case ActionId::OpenWinSettings:  ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL); break;
+            case ActionId::ToggleMute: {
+                auto& ss = SystemStatus::Instance();
+                const auto vs = ss.GetVolumeState(true);
+                ss.SetVolumeMuted(!vs.muted);
+                break;
+            }
+            case ActionId::OpenUrl:
+            case ActionId::WebSearch:
+                if (!item.path.empty()) {
+                    ShellExecuteW(nullptr, L"open", item.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                break;
             default: break;
         }
         return;
@@ -1177,8 +1316,17 @@ void SpotlightWindow::DrawVectorItemIcon(ID2D1DCRenderTarget* rt, const D2D1_REC
             case ActionId::ToggleTheme:   c0 = Rgba(244, 114, 182); c1 = Rgba(219, 39, 119); break;
             case ActionId::ResetWidgets:  c0 = Rgba(99, 102, 241);  c1 = Rgba(139, 92, 246); break;
             case ActionId::OpenOrganizer: c0 = Rgba(167, 139, 250); c1 = Rgba(124, 58, 237); break;
-            case ActionId::LockScreen:    c0 = Rgba(249, 115, 22);  c1 = Rgba(234, 88, 12); break;
-            case ActionId::EmptyTrash:    c0 = Rgba(248, 113, 113); c1 = Rgba(220, 38, 38); break;
+            case ActionId::LockScreen:       c0 = Rgba(249, 115, 22);  c1 = Rgba(234, 88, 12); break;
+            case ActionId::EmptyTrash:       c0 = Rgba(248, 113, 113); c1 = Rgba(220, 38, 38); break;
+            case ActionId::SleepSystem:      c0 = Rgba(99, 102, 241);  c1 = Rgba(67, 56, 202); break;
+            case ActionId::RestartSystem:    c0 = Rgba(245, 158, 11);  c1 = Rgba(217, 119, 6); break;
+            case ActionId::ShutdownSystem:   c0 = Rgba(239, 68, 68);   c1 = Rgba(185, 28, 28); break;
+            case ActionId::OpenTaskManager:  c0 = Rgba(16, 185, 129);  c1 = Rgba(5, 150, 105); break;
+            case ActionId::OpenControlPanel: c0 = Rgba(59, 130, 246);  c1 = Rgba(37, 99, 235); break;
+            case ActionId::OpenWinSettings:  c0 = Rgba(14, 165, 233);  c1 = Rgba(2, 132, 199); break;
+            case ActionId::ToggleMute:       c0 = Rgba(236, 72, 153);  c1 = Rgba(190, 24, 93); break;
+            case ActionId::OpenUrl:          c0 = Rgba(14, 165, 233);  c1 = Rgba(37, 99, 235); break;
+            case ActionId::WebSearch:        c0 = Rgba(56, 189, 248);  c1 = Rgba(79, 70, 229); break;
             default: break;
         }
     } else {
@@ -1210,6 +1358,28 @@ void SpotlightWindow::DrawVectorItemIcon(ID2D1DCRenderTarget* rt, const D2D1_REC
     } else if (item.action == ActionId::LockScreen) {
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.0f, cy - 1.0f, cx + 5.0f, cy + 6.0f), 1.6f, 1.6f), brush_.Get(), 1.4f);
         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 3.5f), 3.0f, 3.2f), brush_.Get(), 1.4f);
+    } else if (item.action == ActionId::OpenUrl || item.action == ActionId::WebSearch) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.8f, 5.8f), brush_.Get(), 1.4f);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 5.8f), brush_.Get(), 1.1f);
+        rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy), D2D1::Point2F(cx + 5.5f, cy), brush_.Get(), 1.1f);
+    } else if (item.action == ActionId::ShutdownSystem || item.action == ActionId::RestartSystem) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 0.5f), 5.0f, 5.0f), brush_.Get(), 1.5f);
+        rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 0.5f), brush_.Get(), 1.6f);
+    } else if (item.action == ActionId::SleepSystem) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.0f, 5.0f), brush_.Get(), 1.5f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.0f, cy - 1.2f), 3.0f, 3.0f), brush_.Get());
+    } else if (item.action == ActionId::OpenTaskManager) {
+        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 1.5f), D2D1::Point2F(cx - 3.0f, cy + 1.5f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 3.0f, cy + 1.5f), D2D1::Point2F(cx - 1.0f, cy - 4.5f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 1.0f, cy - 4.5f), D2D1::Point2F(cx + 1.8f, cy + 4.5f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx + 1.8f, cy + 4.5f), D2D1::Point2F(cx + 3.6f, cy + 1.0f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx + 3.6f, cy + 1.0f), D2D1::Point2F(cx + 6.0f, cy + 1.0f), brush_.Get(), 1.4f);
+    } else if (item.action == ActionId::ToggleMute) {
+        rt->DrawRectangle(D2D1::RectF(cx - 5.2f, cy - 2.2f, cx - 2.2f, cy + 2.2f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy - 2.2f), D2D1::Point2F(cx + 1.8f, cy - 5.0f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy + 2.2f), D2D1::Point2F(cx + 1.8f, cy + 5.0f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx + 1.8f, cy - 5.0f), D2D1::Point2F(cx + 1.8f, cy + 5.0f), brush_.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 5.2f, cy - 5.2f), D2D1::Point2F(cx + 5.5f, cy + 5.2f), brush_.Get(), 1.5f);
     } else {
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 5.5f, cx + 5.5f, cy + 5.5f), 2.5f, 2.5f), brush_.Get(), 1.4f);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.8f, 1.8f), brush_.Get());
