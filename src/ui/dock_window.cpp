@@ -2268,7 +2268,8 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
          std::abs(config.settings.dockMaxSpanRatio - config_.settings.dockMaxSpanRatio) > 0.004 ||
          config.settings.theme != config_.settings.theme);
 
-    bool itemsChanged = (config.items.size() != config_.items.size()) ||
+    bool itemsChanged = (&config == &config_) ||
+                        (config.items.size() != config_.items.size()) ||
                         (config.settings.leftToolOrder != config_.settings.leftToolOrder);
     if (!itemsChanged) {
         for (size_t i = 0; i < config.items.size(); ++i) {
@@ -2502,7 +2503,8 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         } else if (DesktopOrganizer::Instance().FindByArchivedPath(p)) {
             DesktopOrganizer::Instance().SetPinnedStateForPath(p, true);
         }
-        const bool isDir = (GetFileAttributesW(finalPath.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const DWORD attrs = GetFileAttributesW(finalPath.c_str());
+        const bool isDir = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
         if (displayName.empty()) {
             std::filesystem::path fp(finalPath);
             displayName = isDir ? fp.filename().wstring() : fp.stem().wstring();
