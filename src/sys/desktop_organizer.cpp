@@ -77,7 +77,7 @@ POINT ScreenToDesktopIconClient(HWND lv, POINT screenPt) {
     return clientPt;
 }
 
-bool GetDesktopFolderView(ComPtr<IFolderView>& outFv, ComPtr<IShellFolder>& outSf) {
+bool GetDesktopShellView(ComPtr<IShellView>& outView) {
     ComPtr<IShellWindows> sw;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw))) || !sw) {
         return false;
@@ -95,11 +95,119 @@ bool GetDesktopFolderView(ComPtr<IFolderView>& outFv, ComPtr<IShellFolder>& outS
     ComPtr<IShellBrowser> browser;
     if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) || !browser) return false;
 
-    ComPtr<IShellView> view;
-    if (FAILED(browser->QueryActiveShellView(&view)) || !view) return false;
+    return SUCCEEDED(browser->QueryActiveShellView(&outView)) && outView != nullptr;
+}
 
+bool GetDesktopFolderView(ComPtr<IFolderView>& outFv, ComPtr<IShellFolder>& outSf) {
+    ComPtr<IShellView> view;
+    if (!GetDesktopShellView(view)) return false;
     if (FAILED(view.As(&outFv)) || !outFv) return false;
     if (FAILED(outFv->GetFolder(IID_PPV_ARGS(&outSf))) || !outSf) return false;
+    return true;
+}
+
+bool GetDesktopDropTarget(ComPtr<IDropTarget>& outDropTarget) {
+    ComPtr<IShellView> view;
+    if (!GetDesktopShellView(view)) return false;
+    return SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&outDropTarget))) && outDropTarget != nullptr;
+}
+
+bool CreateDataObjectForFile(const std::wstring& filePath, ComPtr<IDataObject>& outDataObj) {
+    PIDLIST_ABSOLUTE absPidl = nullptr;
+    if (FAILED(SHParseDisplayName(filePath.c_str(), nullptr, &absPidl, 0, nullptr)) || !absPidl) {
+        return false;
+    }
+    ComPtr<IShellFolder> parentSf;
+    PCUITEMID_CHILD childPidl = nullptr;
+    const HRESULT bindHr = SHBindToParent(absPidl, IID_PPV_ARGS(&parentSf), &childPidl);
+    bool ok = false;
+    if (SUCCEEDED(bindHr) && parentSf && childPidl) {
+        const HRESULT uiHr = parentSf->GetUIObjectOf(
+            nullptr, 1, &childPidl, IID_IDataObject, nullptr,
+            reinterpret_cast<void**>(outDataObj.GetAddressOf()));
+        ok = SUCCEEDED(uiHr) && outDataObj != nullptr;
+    }
+    CoTaskMemFree(absPidl);
+    return ok;
+}
+
+std::wstring LowerNameKey(const std::wstring& s);
+
+bool DropFileOntoDesktopAt(
+    const std::wstring& srcPath,
+    const std::wstring& uniqueDst,
+    POINT dropScreenPt,
+    std::wstring& outDesktopPath) {
+    std::error_code ec;
+    if (srcPath.empty() || uniqueDst.empty() || !std::filesystem::exists(srcPath, ec)) {
+        return false;
+    }
+
+    const std::filesystem::path srcFs(srcPath);
+    const std::filesystem::path dstFs(uniqueDst);
+    std::filesystem::path actualSrc = srcFs;
+    bool renamedTemp = false;
+    if (LowerNameKey(dstFs.filename().wstring()) != LowerNameKey(srcFs.filename().wstring())) {
+        const std::filesystem::path tempSrc = srcFs.parent_path() / dstFs.filename();
+        if (!std::filesystem::exists(tempSrc, ec) &&
+            MoveFileExW(srcFs.wstring().c_str(), tempSrc.wstring().c_str(), MOVEFILE_WRITE_THROUGH)) {
+            actualSrc = tempSrc;
+            renamedTemp = true;
+        } else {
+            return false;
+        }
+    }
+
+    auto revertTempName = [&]() {
+        if (renamedTemp && std::filesystem::exists(actualSrc, ec)) {
+            MoveFileExW(actualSrc.wstring().c_str(), srcFs.wstring().c_str(), MOVEFILE_WRITE_THROUGH);
+        }
+    };
+
+    ComPtr<IDropTarget> dropTarget;
+    ComPtr<IDataObject> dataObj;
+    if (!GetDesktopDropTarget(dropTarget) || !CreateDataObjectForFile(actualSrc.wstring(), dataObj)) {
+        revertTempName();
+        return false;
+    }
+
+    const POINTL pt{dropScreenPt.x, dropScreenPt.y};
+    DWORD effect = DROPEFFECT_MOVE;
+    HRESULT hr = dropTarget->DragEnter(dataObj.Get(), MK_LBUTTON | MK_SHIFT, pt, &effect);
+    if (SUCCEEDED(hr) && effect != DROPEFFECT_NONE) {
+        effect = DROPEFFECT_MOVE;
+        dropTarget->DragOver(MK_LBUTTON | MK_SHIFT, pt, &effect);
+        effect = DROPEFFECT_MOVE;
+        hr = dropTarget->Drop(dataObj.Get(), MK_SHIFT, pt, &effect);
+    } else {
+        dropTarget->DragLeave();
+        revertTempName();
+        return false;
+    }
+
+    if (FAILED(hr)) {
+        revertTempName();
+        return false;
+    }
+
+    // Explorer may complete the move asynchronously on its own thread.
+    bool landed = false;
+    for (int i = 0; i < 30; ++i) {
+        if (std::filesystem::exists(dstFs, ec)) {
+            landed = true;
+            break;
+        }
+        Sleep(20);
+    }
+    if (!landed) {
+        revertTempName();
+        return false;
+    }
+
+    if (std::filesystem::exists(actualSrc, ec)) {
+        std::filesystem::remove_all(actualSrc, ec);
+    }
+    outDesktopPath = dstFs.wstring();
     return true;
 }
 
@@ -893,6 +1001,18 @@ bool DesktopOrganizer::RestoreEntryById(
     const std::wstring fileName = std::filesystem::path(copy.originalPath).filename().wstring();
     const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
 
+    if (dropScreenPt.has_value()) {
+        const auto userDesk = UserDesktopDir();
+        const std::wstring dropDst = MakeUniqueDestination(userDesk, fileName);
+        std::wstring landedPath;
+        if (DropFileOntoDesktopAt(copy.archivedPath, dropDst, *dropScreenPt, landedPath)) {
+            entries_.erase(it);
+            SaveManifest();
+            if (outRestoredPath) *outRestoredPath = landedPath;
+            return true;
+        }
+    }
+
     HWND lv = FindDesktopSysListView();
     DesktopRedrawGuard redrawGuard(lv);
 
@@ -932,9 +1052,6 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     const auto desktop = UserDesktopDir();
     if (desktop.empty()) return false;
 
-    HWND lv = FindDesktopSysListView();
-    DesktopRedrawGuard redrawGuard(lv);
-
     const std::wstring ext = LowerExtOf(itemPath);
     std::error_code ec;
     if ((ext == L".lnk" || ext == L".url") && std::filesystem::exists(itemPath, ec) &&
@@ -942,6 +1059,13 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
         NormalizeLower(itemPath).find(L"deskgrid") != std::wstring::npos) {
         const std::wstring fname = std::filesystem::path(itemPath).filename().wstring();
         const std::wstring dst = MakeUniqueDestination(desktop, fname);
+        std::wstring landedPath;
+        if (DropFileOntoDesktopAt(itemPath, dst, dropScreenPt, landedPath)) {
+            if (outRestoredPath) *outRestoredPath = landedPath;
+            return true;
+        }
+        HWND lv = FindDesktopSysListView();
+        DesktopRedrawGuard redrawGuard(lv);
         if (MoveFileCrossVolumeSafe(itemPath, dst)) {
             NotifyAllDesktopsUpdated();
             PlaceDesktopIconAtClientPoint(std::filesystem::path(dst).filename().wstring(),
@@ -960,6 +1084,21 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
         }
     }
     const std::wstring dstLnk = MakeUniqueDestination(desktop, safeName + L".lnk");
+    const std::wstring uniqueLnkName = std::filesystem::path(dstLnk).filename().wstring();
+    const std::filesystem::path stageDir = std::filesystem::temp_directory_path() / L"DeskGridDrop";
+    std::filesystem::create_directories(stageDir, ec);
+    const std::wstring stagedLnk = (stageDir / uniqueLnkName).wstring();
+    if (CreateDesktopShortcut(itemPath, stagedLnk)) {
+        std::wstring landedPath;
+        if (DropFileOntoDesktopAt(stagedLnk, dstLnk, dropScreenPt, landedPath)) {
+            if (outRestoredPath) *outRestoredPath = landedPath;
+            return true;
+        }
+        std::filesystem::remove(stagedLnk, ec);
+    }
+
+    HWND lv = FindDesktopSysListView();
+    DesktopRedrawGuard redrawGuard(lv);
     if (CreateDesktopShortcut(itemPath, dstLnk)) {
         NotifyAllDesktopsUpdated();
         PlaceDesktopIconAtClientPoint(std::filesystem::path(dstLnk).filename().wstring(),

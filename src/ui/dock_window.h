@@ -212,6 +212,7 @@ private:
     double grabOffsetDipX_ = 0.0;
     bool draggingSlot_ = false;
     bool dragOutToDesktop_ = false;
+    bool suppressGhostHide_ = false;
     int dragSlotIndex_ = -1;
     double dragCursorDipX_ = 0.0;
     bool dragOrderChanged_ = false;

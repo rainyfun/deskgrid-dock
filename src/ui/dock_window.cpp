@@ -3602,29 +3602,33 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     dragOutToDesktop_ = false;
     dragSlotIndex_ = -1;
     dragOrderChanged_ = false;
-    if (dragGhost_) dragGhost_->Hide();
+
+    const bool willRestoreOut = (wasDragging && wasDragOut && finalDragIdx >= 0 &&
+                                 finalDragIdx < dividerBeforeIndex_ &&
+                                 finalDragIdx < static_cast<int>(config_.items.size()) &&
+                                 slots_[static_cast<size_t>(finalDragIdx)].id != "explorer");
+    suppressGhostHide_ = willRestoreOut;
+    if (!willRestoreOut && dragGhost_) dragGhost_->Hide();
 
     if (GetCapture() == surface_.Handle()) {
         ReleaseCapture();
     }
 
-    if (wasDragging && wasDragOut && finalDragIdx >= 0 && finalDragIdx < dividerBeforeIndex_ &&
-        finalDragIdx < static_cast<int>(config_.items.size())) {
+    if (willRestoreOut) {
         POINT dropScreenPt{};
         GetCursorPos(&dropScreenPt);
         const std::wstring itemPath = slots_[static_cast<size_t>(finalDragIdx)].target.launchPath;
         const std::wstring itemName = slots_[static_cast<size_t>(finalDragIdx)].displayName;
-        const std::string itemId = slots_[static_cast<size_t>(finalDragIdx)].id;
-        if (itemId != "explorer") {
-            config_.items.erase(config_.items.begin() + finalDragIdx);
-            SaveNativeConfig();
-            DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
-            ReloadConfig(config_);
-            if (organizerPopup_ && organizerPopup_->IsVisible()) {
-                organizerPopup_->RefreshEntries(true);
-            }
-            return;
+        config_.items.erase(config_.items.begin() + finalDragIdx);
+        SaveNativeConfig();
+        DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
+        suppressGhostHide_ = false;
+        if (dragGhost_) dragGhost_->Hide();
+        ReloadConfig(config_);
+        if (organizerPopup_ && organizerPopup_->IsVisible()) {
+            organizerPopup_->RefreshEntries(true);
         }
+        return;
     }
 
     if (wasDragging) {
@@ -3996,7 +4000,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_CAPTURECHANGED:
             pressSlotIndex_ = -1;
             dragOutToDesktop_ = false;
-            if (dragGhost_) dragGhost_->Hide();
+            if (dragGhost_ && !suppressGhostHide_) dragGhost_->Hide();
             if (draggingSlot_) {
                 draggingSlot_ = false;
                 dragSlotIndex_ = -1;
