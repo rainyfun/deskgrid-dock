@@ -565,7 +565,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (gm <= 0) break;
             if (msg.message == WM_HOTKEY) {
                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
-                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
                 lastTick = std::chrono::steady_clock::now();
                 continue;
             }
@@ -582,7 +582,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             if (msg.message == WM_HOTKEY) {
                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
-                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
                 continue;
             }
             TranslateMessage(&msg);
@@ -614,7 +614,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                             }
                             if (msg.message == WM_HOTKEY) {
                                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
-                                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                                else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
                                 continue;
                             }
                             TranslateMessage(&msg);

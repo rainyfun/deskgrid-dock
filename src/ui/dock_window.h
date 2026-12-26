@@ -41,6 +41,7 @@ public:
 
     void ReloadConfig(const AppConfig& config);
     void ShowAndRaise();
+    void ToggleRevealByHotkey();
     void ShowTrayContextMenu(const POINT* anchorPt = nullptr);
     void SetDarkTheme(bool isDark);
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
@@ -157,6 +158,8 @@ private:
     bool themeOverrideDark_ = false;
     bool trashEmpty_ = true;
     bool hiddenByFullscreen_ = false;
+    bool manualRevealActive_ = false;
+    ULONGLONG manualRevealUntil_ = 0;
     bool menuBarHiddenByFs_ = false;
     bool surfaceShown_ = false;
     bool trackingLeave_ = false;

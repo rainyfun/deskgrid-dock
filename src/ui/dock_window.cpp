@@ -2203,6 +2203,32 @@ void DockWindow::ShowAndRaise() {
     RenderFrame(true);
 }
 
+void DockWindow::ToggleRevealByHotkey() {
+    if (!surface_.Handle()) return;
+    if (manualRevealActive_ && !hiddenByFullscreen_) {
+        manualRevealActive_ = false;
+        manualRevealUntil_ = 0;
+        OnForegroundCheckTick();
+        return;
+    }
+
+    manualRevealActive_ = true;
+    manualRevealUntil_ = GetTickCount64() + 5000;
+    hiddenByFullscreen_ = false;
+    if (!surfaceShown_) {
+        surface_.Show(SW_SHOWNOACTIVATE);
+        surfaceShown_ = true;
+    }
+    SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (showProgress_ < 0.05) {
+        showVel_ = 1.8; // Crisp upward spring pop-in impulse!
+    }
+    forceRedraw_ = true;
+    animRunning_ = true;
+    RenderFrame(true);
+}
+
 bool DockWindow::IsScreenPointOnTrash(POINT screenPt) const {
     if (!surface_.Handle() || hiddenByFullscreen_ || showProgress_ < 0.5) return false;
     POINT clientPt = screenPt;
@@ -2682,9 +2708,27 @@ void DockWindow::OnForegroundCheckTick() {
         return; // Keep current state when DeskGrid's own popups/modals are active.
     }
 
-    const bool shouldHideDock =
+    bool shouldHideDock =
         (mode == ForegroundHideMode::Maximized || mode == ForegroundHideMode::TrueFullscreen);
     const bool shouldHideMenuBar = (mode == ForegroundHideMode::TrueFullscreen);
+
+    if (manualRevealActive_) {
+        const ULONGLONG now = GetTickCount64();
+        double dx = 0.0, dy = 0.0;
+        POINT curPt{};
+        GetCursorPos(&curPt);
+        const bool onDock = IsCursorInActiveDockRect(dx, dy);
+        const bool onSwitcher = (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt));
+        if (onDock || onSwitcher) {
+            manualRevealUntil_ = (std::max)(manualRevealUntil_, now + 1500);
+        }
+        if (now < manualRevealUntil_) {
+            shouldHideDock = false;
+        } else {
+            manualRevealActive_ = false;
+            manualRevealUntil_ = 0;
+        }
+    }
 
     if (shouldHideDock != hiddenByFullscreen_) {
         hiddenByFullscreen_ = shouldHideDock;
@@ -3306,6 +3350,9 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
 
     auto& slot = slots_[static_cast<size_t>(idx)];
     HideWindowSwitcher();
+    // Clicking an icon completes any temporary hotkey reveal so fullscreen auto-hide resumes cleanly.
+    manualRevealActive_ = false;
+    manualRevealUntil_ = 0;
     // Subtle launch bounce feedback.
     slot.bounceVel = -7.5;
     animRunning_ = true;
