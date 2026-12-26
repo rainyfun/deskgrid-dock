@@ -53,6 +53,49 @@ const wchar_t* TabLabel(SettingsTab t) {
     return L"设置";
 }
 
+const wchar_t* NewWindowTriggerLabel(const std::string& trigger) {
+    if (trigger == "middle") return L"仅鼠标中键";
+    if (trigger == "shift")  return L"仅 Shift+左键";
+    if (trigger == "ctrl")   return L"Ctrl+左键";
+    if (trigger == "off")    return L"已关闭";
+    return L"中键 / Shift+左键";
+}
+
+std::string FormatCapturedHotkey(UINT vk) {
+    const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (!ctrl && !alt && !shift) return "";
+
+    std::string key;
+    if (vk >= 'A' && vk <= 'Z') {
+        key.push_back(static_cast<char>(vk));
+    } else if (vk >= '0' && vk <= '9') {
+        key.push_back(static_cast<char>(vk));
+    } else if (vk >= VK_F1 && vk <= VK_F12) {
+        key = "F" + std::to_string(vk - VK_F1 + 1);
+    } else {
+        switch (vk) {
+            case VK_OEM_COMMA:  key = ","; break;
+            case VK_OEM_PERIOD: key = "."; break;
+            case VK_OEM_2:      key = "/"; break;
+            case VK_OEM_1:      key = ";"; break;
+            case VK_OEM_MINUS:  key = "-"; break;
+            case VK_OEM_PLUS:   key = "="; break;
+            case VK_SPACE:      key = "Space"; break;
+            case VK_TAB:        key = "Tab"; break;
+            default: return "";
+        }
+    }
+
+    std::string out;
+    if (ctrl)  out += "Ctrl+";
+    if (alt)   out += "Alt+";
+    if (shift) out += "Shift+";
+    out += key;
+    return out;
+}
+
 double QueryOwnPrivateMB() {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof(pmc);
@@ -162,6 +205,7 @@ void SettingsWindow::UpdateSettingsSnapshot(const AppSettings& settings) {
 void SettingsWindow::Hide() {
     if (!created_ || !visible_) return;
     draggingSlider_ = HitKind::None;
+    recordingHotkey_ = HitKind::None;
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
@@ -326,11 +370,44 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
+        case WM_SYSKEYDOWN: {
+            const UINT vk = static_cast<UINT>(wParam);
+            if (recordingHotkey_ != HitKind::None) {
+                if (vk == VK_ESCAPE) {
+                    recordingHotkey_ = HitKind::None;
+                    Render(true);
+                    return 0;
+                }
+                if (vk == VK_BACK || vk == VK_DELETE) {
+                    if (recordingHotkey_ == HitKind::HotkeySettings) settings_.settingsShortcut.clear();
+                    else if (recordingHotkey_ == HitKind::HotkeyDockReveal) settings_.dockRevealShortcut.clear();
+                    recordingHotkey_ = HitKind::None;
+                    EmitSettingsApplied();
+                    Render(true);
+                    return 0;
+                }
+                if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                    vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU    ||
+                    vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT   ||
+                    vk == VK_LWIN    || vk == VK_RWIN) {
+                    return 0;
+                }
+                const std::string formatted = FormatCapturedHotkey(vk);
+                if (!formatted.empty()) {
+                    if (recordingHotkey_ == HitKind::HotkeySettings) settings_.settingsShortcut = formatted;
+                    else if (recordingHotkey_ == HitKind::HotkeyDockReveal) settings_.dockRevealShortcut = formatted;
+                    recordingHotkey_ = HitKind::None;
+                    EmitSettingsApplied();
+                    Render(true);
+                }
+                return 0;
+            }
+            if (vk == VK_ESCAPE) {
                 Hide();
                 return 0;
             }
             break;
+        }
         case WM_CLOSE:
             Hide();
             return 0;
@@ -383,6 +460,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         const auto nextTab = static_cast<SettingsTab>(it->index);
                         if (nextTab != activeTab_) {
                             activeTab_ = nextTab;
+                            recordingHotkey_ = HitKind::None;
                             Render(true);
                         }
                         return 0;
@@ -435,9 +513,49 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case HitKind::BtnReloadConfig:
                         if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
                         return 0;
+                    case HitKind::HotkeySettings:
+                    case HitKind::HotkeyDockReveal:
+                        recordingHotkey_ = (recordingHotkey_ == it->kind) ? HitKind::None : it->kind;
+                        Render(true);
+                        return 0;
+                    case HitKind::BtnResetShortcuts:
+                        recordingHotkey_ = HitKind::None;
+                        settings_.settingsShortcut = "Alt+,";
+                        settings_.dockRevealShortcut = "Alt+D";
+                        settings_.newWindowTrigger = "middle-or-shift";
+                        settings_.hoverSwitcherEnabled = true;
+                        settings_.dragReorderEnabled = true;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::CycleNewWindowTrigger: {
+                        static const char* kModes[5] = {"middle-or-shift", "middle", "shift", "ctrl", "off"};
+                        int cur = 0;
+                        for (int m = 0; m < 5; ++m) {
+                            if (settings_.newWindowTrigger == kModes[m]) { cur = m; break; }
+                        }
+                        settings_.newWindowTrigger = kModes[(cur + 1) % 5];
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    }
+                    case HitKind::SwitchHoverSwitcher:
+                        settings_.hoverSwitcherEnabled = !settings_.hoverSwitcherEnabled;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::SwitchDragReorder:
+                        settings_.dragReorderEnabled = !settings_.dragReorderEnabled;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
                     default:
                         break;
                 }
+            }
+            if (recordingHotkey_ != HitKind::None) {
+                recordingHotkey_ = HitKind::None;
+                Render(true);
             }
             return 0;
         }
@@ -908,58 +1026,123 @@ void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& b
 void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
     const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
     const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+    const D2D1_COLOR_F blue = isDark_ ? Rgba(96, 165, 250, 1.0f) : Rgba(0, 102, 220, 1.0f);
 
-    auto drawShortcutCard = [&](float topY, const wchar_t* sectionTitle,
-                                const wchar_t* const titles[3], const wchar_t* const hints[3]) -> float {
-        brush_->SetColor(muted);
-        rt->DrawTextW(sectionTitle, static_cast<UINT32>(wcslen(sectionTitle)), fontSection_.Get(),
-                      D2D1::RectF(body.left + 4.0f, topY, body.right, topY + 18.0f), brush_.Get());
+    // Section 1 Header + Reset button
+    const wchar_t* s1Label = L"全局快捷键（点击录制，Esc 取消，Backspace 清空）";
+    brush_->SetColor(muted);
+    rt->DrawTextW(s1Label, static_cast<UINT32>(wcslen(s1Label)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top + 2.0f, body.right - 78.0f, body.top + 20.0f), brush_.Get());
 
-        const D2D1_RECT_F card = D2D1::RectF(body.left, topY + 24.0f, body.right, topY + 24.0f + 150.0f);
-        DrawInsetCard(rt, card);
+    const D2D1_RECT_F resetRc = D2D1::RectF(body.right - 72.0f, body.top, body.right, body.top + 22.0f);
+    const bool resetHov = (hoverKind_ == HitKind::BtnResetShortcuts);
+    brush_->SetColor(resetHov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.14f) : (isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.05f)));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(resetRc, 6.0f, 6.0f), brush_.Get());
+    brush_->SetColor(resetHov ? blue : muted);
+    const wchar_t* resetTxt = L"恢复默认";
+    rt->DrawTextW(resetTxt, static_cast<UINT32>(wcslen(resetTxt)), fontBadge_.Get(), resetRc, brush_.Get());
+    hits_.push_back({HitKind::BtnResetShortcuts, resetRc, 0});
 
-        for (int i = 0; i < 3; ++i) {
-            const float y0 = card.top + i * 50.0f;
-            if (i > 0) {
-                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
-                rt->DrawLine(D2D1::Point2F(card.left + 14.0f, y0 + 0.5f), D2D1::Point2F(card.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
-            }
-            brush_->SetColor(fg);
-            rt->DrawTextW(titles[i], static_cast<UINT32>(wcslen(titles[i])), fontRowTitle_.Get(),
-                          D2D1::RectF(card.left + 14.0f, y0, card.left + 230.0f, y0 + 50.0f), brush_.Get());
+    // Card 1: Global Hotkeys (2 rows * 54 DIP = 108 DIP)
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 28.0f, body.right, body.top + 28.0f + 108.0f);
+    DrawInsetCard(rt, c1);
 
-            const D2D1_RECT_F pillBg = D2D1::RectF(card.right - 224.0f, y0 + 13.0f, card.right - 14.0f, y0 + 37.0f);
-            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.045f));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(pillBg, 7.0f, 7.0f), brush_.Get());
-            brush_->SetColor(isDark_ ? Rgba(203, 213, 225, 0.96f) : Rgba(71, 85, 105, 0.96f));
-            rt->DrawTextW(hints[i], static_cast<UINT32>(wcslen(hints[i])), fontCenter_.Get(), pillBg, brush_.Get());
+    auto drawHotkeyRow = [&](float y0, bool sep, const wchar_t* title, const wchar_t* sub,
+                             const std::string& val, HitKind hk) {
+        if (sep) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawLine(D2D1::Point2F(c1.left + 14.0f, y0 + 0.5f), D2D1::Point2F(c1.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
         }
-        return card.bottom;
+        brush_->SetColor(fg);
+        rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
+                      D2D1::RectF(c1.left + 14.0f, y0 + 8.0f, c1.right - 180.0f, y0 + 28.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
+                      D2D1::RectF(c1.left + 14.0f, y0 + 28.0f, c1.right - 180.0f, y0 + 46.0f), brush_.Get());
+
+        const bool recording = (recordingHotkey_ == hk);
+        const bool hov = (hoverKind_ == hk);
+        const D2D1_RECT_F pill = D2D1::RectF(c1.right - 166.0f, y0 + 13.0f, c1.right - 14.0f, y0 + 41.0f);
+        if (recording) {
+            brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.24f : 0.13f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(Rgba(0, 122, 255, 0.90f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get(), 1.3f);
+        } else {
+            brush_->SetColor(hov ? Rgba(0, 122, 255, isDark_ ? 0.16f : 0.09f) : (isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.055f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(hov ? Rgba(0, 122, 255, 0.65f) : (isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.11f)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        }
+        const std::wstring txt = recording
+            ? L"请按下组合键…"
+            : (val.empty() ? L"未设置" : AppLauncher::Utf8ToWide(val));
+        brush_->SetColor(recording ? blue : (val.empty() ? muted : fg));
+        rt->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()),
+                      (recording || !val.empty()) ? fontCenterBold_.Get() : fontCenter_.Get(),
+                      pill, brush_.Get());
+        hits_.push_back({hk, pill, 0});
     };
 
-    const wchar_t* s1Titles[3] = {
-        L"为已打开应用新开窗口",
-        L"多窗口 / 双开账号切换与备注",
-        L"打开应用右键菜单",
-    };
-    const wchar_t* s1Hints[3] = {
-        L"中键 或 Shift + 左键",
-        L"悬停图标 → 右键行备注",
-        L"右键 Dock 图标",
-    };
-    const float c1Bottom = drawShortcutCard(body.top + 4.0f, L"Dock 图标与多窗口", s1Titles, s1Hints);
+    drawHotkeyRow(c1.top, false, L"打开设置面板", L"随时呼出 DeskGrid 设置窗口",
+                  settings_.settingsShortcut, HitKind::HotkeySettings);
+    drawHotkeyRow(c1.top + 54.0f, true, L"呼出 / 切换 Dock 栏", L"在全屏或隐藏时快速显示 Dock",
+                  settings_.dockRevealShortcut, HitKind::HotkeyDockReveal);
 
-    const wchar_t* s2Titles[3] = {
-        L"Dock 图标拖拽排序",
-        L"文件移入回收站",
-        L"快速打开设置面板",
+    // Section 2 Header
+    const float s2y = c1.bottom + 20.0f;
+    const wchar_t* s2Label = L"Dock 鼠标手势";
+    brush_->SetColor(muted);
+    rt->DrawTextW(s2Label, static_cast<UINT32>(wcslen(s2Label)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    // Card 2: Mouse Gestures (3 rows * 58 DIP = 174 DIP)
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 174.0f);
+    DrawInsetCard(rt, c2);
+
+    // Row 1: New window trigger cycler
+    {
+        const float y0 = c2.top;
+        const wchar_t* t1 = L"新开应用窗口方式";
+        const wchar_t* sub1 = L"点击右侧按钮切换已运行应用的新开窗口手势";
+        brush_->SetColor(fg);
+        rt->DrawTextW(t1, static_cast<UINT32>(wcslen(t1)), fontRowTitle_.Get(),
+                      D2D1::RectF(c2.left + 14.0f, y0 + 10.0f, c2.right - 180.0f, y0 + 30.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(sub1, static_cast<UINT32>(wcslen(sub1)), fontRowSub_.Get(),
+                      D2D1::RectF(c2.left + 14.0f, y0 + 30.0f, c2.right - 180.0f, y0 + 48.0f), brush_.Get());
+
+        const bool hov = (hoverKind_ == HitKind::CycleNewWindowTrigger);
+        const D2D1_RECT_F pill = D2D1::RectF(c2.right - 166.0f, y0 + 15.0f, c2.right - 14.0f, y0 + 43.0f);
+        brush_->SetColor(hov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f) : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(hov ? Rgba(0, 122, 255, 0.80f) : (isDark_ ? Rgba(255, 255, 255, 0.15f) : Rgba(15, 23, 42, 0.12f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        const wchar_t* lbl = NewWindowTriggerLabel(settings_.newWindowTrigger);
+        brush_->SetColor(hov ? blue : fg);
+        rt->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), fontCenterBold_.Get(), pill, brush_.Get());
+        hits_.push_back({HitKind::CycleNewWindowTrigger, pill, 0});
+    }
+
+    auto drawSwitchRow = [&](float y0, const wchar_t* title, const wchar_t* sub, bool onVal, HitKind swKind) {
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+        rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, y0 + 0.5f), D2D1::Point2F(c2.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
+        brush_->SetColor(fg);
+        rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
+                      D2D1::RectF(c2.left + 14.0f, y0 + 10.0f, c2.right - 80.0f, y0 + 30.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
+                      D2D1::RectF(c2.left + 14.0f, y0 + 30.0f, c2.right - 80.0f, y0 + 48.0f), brush_.Get());
+        const float cy = y0 + 29.0f;
+        const D2D1_RECT_F swRc = D2D1::RectF(c2.right - 52.0f, cy - 11.0f, c2.right - 14.0f, cy + 11.0f);
+        DrawSwitch(rt, swRc, onVal);
+        hits_.push_back({swKind, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
     };
-    const wchar_t* s2Hints[3] = {
-        L"按住图标左右拖动",
-        L"拖放至回收站图标",
-        L"点击后台图标 或 右键 Dock 空白处",
-    };
-    drawShortcutCard(c1Bottom + 20.0f, L"拖拽、回收站与设置", s2Titles, s2Hints);
+
+    drawSwitchRow(c2.top + 58.0f, L"多窗口悬停预览浮卡", L"悬停已运行图标时展开窗口与双开账号列表",
+                  settings_.hoverSwitcherEnabled, HitKind::SwitchHoverSwitcher);
+    drawSwitchRow(c2.top + 116.0f, L"Dock 图标拖拽排序", L"按住 Dock 应用图标左右拖动调整顺序",
+                  settings_.dragReorderEnabled, HitKind::SwitchDragReorder);
 }
 
 void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
@@ -1057,16 +1240,20 @@ void SettingsWindow::Render(bool updateWindow) {
 
     const D2D1_RECT_F win = D2D1::RectF(kPad, kPad - 2.0f, kPad + kWinW, kPad - 2.0f + kWinH);
 
-    // 1. Multi-pass soft ambient shadow
+    // 1. Silky 8-pass soft ambient shadow (pure black, zero dark-mode grey halo banding)
     struct Sh { float ex; float ey; float oy; float a; };
     const Sh shs[] = {
-        {14.0f, 12.0f, 9.0f, isDark_ ? 0.14f : 0.045f},
-        {9.0f,  8.0f,  6.5f, isDark_ ? 0.18f : 0.055f},
-        {5.0f,  4.5f,  4.0f, isDark_ ? 0.22f : 0.068f},
-        {2.0f,  2.0f,  2.0f, isDark_ ? 0.26f : 0.075f},
+        {8.5f, 7.5f, 5.5f, isDark_ ? 0.012f : 0.008f},
+        {7.0f, 6.2f, 4.6f, isDark_ ? 0.015f : 0.010f},
+        {5.6f, 5.0f, 3.8f, isDark_ ? 0.018f : 0.012f},
+        {4.4f, 3.9f, 3.0f, isDark_ ? 0.022f : 0.015f},
+        {3.3f, 2.9f, 2.3f, isDark_ ? 0.026f : 0.018f},
+        {2.4f, 2.1f, 1.7f, isDark_ ? 0.030f : 0.020f},
+        {1.6f, 1.4f, 1.1f, isDark_ ? 0.032f : 0.022f},
+        {0.9f, 0.8f, 0.6f, isDark_ ? 0.034f : 0.024f},
     };
     for (const auto& s : shs) {
-        brush_->SetColor(D2D1::ColorF(0.03f, 0.06f, 0.14f, s.a));
+        brush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, s.a));
         rt->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(win.left - s.ex, win.top + s.oy - s.ey * 0.35f,
                                           win.right + s.ex, win.bottom + s.oy + s.ey * 0.65f),
@@ -1189,9 +1376,9 @@ void SettingsWindow::Render(bool updateWindow) {
     }
 
     // 3. Outer specular & hairline border
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.88f));
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(255, 255, 255, 0.88f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(win.left + 0.8f, win.top + 0.8f, win.right - 0.8f, win.bottom - 0.8f), kWinRadius - 0.8f, kWinRadius - 0.8f), brush_.Get(), 1.0f);
-    brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.36f) : Rgba(15, 23, 42, 0.10f));
+    brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.42f) : Rgba(15, 23, 42, 0.08f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(win, kWinRadius, kWinRadius), brush_.Get(), 0.9f);
 
     surface_.EndDrawAndPresent(updateWindow);

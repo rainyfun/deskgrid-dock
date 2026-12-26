@@ -175,7 +175,8 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
-                "dockRevealShortcut"
+                "dockRevealShortcut", "settingsShortcut", "newWindowTrigger",
+                "hoverSwitcherEnabled", "dragReorderEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
             ReadField(s, "magnifyScale", cfg.settings.magnifyScale);
@@ -197,6 +198,10 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "hubShortcut", cfg.settings.hubShortcut);
             ReadField(s, "dockRevealMode", cfg.settings.dockRevealMode);
             ReadField(s, "dockRevealShortcut", cfg.settings.dockRevealShortcut);
+            ReadField(s, "settingsShortcut", cfg.settings.settingsShortcut);
+            ReadField(s, "newWindowTrigger", cfg.settings.newWindowTrigger);
+            ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
+            ReadField(s, "dragReorderEnabled", cfg.settings.dragReorderEnabled);
             cfg.settings.extra = ExtractExtra(s, known);
         }
 
@@ -272,6 +277,10 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"hubShortcut", config.settings.hubShortcut},
         {"dockRevealMode", config.settings.dockRevealMode},
         {"dockRevealShortcut", config.settings.dockRevealShortcut},
+        {"settingsShortcut", config.settings.settingsShortcut},
+        {"newWindowTrigger", config.settings.newWindowTrigger},
+        {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
+        {"dragReorderEnabled", config.settings.dragReorderEnabled},
     };
     MergeExtra(settingsJson, config.settings.extra);
     root["settings"] = std::move(settingsJson);

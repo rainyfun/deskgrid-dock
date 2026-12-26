@@ -210,6 +210,63 @@ void ApplyLaunchAtLogin(bool enable) {
     RegCloseKey(hKey);
 }
 
+constexpr int kHotkeyOpenSettings = 1;
+constexpr int kHotkeyDockReveal = 2;
+
+bool ParseHotkeyString(const std::string& spec, UINT& outMods, UINT& outVk) {
+    outMods = 0;
+    outVk = 0;
+    if (spec.empty()) return false;
+
+    size_t start = 0;
+    std::vector<std::string> parts;
+    while (start <= spec.size()) {
+        const size_t plus = spec.find('+', start);
+        std::string tok = (plus == std::string::npos) ? spec.substr(start) : spec.substr(start, plus - start);
+        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+        if (!tok.empty()) parts.push_back(tok);
+        if (plus == std::string::npos) break;
+        start = plus + 1;
+    }
+    if (parts.empty()) return false;
+
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        std::string lower = parts[i];
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "ctrl" || lower == "control") outMods |= MOD_CONTROL;
+        else if (lower == "alt" || lower == "menu") outMods |= MOD_ALT;
+        else if (lower == "shift") outMods |= MOD_SHIFT;
+        else if (lower == "win" || lower == "meta" || lower == "super") outMods |= MOD_WIN;
+        else return false;
+    }
+    if (outMods == 0) return false;
+
+    const std::string& key = parts.back();
+    std::string kLower = key;
+    std::transform(kLower.begin(), kLower.end(), kLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (kLower.size() == 1) {
+        const char ch = kLower[0];
+        if (ch >= 'a' && ch <= 'z') { outVk = static_cast<UINT>(std::toupper(static_cast<unsigned char>(ch))); return true; }
+        if (ch >= '0' && ch <= '9') { outVk = static_cast<UINT>(ch); return true; }
+        if (ch == ',') { outVk = VK_OEM_COMMA; return true; }
+        if (ch == '.') { outVk = VK_OEM_PERIOD; return true; }
+        if (ch == '/') { outVk = VK_OEM_2; return true; }
+        if (ch == ';') { outVk = VK_OEM_1; return true; }
+        if (ch == '-') { outVk = VK_OEM_MINUS; return true; }
+        if (ch == '=') { outVk = VK_OEM_PLUS; return true; }
+        return false;
+    }
+    if (kLower == "space") { outVk = VK_SPACE; return true; }
+    if (kLower == "tab") { outVk = VK_TAB; return true; }
+    if (kLower.size() >= 2 && kLower[0] == 'f') {
+        const int fnum = std::atoi(kLower.c_str() + 1);
+        if (fnum >= 1 && fnum <= 12) { outVk = static_cast<UINT>(VK_F1 + fnum - 1); return true; }
+    }
+    return false;
+}
+
 int RunRenderSettingsPreview(
     HINSTANCE hInstance,
     const std::wstring& outPath,
@@ -364,11 +421,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::SettingsWindow settingsWin(ctx);
 
     dg::MenuBarCallbacks menuCbs;
+    auto applyGlobalHotkeys = [&]() {
+        UnregisterHotKey(nullptr, kHotkeyOpenSettings);
+        UnregisterHotKey(nullptr, kHotkeyDockReveal);
+        UINT mods = 0, vk = 0;
+        if (ParseHotkeyString(cfg.settings.settingsShortcut, mods, vk)) {
+            RegisterHotKey(nullptr, kHotkeyOpenSettings, mods | MOD_NOREPEAT, vk);
+        }
+        if (ParseHotkeyString(cfg.settings.dockRevealShortcut, mods, vk)) {
+            RegisterHotKey(nullptr, kHotkeyDockReveal, mods | MOD_NOREPEAT, vk);
+        }
+    };
     auto reloadAll = [&]() {
         dg::AppConfig next;
         if (dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), next)) {
             cfg = next;
             dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+            applyGlobalHotkeys();
             dock.ReloadConfig(cfg);
             menubar.SetDarkTheme(dock.IsDarkTheme(), true);
             menubar.RefreshStateAndDraw(true);
@@ -388,6 +457,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (cfg.settings.launchAtLogin != prevLogin) {
                 ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
             }
+            applyGlobalHotkeys();
             dock.ReloadConfig(cfg);
             menubar.SetDarkTheme(dock.IsDarkTheme(), true);
             settingsWin.UpdateTheme(dock.IsDarkTheme());
@@ -463,6 +533,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (cfg.settings.topMenuBar) {
         menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
     }
+    applyGlobalHotkeys();
 
     HANDLE waitTimer = CreateWaitableTimerExW(
         nullptr,
@@ -492,6 +563,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (!dock.IsAnimating()) {
             const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
             if (gm <= 0) break;
+            if (msg.message == WM_HOTKEY) {
+                if (msg.wParam == kHotkeyOpenSettings) openSettings();
+                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                lastTick = std::chrono::steady_clock::now();
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             lastTick = std::chrono::steady_clock::now();
@@ -502,6 +579,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (msg.message == WM_QUIT) {
                 running = false;
                 break;
+            }
+            if (msg.message == WM_HOTKEY) {
+                if (msg.wParam == kHotkeyOpenSettings) openSettings();
+                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                continue;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -530,6 +612,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                 running = false;
                                 break;
                             }
+                            if (msg.message == WM_HOTKEY) {
+                                if (msg.wParam == kHotkeyOpenSettings) openSettings();
+                                else if (msg.wParam == kHotkeyDockReveal) dock.ShowAndRaise();
+                                continue;
+                            }
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
@@ -549,6 +636,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CloseHandle(waitTimer);
     }
 
+    UnregisterHotKey(nullptr, kHotkeyOpenSettings);
+    UnregisterHotKey(nullptr, kHotkeyDockReveal);
     // Strict shutdown order: destroy Settings -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
     settingsWin.Destroy();
     menubar.Destroy();

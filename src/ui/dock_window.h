@@ -83,6 +83,7 @@ private:
         std::string id;
         std::wstring displayName;
         DockItemTarget target;
+        bool isSettings = false;
         bool isTrash = false;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         bool hasBitmap = false;

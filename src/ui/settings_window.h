@@ -75,6 +75,12 @@ private:
         SliderBottomOffset,
         BtnOpenConfigDir,
         BtnReloadConfig,
+        HotkeySettings,
+        HotkeyDockReveal,
+        BtnResetShortcuts,
+        CycleNewWindowTrigger,
+        SwitchHoverSwitcher,
+        SwitchDragReorder,
     };
 
     struct HitRect {
@@ -114,6 +120,7 @@ private:
     bool visible_ = false;
     bool isDark_ = false;
     bool hasCustomPosition_ = false;
+    HitKind recordingHotkey_ = HitKind::None;
 
     std::vector<HitRect> hits_;
     HitKind hoverKind_ = HitKind::None;

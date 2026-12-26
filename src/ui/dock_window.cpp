@@ -2041,6 +2041,13 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
 
     dividerBeforeIndex_ = static_cast<int>(slots_.size());
 
+    SlotState settingsSlot;
+    settingsSlot.id = "__settings__";
+    settingsSlot.displayName = L"设置";
+    settingsSlot.isSettings = true;
+    settingsSlot.target.id = "__settings__";
+    slots_.push_back(std::move(settingsSlot));
+
     SlotState trash;
     trash.id = "__trash__";
     trash.displayName = L"回收站";
@@ -2138,7 +2145,7 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
-        if (slot.isTrash) continue; // vector-rendered macOS Sonoma trash
+        if (slot.isTrash || slot.isSettings) continue; // vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
@@ -2936,7 +2943,7 @@ void DockWindow::OnMouseMove(int px, int py) {
     const double curDipX = static_cast<double>(px) / scale;
     (void)py;
 
-    if (pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
+    if (config_.settings.dragReorderEnabled && pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             HideWindowSwitcher();
             draggingSlot_ = true;
@@ -3065,7 +3072,7 @@ void DockWindow::HideWindowSwitcher() {
 }
 
 void DockWindow::UpdateWindowSwitcherForHover() {
-    if (draggingSlot_ || hiddenByFullscreen_ || !surface_.Handle()) {
+    if (!config_.settings.hoverSwitcherEnabled || draggingSlot_ || hiddenByFullscreen_ || !surface_.Handle()) {
         HideWindowSwitcher();
         return;
     }
@@ -3078,7 +3085,7 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     }
 
     const auto& slot = slots_[static_cast<size_t>(hoveredIndex_)];
-    if (slot.isTrash) {
+    if (slot.isTrash || slot.isSettings) {
         HideWindowSwitcher();
         return;
     }
@@ -3200,7 +3207,9 @@ void DockWindow::OnMiddleButtonUp(int px, int py) {
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
     auto& slot = slots_[static_cast<size_t>(idx)];
-    if (slot.isTrash) return;
+    if (slot.isTrash || slot.isSettings) return;
+    const std::string& trigger = config_.settings.newWindowTrigger;
+    if (trigger != "middle-or-shift" && trigger != "middle") return;
     slot.bounceVel = -7.5;
     animRunning_ = true;
     forceRedraw_ = true;
@@ -3219,7 +3228,10 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
         dragSlotIndex_ = -1;
         dragOrderChanged_ = false;
 
-        if (idx < dividerBeforeIndex_ && !slots_[static_cast<size_t>(idx)].isTrash) {
+        if (config_.settings.dragReorderEnabled &&
+            idx < dividerBeforeIndex_ &&
+            !slots_[static_cast<size_t>(idx)].isTrash &&
+            !slots_[static_cast<size_t>(idx)].isSettings) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             std::vector<int> divs;
             if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
@@ -3299,12 +3311,21 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     animRunning_ = true;
     forceRedraw_ = true;
 
+    if (slot.isSettings) {
+        if (onOpenSettings_) onOpenSettings_();
+        return;
+    }
+
     if (slot.isTrash) {
         AppLauncher::OpenRecycleBin();
         return;
     }
 
-    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+    const std::string& trigger = config_.settings.newWindowTrigger;
+    const bool shiftNewWin = ((trigger == "middle-or-shift" || trigger == "shift") &&
+                              (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    const bool ctrlNewWin = (trigger == "ctrl" && (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+    if (shiftNewWin || ctrlNewWin) {
         AppLauncher::LaunchNewInstance(slot.target);
         return;
     }
@@ -3375,35 +3396,13 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
-        // Right-clicking empty Dock shelf / divider opens a clean 1-item Settings menu.
-        const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
-        const double winDipH = static_cast<double>(surface_.Height()) / surface_.Scale();
-        std::vector<int> divs;
-        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
-        std::vector<double> curSizes;
-        curSizes.reserve(slots_.size());
-        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
-        const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
-        const double shelfLeft = winDipW * 0.5 - outerSpan * 0.5 - 14.0;
-        const double shelfRight = winDipW * 0.5 + outerSpan * 0.5 + 14.0;
-        const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
-        const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
-        if (dipX >= shelfLeft && dipX <= shelfRight && dipY >= shelfTop && dipY <= shelfBottom + 4.0) {
-            HideWindowSwitcher();
-            POINT screenPt{px, py};
-            ClientToScreen(surface_.Handle(), &screenPt);
-            pressSlotIndex_ = -1;
-            const int act = ShowDockItemGlassMenu(
-                ctx_, hInstance_, surface_.Handle(), screenPt, isDark_,
-                /*canNewWindow=*/false,
-                /*canOpenLocation=*/false,
-                /*canRemove=*/false,
-                /*settingsOnly=*/true);
-            pressSlotIndex_ = -1;
-            if (act == kDockActOpenSettings && onOpenSettings_) {
-                onOpenSettings_();
-            }
-        }
+        return;
+    }
+
+    if (slots_[static_cast<size_t>(idx)].isSettings) {
+        pressSlotIndex_ = -1;
+        HideWindowSwitcher();
+        if (onOpenSettings_) onOpenSettings_();
         return;
     }
 
@@ -4145,6 +4144,70 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                                     solidBrush_.Get(), 2.8f * (1.0f - r * 0.55f));
                 }
             }
+        } else if (s.isSettings) {
+            // macOS Sequoia-style brushed-metallic Settings icon
+            const float pad = sz * 0.04f;
+            const D2D1_RECT_F sq = D2D1::RectF(
+                iconRect.left + pad, iconRect.top + pad,
+                iconRect.right - pad, iconRect.bottom - pad);
+            const float rad = (sq.right - sq.left) * 0.225f;
+            const float scx = (sq.left + sq.right) * 0.5f;
+            const float scy = (sq.top + sq.bottom) * 0.5f;
+            const float bodySz = sq.right - sq.left;
+
+            // Soft squircle drop shadow
+            solidBrush_->SetColor(ColorFromRgba(0, 0, 0, isDark_ ? 0.28f : 0.14f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left, sq.top + 1.6f, sq.right, sq.bottom + 1.8f), rad, rad),
+                solidBrush_.Get());
+
+            // Metallic silver-slate vertical gradient backdrop
+            D2D1_GRADIENT_STOP bgStops[2] = {
+                {0.0f, isDark_ ? ColorFromRgba(128, 134, 146, 1.0f) : ColorFromRgba(236, 240, 246, 1.0f)},
+                {1.0f, isDark_ ? ColorFromRgba(72, 78, 90, 1.0f)    : ColorFromRgba(180, 188, 200, 1.0f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> bgSc;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(bgStops, 2, &bgSc)) && bgSc) {
+                ComPtr<ID2D1LinearGradientBrush> bgGb;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(scx, sq.top), D2D1::Point2F(scx, sq.bottom)),
+                        bgSc.Get(), &bgGb)) && bgGb) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(sq, rad, rad), bgGb.Get());
+                }
+            }
+            // Crisp specular rim
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.26f) : ColorFromRgba(255, 255, 255, 0.85f));
+            rt->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left + 0.8f, sq.top + 0.8f, sq.right - 0.8f, sq.bottom - 0.8f),
+                                  rad - 0.8f, rad - 0.8f),
+                solidBrush_.Get(), 1.0f);
+
+            // Recessed inner ring
+            const float outerR = bodySz * 0.34f;
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(34, 38, 46, 0.72f) : ColorFromRgba(78, 86, 98, 0.45f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR, outerR), solidBrush_.Get());
+
+            // 8 precision gear teeth
+            const float toothLen = bodySz * 0.095f;
+            const float toothStroke = (std::max)(2.0f, bodySz * 0.088f);
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(226, 232, 240, 0.96f) : ColorFromRgba(255, 255, 255, 0.98f));
+            for (int ti = 0; ti < 8; ++ti) {
+                const float ang = static_cast<float>(ti) * 0.78539816f;
+                const float ca = std::cos(ang);
+                const float sa = std::sin(ang);
+                rt->DrawLine(
+                    D2D1::Point2F(scx + ca * (outerR * 0.62f), scy + sa * (outerR * 0.62f)),
+                    D2D1::Point2F(scx + ca * (outerR * 0.62f + toothLen), scy + sa * (outerR * 0.62f + toothLen)),
+                    solidBrush_.Get(), toothStroke);
+            }
+            // Gear body ring
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(214, 222, 232, 0.95f) : ColorFromRgba(248, 250, 252, 0.98f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.76f, outerR * 0.76f), solidBrush_.Get());
+            // Center axle hole
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(62, 68, 80, 1.0f) : ColorFromRgba(128, 138, 152, 1.0f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get());
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.30f) : ColorFromRgba(70, 78, 92, 0.40f));
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get(), 0.9f);
         } else if (s.hasBitmap && s.bitmap) {
             rt->DrawBitmap(
                 s.bitmap.Get(),
@@ -4156,7 +4219,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         }
 
         // Running / foreground / minimized indicator dot.
-        if (!s.isTrash && !isDraggedTop) {
+        if (!s.isTrash && !s.isSettings && !isDraggedTop) {
             auto it = runningMap_.find(s.id);
             if (it != runningMap_.end()) {
                 const float dotY = shelfBottom - 6.0f;

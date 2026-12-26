@@ -43,6 +43,10 @@ struct AppSettings {
     std::string hubShortcut = "Ctrl+F";
     std::string dockRevealMode = "center-dwell";
     std::string dockRevealShortcut = "Alt+D";
+    std::string settingsShortcut = "Alt+,";
+    std::string newWindowTrigger = "middle-or-shift";
+    bool hoverSwitcherEnabled = true;
+    bool dragReorderEnabled = true;
     nlohmann::json extra = nlohmann::json::object();
 };
 
