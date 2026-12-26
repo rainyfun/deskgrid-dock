@@ -1925,6 +1925,10 @@ void DockWindow::Destroy() {
         organizerPopup_->Destroy();
         organizerPopup_.reset();
     }
+    if (folderStackPopup_) {
+        folderStackPopup_->Destroy();
+        folderStackPopup_.reset();
+    }
     if (dragGhost_) {
         dragGhost_->Destroy();
         dragGhost_.reset();
@@ -2041,8 +2045,11 @@ std::vector<int> DockWindow::DividerIndices() const {
     if (appStartIndex_ > 0 && appStartIndex_ < n) {
         divs.push_back(appStartIndex_);
     }
-    if (appEndIndex_ > appStartIndex_ && appEndIndex_ < n) {
-        divs.push_back(appEndIndex_);
+    if (folderEndIndex_ > folderStartIndex_ && folderStartIndex_ > appStartIndex_ && folderStartIndex_ < n) {
+        divs.push_back(folderStartIndex_);
+    }
+    if (folderEndIndex_ > appStartIndex_ && folderEndIndex_ < n) {
+        divs.push_back(folderEndIndex_);
     }
     return divs;
 }
@@ -2100,15 +2107,31 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         slots_.push_back(std::move(ts));
     }
 
-    // Zone 2 (Middle user-managed applications)
+    // Partition config_.items stably into [Apps...] then [Folders...] so they stay neatly separated by a divider!
+    auto isFolderItem = [](const DockItem& it) -> bool {
+        if (it.id == "explorer") return false;
+        if (it.type == "folder") return true;
+        const std::wstring wp = AppLauncher::Utf8ToWide(it.path);
+        if (wp.empty()) return false;
+        const DWORD attrs = GetFileAttributesW(wp.c_str());
+        return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    };
+    std::stable_partition(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+        return !isFolderItem(it);
+    });
+
+    // Zone 2 (Middle user-managed applications) + Zone 3 (Separated Folder Stacks)
     appStartIndex_ = static_cast<int>(slots_.size());
-    for (const auto& it : config.items) {
+    int appEnd = appStartIndex_;
+    for (const auto& it : config_.items) {
+        const bool isFolder = isFolderItem(it);
         SlotState slot;
         slot.id = it.id;
         slot.displayName = AppLauncher::Utf8ToWide(it.name);
+        slot.isFolderStack = isFolder;
         slot.target.id = it.id;
         slot.target.launchPath = AppLauncher::Utf8ToWide(it.path);
-        if (it.id != "explorer") {
+        if (!isFolder && it.id != "explorer") {
             slot.target.launchPath = IconLoader::ResolveExistingOrFallbackPath(slot.target.launchPath);
             const std::wstring resolved = IconLoader::ResolveShortcutTarget(slot.target.launchPath);
             if (!resolved.empty()) {
@@ -2120,10 +2143,15 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         }
         items_.push_back(slot.target);
         slots_.push_back(std::move(slot));
+        if (!isFolder) {
+            ++appEnd;
+        }
     }
-    appEndIndex_ = static_cast<int>(slots_.size());
+    appEndIndex_ = appEnd;
+    folderStartIndex_ = appEnd;
+    folderEndIndex_ = static_cast<int>(slots_.size());
 
-    // Zone 3 (Right): 回收站
+    // Zone 4 (Right): 回收站
     SlotState trash;
     trash.id = "__trash__";
     trash.displayName = L"回收站";
@@ -2220,7 +2248,7 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
-        if (IsSystemSlot(slot)) continue; // vector-rendered macOS icons
+        if (IsSystemSlot(slot) || slot.isFolderStack) continue; // custom vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
@@ -2311,6 +2339,9 @@ void DockWindow::SetDarkTheme(bool isDark) {
     themeOverrideDark_ = isDark;
     if (organizerPopup_) {
         organizerPopup_->UpdateTheme(isDark_);
+    }
+    if (folderStackPopup_) {
+        folderStackPopup_->UpdateTheme(isDark_);
     }
     DetectTheme();
     RenderFrame(!hiddenByFullscreen_);
@@ -2471,11 +2502,10 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         } else if (DesktopOrganizer::Instance().FindByArchivedPath(p)) {
             DesktopOrganizer::Instance().SetPinnedStateForPath(p, true);
         }
+        const bool isDir = (GetFileAttributesW(finalPath.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (displayName.empty()) {
             std::filesystem::path fp(finalPath);
-            displayName = (GetFileAttributesW(finalPath.c_str()) & FILE_ATTRIBUTE_DIRECTORY)
-                ? fp.filename().wstring()
-                : fp.stem().wstring();
+            displayName = isDir ? fp.filename().wstring() : fp.stem().wstring();
         }
         const std::string utf8Path = AppLauncher::WideToUtf8(finalPath);
         const bool alreadyPinned = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
@@ -2483,8 +2513,8 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         });
         if (!alreadyPinned) {
             DockItem item;
-            item.id = "custom_" + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
-            item.type = "app";
+            item.id = (isDir ? "folder_" : "custom_") + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
+            item.type = isDir ? "folder" : "app";
             item.name = AppLauncher::WideToUtf8(displayName);
             item.path = utf8Path;
             pos = std::clamp(pos, 0, static_cast<int>(config_.items.size()));
@@ -3100,6 +3130,7 @@ void DockWindow::OnForegroundCheckTick() {
         const bool busyUi =
             (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt)) ||
             (organizerPopup_ && organizerPopup_->IsVisible()) ||
+            (folderStackPopup_ && folderStackPopup_->IsVisible()) ||
             trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || dockZoneDragHover_;
 
         const bool adjustingSettings = (isAdjustingSettings_ && isAdjustingSettings_());
@@ -3465,8 +3496,9 @@ void DockWindow::OnMouseMove(int px, int py) {
             }
         }
         const bool draggingLeft = IsLeftToolSlot(dragSlotIndex_);
-        const int zoneStart = draggingLeft ? 0 : appStartIndex_;
-        const int zoneEnd = draggingLeft ? appStartIndex_ : appEndIndex_;
+        const bool draggingFolder = IsFolderSlot(dragSlotIndex_);
+        const int zoneStart = draggingLeft ? 0 : (draggingFolder ? folderStartIndex_ : appStartIndex_);
+        const int zoneEnd = draggingLeft ? appStartIndex_ : (draggingFolder ? folderEndIndex_ : appEndIndex_);
         if (draggingSlot_ && (zoneEnd - zoneStart) > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const double centerX = winDipW * 0.5;
@@ -3870,6 +3902,26 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
+    if (slot.isFolderStack) {
+        if (!folderStackPopup_) {
+            folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
+        }
+        const RECT shelf = ComputeDockShelfScreenRect();
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+        const double winDipW = static_cast<double>(surface_.Width()) / scale;
+        const auto divs = DividerIndices();
+        std::vector<double> curSizes;
+        curSizes.reserve(slots_.size());
+        for (const auto& st : slots_) curSizes.push_back(st.currentSize);
+        const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+        POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(idx)] * scale)), 0};
+        ClientToScreen(surface_.Handle(), &anchor);
+        anchor.y = shelf.top;
+        folderStackPopup_->ToggleOrShow(hInstance_, slot.target.launchPath, slot.displayName, anchor, isDark_);
+        RenderFrame(true);
+        return;
+    }
+
     const std::string& trigger = config_.settings.newWindowTrigger;
     const bool shiftNewWin = ((trigger == "middle-or-shift" || trigger == "shift") &&
                               (GetKeyState(VK_SHIFT) & 0x8000) != 0);
@@ -3973,7 +4025,8 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const std::wstring slotName = slots_[static_cast<size_t>(idx)].displayName;
     const DockItemTarget slotTarget = slots_[static_cast<size_t>(idx)].target;
     const bool isExplorer = (slotId == "explorer");
-    const bool canNewWindow = (!isExplorer && runningMap_.find(slotId) != runningMap_.end());
+    const bool isFolder = slots_[static_cast<size_t>(idx)].isFolderStack;
+    const bool canNewWindow = (!isExplorer && !isFolder && runningMap_.find(slotId) != runningMap_.end());
 
     POINT screenPt{px, py};
     ClientToScreen(surface_.Handle(), &screenPt);
@@ -3996,7 +4049,7 @@ void DockWindow::OnRightButtonUp(int px, int py) {
             while (!newName.empty() && newName.front() == L' ') newName.erase(newName.begin());
             while (!newName.empty() && newName.back() == L' ') newName.pop_back();
             const int appIdx = UserAppIndex(idx);
-            if (!newName.empty() && IsUserAppSlot(idx) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
+            if (!newName.empty() && (IsUserAppSlot(idx) || IsFolderSlot(idx)) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
                 slots_[static_cast<size_t>(idx)].displayName = newName;
                 config_.items[static_cast<size_t>(appIdx)].name = AppLauncher::WideToUtf8(newName);
                 SaveNativeConfig();
@@ -4005,7 +4058,7 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         }
     } else if (act == kDockActRemove) {
         const int appIdx = UserAppIndex(idx);
-        if (!isExplorer && IsUserAppSlot(idx) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
+        if (!isExplorer && (IsUserAppSlot(idx) || IsFolderSlot(idx)) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
             config_.items.erase(config_.items.begin() + appIdx);
             SaveNativeConfig();
             ReloadConfig(config_);
@@ -4360,6 +4413,105 @@ void DockWindow::DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float s
         ? ColorFromRgba(255, 255, 255, 0.20f)
         : ColorFromRgba(15, 23, 42, 0.10f));
     rt->DrawRoundedRectangle(body, solidBrush_.Get(), 1.0f);
+}
+
+void DockWindow::DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& name, bool isOpen) {
+    const float w = rect.right - rect.left;
+    const float h = rect.bottom - rect.top;
+    const float cx = (rect.left + rect.right) * 0.5f;
+
+    // Soft drop shadow beneath folder silhouette
+    solidBrush_->SetColor(ColorFromRgba(15, 23, 42, isDark_ ? 0.34f : 0.16f));
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(
+            D2D1::RectF(rect.left + w * 0.08f, rect.bottom - h * 0.14f,
+                        rect.right - w * 0.08f, rect.bottom - h * 0.04f),
+            h * 0.05f, h * 0.05f),
+        solidBrush_.Get());
+
+    // Back folder tab (macOS Sequoia indigo-blue layered palette)
+    const D2D1_RECT_F tab = D2D1::RectF(
+        rect.left + w * 0.05f, rect.top + h * 0.14f,
+        rect.left + w * 0.44f, rect.top + h * 0.36f);
+    solidBrush_->SetColor(ColorFromRgba(67, 56, 202, 0.98f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(tab, h * 0.09f, h * 0.09f), solidBrush_.Get());
+
+    // Back body
+    const D2D1_RECT_F back = D2D1::RectF(
+        rect.left + w * 0.05f, rect.top + h * 0.23f,
+        rect.right - w * 0.05f, rect.bottom - h * 0.10f);
+    D2D1_GRADIENT_STOP bkStops[2] = {
+        {0.0f, ColorFromRgba(99, 102, 241, 1.0f)},
+        {1.0f, ColorFromRgba(67, 56, 202, 1.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> bkSc;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(bkStops, 2, &bkSc)) && bkSc) {
+        ComPtr<ID2D1LinearGradientBrush> bkGb;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx, back.top), D2D1::Point2F(cx, back.bottom)),
+                bkSc.Get(), &bkGb)) && bkGb) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(back, h * 0.13f, h * 0.13f), bkGb.Get());
+        }
+    }
+
+    // Subtle peeking paper edge inside folder
+    const D2D1_RECT_F paper = D2D1::RectF(
+        rect.left + w * 0.14f, rect.top + h * 0.27f,
+        rect.right - w * 0.14f, rect.top + h * 0.40f);
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, isOpen ? 0.95f : 0.72f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(paper, h * 0.05f, h * 0.05f), solidBrush_.Get());
+
+    // Front frosted pocket (lifted/tilted feel when open)
+    const float frontTopRatio = isOpen ? 0.37f : 0.33f;
+    const D2D1_RECT_F front = D2D1::RectF(
+        rect.left + w * 0.05f, rect.top + h * frontTopRatio,
+        rect.right - w * 0.05f, rect.bottom - h * 0.10f);
+    D2D1_GRADIENT_STOP frStops[2] = {
+        {0.0f, ColorFromRgba(129, 140, 248, 0.98f)},
+        {1.0f, ColorFromRgba(79, 70, 229, 0.99f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> frSc;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(frStops, 2, &frSc)) && frSc) {
+        ComPtr<ID2D1LinearGradientBrush> frGb;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx, front.top), D2D1::Point2F(cx, front.bottom)),
+                frSc.Get(), &frGb)) && frGb) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(front, h * 0.12f, h * 0.12f), frGb.Get());
+        }
+    }
+
+    // Crisp top specular rim on front pocket
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.46f));
+    rt->DrawLine(
+        D2D1::Point2F(front.left + w * 0.09f, front.top + 1.0f),
+        D2D1::Point2F(front.right - w * 0.09f, front.top + 1.0f),
+        solidBrush_.Get(), 1.1f);
+
+    // Subtle smart center glyph embossed in crisp white
+    std::wstring lo = name;
+    for (auto& ch : lo) ch = static_cast<wchar_t>(::towlower(ch));
+    const float gcy = (front.top + front.bottom) * 0.5f + h * 0.01f;
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.88f));
+    const float st = (std::max)(1.6f, w * 0.044f);
+    if (lo.find(L"下载") != std::wstring::npos || lo.find(L"download") != std::wstring::npos) {
+        rt->DrawLine(D2D1::Point2F(cx, gcy - h * 0.10f), D2D1::Point2F(cx, gcy + h * 0.08f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.09f, gcy + h * 0.01f), D2D1::Point2F(cx, gcy + h * 0.09f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx + w * 0.09f, gcy + h * 0.01f), D2D1::Point2F(cx, gcy + h * 0.09f), solidBrush_.Get(), st);
+    } else if (lo.find(L"图") != std::wstring::npos || lo.find(L"photo") != std::wstring::npos ||
+               lo.find(L"pic") != std::wstring::npos || lo.find(L"img") != std::wstring::npos) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - w * 0.07f, gcy - h * 0.05f), w * 0.038f, w * 0.038f), solidBrush_.Get());
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy + h * 0.08f), D2D1::Point2F(cx - w * 0.02f, gcy - h * 0.01f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.02f, gcy - h * 0.01f), D2D1::Point2F(cx + w * 0.04f, gcy + h * 0.04f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx + w * 0.04f, gcy + h * 0.04f), D2D1::Point2F(cx + w * 0.12f, gcy - h * 0.03f), solidBrush_.Get(), st);
+    } else if (lo.find(L"文档") != std::wstring::npos || lo.find(L"doc") != std::wstring::npos ||
+               lo.find(L"项目") != std::wstring::npos || lo.find(L"work") != std::wstring::npos) {
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy - h * 0.04f), D2D1::Point2F(cx + w * 0.12f, gcy - h * 0.04f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy + h * 0.04f), D2D1::Point2F(cx + w * 0.06f, gcy + h * 0.04f), solidBrush_.Get(), st);
+    } else {
+        // Clean minimal stack lines
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.11f, gcy - h * 0.03f), D2D1::Point2F(cx + w * 0.11f, gcy - h * 0.03f), solidBrush_.Get(), st);
+        rt->DrawLine(D2D1::Point2F(cx - w * 0.08f, gcy + h * 0.045f), D2D1::Point2F(cx + w * 0.08f, gcy + h * 0.045f), solidBrush_.Get(), st);
+    }
 }
 
 void DockWindow::DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool isEmpty) {
@@ -4949,6 +5101,15 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get());
             solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.30f) : ColorFromRgba(70, 78, 92, 0.40f));
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get(), 0.9f);
+        } else if (s.isFolderStack) {
+            const bool isOpen = (folderStackPopup_ && folderStackPopup_->IsVisible() &&
+                                 _wcsicmp(folderStackPopup_->ActiveRootPath().c_str(), s.target.launchPath.c_str()) == 0);
+            DrawFolderStackVector(rt, iconRect, s.displayName, isOpen);
+            if (isOpen && !isDraggedTop) {
+                const float dotY = shelfBottom - 6.0f;
+                solidBrush_->SetColor(ColorFromRgba(99, 102, 241, 1.0f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, dotY), 2.5f, 2.5f), solidBrush_.Get());
+            }
         } else if (s.hasBitmap && s.bitmap) {
             rt->DrawBitmap(
                 s.bitmap.Get(),

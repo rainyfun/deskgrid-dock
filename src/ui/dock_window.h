@@ -20,6 +20,7 @@
 #include "sys/system_status.h"
 #include "ui/dock_magnify.h"
 #include "ui/drag_ghost.h"
+#include "ui/folder_stack_popup.h"
 #include "ui/organizer_popup.h"
 
 namespace dg {
@@ -108,6 +109,7 @@ private:
         bool isSpotlight = false;
         bool isOrganizer = false;
         bool isSettings = false;
+        bool isFolderStack = false;
         bool isTrash = false;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         bool hasBitmap = false;
@@ -155,6 +157,7 @@ private:
     void RemoveSystemTrayIcon();
 
     void DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float shelfTop, float shelfW, float shelfH);
+    void DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& name, bool isOpen);
     void DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool isEmpty);
     void DrawFallbackIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& label);
     void DrawTooltip(ID2D1DCRenderTarget* rt, const std::wstring& text, float centerX, float anchorTopY, float winW);
@@ -168,11 +171,14 @@ private:
     std::vector<DockItemTarget> items_;
     std::unordered_map<std::string, RunningEntry> runningMap_;
 
-    int appStartIndex_ = 3; // first user app slot (after Spotlight, Organizer, Settings)
-    int appEndIndex_ = 3;   // one past last user app slot (equals Recycle Bin index)
+    int appStartIndex_ = 3;    // first user app slot (after left tools)
+    int appEndIndex_ = 3;      // one past last user app slot (equals folderStartIndex_)
+    int folderStartIndex_ = 3; // first folder stack slot (separated from apps!)
+    int folderEndIndex_ = 3;   // one past last folder stack slot (equals Recycle Bin index)
     std::vector<int> DividerIndices() const;
     bool IsLeftToolSlot(int slotIdx) const { return slotIdx >= 0 && slotIdx < appStartIndex_; }
     bool IsUserAppSlot(int slotIdx) const { return slotIdx >= appStartIndex_ && slotIdx < appEndIndex_; }
+    bool IsFolderSlot(int slotIdx) const { return slotIdx >= folderStartIndex_ && slotIdx < folderEndIndex_; }
     int UserAppIndex(int slotIdx) const { return slotIdx - appStartIndex_; }
     static bool IsSystemSlot(const SlotState& s) { return s.isSpotlight || s.isOrganizer || s.isSettings || s.isTrash; }
     double preferredIconSize_ = magnify::BASE_SIZE;
@@ -219,8 +225,9 @@ private:
     double trashHoverPhase_ = 0.0;
     double trashDropAnim_ = 0.0;
 
-    // Organizer popup panel & screen-wide drag ghost
+    // Organizer popup panel, Folder Stack popover & screen-wide drag ghost
     std::unique_ptr<OrganizerPopup> organizerPopup_;
+    std::unique_ptr<FolderStackPopup> folderStackPopup_;
     std::unique_ptr<DragGhostWindow> dragGhost_;
 
     // Magnetic-glide drag-to-reorder & drag-out-to-desktop state

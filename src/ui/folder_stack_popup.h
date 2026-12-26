@@ -1,0 +1,143 @@
+#pragma once
+
+#include <Windows.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "gfx/d2d_context.h"
+#include "gfx/layered_surface.h"
+
+namespace dg {
+
+class FolderStackPopup {
+public:
+    explicit FolderStackPopup(D2DContext& ctx);
+    ~FolderStackPopup();
+
+    FolderStackPopup(const FolderStackPopup&) = delete;
+    FolderStackPopup& operator=(const FolderStackPopup&) = delete;
+
+    void ToggleOrShow(
+        HINSTANCE hInstance,
+        const std::wstring& folderPath,
+        const std::wstring& title,
+        POINT anchorBottomCenterPx,
+        bool isDark);
+
+    void Hide();
+    void Destroy();
+    void UpdateTheme(bool isDark);
+
+    bool IsVisible() const { return visible_; }
+    const std::wstring& ActiveRootPath() const { return rootPath_; }
+
+    bool RenderPreview(
+        HINSTANCE hInstance,
+        bool isDark,
+        const std::wstring& pngPath);
+
+    HWND Handle() const { return surface_.Handle(); }
+
+private:
+    enum class FileKind {
+        Folder,
+        Pdf,
+        Doc,
+        Sheet,
+        Slide,
+        Image,
+        Archive,
+        Code,
+        Media,
+        Generic,
+    };
+
+    enum class SortMode {
+        Modified,
+        Name,
+    };
+
+    struct StackEntry {
+        std::wstring name;
+        std::wstring fullPath;
+        std::wstring sizeLabel;
+        std::wstring timeLabel;
+        FileKind kind = FileKind::Generic;
+        bool isDir = false;
+        uint64_t mtimeFiletime = 0;
+    };
+
+    struct NavFrame {
+        std::wstring path;
+        std::wstring title;
+    };
+
+    struct HitRect {
+        std::string id;
+        D2D1_RECT_F rect{};
+        int index = -1;
+    };
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void EnsureResources();
+    void ReleaseResources();
+    void LoadCurrentDirectory();
+    void SortEntries();
+    void ComputeWindowBounds(float* outContentH);
+    void PositionWindow(POINT anchorPx, float scale);
+    void Render(bool updateWindow = true);
+
+    void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind);
+    static FileKind ClassifyPath(const std::wstring& name, bool isDir);
+    static std::wstring FormatFileSize(uint64_t bytes);
+    static std::wstring FormatFileTimeShort(const FILETIME& ft);
+
+    D2DContext& ctx_;
+    LayeredSurface surface_;
+    HINSTANCE hInstance_ = nullptr;
+
+    bool created_ = false;
+    bool visible_ = false;
+    bool isDark_ = false;
+    bool previewMode_ = false;
+    bool listView_ = false; // default locked token: grid
+    SortMode sortMode_ = SortMode::Modified; // default locked token: modified
+
+    std::wstring rootPath_;
+    std::vector<NavFrame> navStack_;
+    std::vector<StackEntry> entries_;
+    std::vector<HitRect> hits_;
+    std::string hoverId_;
+    int hoverIndex_ = -1;
+    float scrollY_ = 0.0f;
+    float maxScrollY_ = 0.0f;
+    POINT lastAnchorPx_{};
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTitle_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBadge_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontItemLabel_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontListName_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontListMeta_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontFooterPath_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontFooterBtn_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontEmpty_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIconTag_;
+
+    // Locked user tokens from folder-stack-studio/tokens.json
+    static constexpr float kShadowPad = 18.0f;
+    static constexpr float kPopW = 440.0f;
+    static constexpr float kRadius = 25.0f;
+    static constexpr float kBgOpacity = 0.85f;
+    static constexpr int kColumns = 5;
+    static constexpr float kHeaderH = 46.0f;
+    static constexpr float kFooterH = 38.0f;
+    static constexpr float kMaxBodyH = 268.0f;
+};
+
+} // namespace dg

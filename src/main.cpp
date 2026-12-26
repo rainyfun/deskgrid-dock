@@ -28,6 +28,7 @@
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
 #include "ui/desktop_widgets.h"
+#include "ui/folder_stack_popup.h"
 #include "ui/menubar_window.h"
 #include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
@@ -288,6 +289,15 @@ int RunRenderOrganizerPreview(HINSTANCE hInstance, const std::wstring& outPath, 
     return ok ? 0 : 5;
 }
 
+int RunRenderFolderStackPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::FolderStackPopup fp(ctx);
+    const bool ok = fp.RenderPreview(hInstance, forceDark, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderWidgetsPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
@@ -367,6 +377,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderWifiDlgPreview = false;
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
+    bool renderFolderStackPreview = false;
     bool renderWidgetsPreview = false;
     bool renderSpotlightPreview = false;
     bool previewFolderSplit = false;
@@ -401,6 +412,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-organizer-preview" && i + 1 < argc) {
                 renderOrganizerPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-folder-stack-preview" && i + 1 < argc) {
+                renderFolderStackPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--render-widgets-preview" && i + 1 < argc) {
                 renderWidgetsPreview = true;
@@ -502,6 +516,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (renderOrganizerPreview) {
         const int rc = RunRenderOrganizerPreview(hInstance, previewPath, forceDark);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
+    if (renderFolderStackPreview) {
+        const int rc = RunRenderFolderStackPreview(hInstance, previewPath, forceDark);
         if (comOwned) OleUninitialize();
         return rc;
     }
