@@ -174,11 +174,10 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontChildName_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontChildSub_;
 
-    // Locked tokens from user's spotlight-studio/tokens.json (acrylic-clean + adaptive folder split)
+    // Locked tokens from user's spotlight-studio/tokens.json (acrylic-clean + fixed-width internal split)
     static constexpr float kPad = 24.0f;
-    static constexpr float kSingleWidthDip = 680.0f;
-    static constexpr float kSplitWidthDip = 880.0f;
-    static constexpr float kSplitLeftDip = 500.0f;
+    static constexpr float kPanelWidthDip = 720.0f;
+    static constexpr float kSplitLeftDip = 396.0f;
     static constexpr float kRadiusDip = 24.0f;
     static constexpr float kSearchHeightDip = 62.0f;
     static constexpr float kCalcHeightDip = 66.0f;

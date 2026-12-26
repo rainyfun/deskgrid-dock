@@ -500,11 +500,11 @@ void SpotlightWindow::RefreshFiltered() {
     const std::wstring qt = q.substr(qStart, qEnd - qStart);
 
     if (qt.empty()) {
-        // Default curated quick view: up to 3 apps + 2 folders + 2 actions
+        // Default curated quick view: 2 apps + 2 folders + 2 actions = 6 items (374 DIP <= 384 DIP, zero clipping!)
         int apps = 0, folders = 0, acts = 0;
         for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
             const auto& it = catalog_[static_cast<size_t>(i)];
-            if (it.kind == ItemKind::App && apps < 3) {
+            if (it.kind == ItemKind::App && apps < 2) {
                 filteredIndices_.push_back(i);
                 ++apps;
             } else if ((it.kind == ItemKind::Folder || it.kind == ItemKind::OrganizerGroup) && folders < 2) {
@@ -514,7 +514,7 @@ void SpotlightWindow::RefreshFiltered() {
                 filteredIndices_.push_back(i);
                 ++acts;
             }
-            if (filteredIndices_.size() >= 7) break;
+            if (filteredIndices_.size() >= 6) break;
         }
     } else {
         struct Scored { int idx; int score; };
@@ -645,7 +645,7 @@ void SpotlightWindow::UpdateFolderChildrenForActive() {
 }
 
 void SpotlightWindow::ResizeForCurrentMode(bool centerOnShow) {
-    const float panelW = splitActive_ ? kSplitWidthDip : kSingleWidthDip;
+    const float panelW = kPanelWidthDip;
     float bodyH = 0.0f;
     if (filteredIndices_.empty() && !hasCalc_) {
         bodyH = 112.0f;
@@ -1001,9 +1001,7 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     }
                 } else if (!filteredIndices_.empty()) {
                     activeIdx_ = (activeIdx_ + 1) % static_cast<int>(filteredIndices_.size());
-                    const bool prevSplit = splitActive_;
                     UpdateFolderChildrenForActive();
-                    if (prevSplit != splitActive_) ResizeForCurrentMode(false);
                 }
                 Render(true);
                 return 0;
@@ -1015,9 +1013,7 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     if (itemTop < scrollRight_) scrollRight_ = itemTop;
                 } else if (!filteredIndices_.empty()) {
                     activeIdx_ = (activeIdx_ - 1 + static_cast<int>(filteredIndices_.size())) % static_cast<int>(filteredIndices_.size());
-                    const bool prevSplit = splitActive_;
                     UpdateFolderChildrenForActive();
-                    if (prevSplit != splitActive_) ResizeForCurrentMode(false);
                 }
                 Render(true);
                 return 0;
@@ -1048,9 +1044,7 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (it->id == "item" && (it->index != activeIdx_ || focusRightPane_)) {
                     activeIdx_ = it->index;
                     focusRightPane_ = false;
-                    const bool prevSplit = splitActive_;
                     UpdateFolderChildrenForActive();
-                    if (prevSplit != splitActive_) ResizeForCurrentMode(false);
                     Render(true);
                     return 0;
                 }
@@ -1183,7 +1177,7 @@ void SpotlightWindow::Render(bool updateWindow) {
     hits_.clear();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    const float panelW = splitActive_ ? kSplitWidthDip : kSingleWidthDip;
+    const float panelW = kPanelWidthDip;
     float bodyH = 0.0f;
     if (filteredIndices_.empty() && !hasCalc_) bodyH = 112.0f;
     else if (!filteredIndices_.empty()) bodyH = kBodyMaxHeightDip;
@@ -1381,6 +1375,16 @@ void SpotlightWindow::Render(bool updateWindow) {
                 }
                 y += kRowHeightDip + 2.0f;
             }
+            const float leftTotalH = (y + scrollLeft_) - curY;
+            const float leftVisH = bodyBottom - curY;
+            if (leftTotalH > leftVisH + 1.0f) {
+                const float thumbH = (std::max)(26.0f, (leftVisH / leftTotalH) * (leftVisH - 12.0f));
+                const float maxSc = leftTotalH - leftVisH;
+                const float ratio = std::clamp(scrollLeft_ / maxSc, 0.0f, 1.0f);
+                const float ty = curY + 6.0f + ratio * ((leftVisH - 12.0f) - thumbH);
+                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.24f) : Rgba(15, 23, 42, 0.18f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(listRight - 6.0f, ty, listRight - 2.0f, ty + thumbH), 2.0f, 2.0f), brush_.Get());
+            }
             rt->PopAxisAlignedClip();
 
             // Adaptive Right Folder Contents Preview Pane (ONLY when a folder/group is selected!)
@@ -1433,13 +1437,23 @@ void SpotlightWindow::Render(bool updateWindow) {
                             DrawFolderChildIcon(rt, ciRc, ch);
                             brush_->SetColor(fg);
                             rt->DrawTextW(ch.name.c_str(), static_cast<UINT32>(ch.name.size()), fontChildName_.Get(),
-                                          D2D1::RectF(ciRc.right + 9.0f, cr.top + 2.0f, cr.right - 98.0f, cr.bottom - 2.0f), brush_.Get());
+                                          D2D1::RectF(ciRc.right + 9.0f, cr.top + 2.0f, cr.right - 88.0f, cr.bottom - 2.0f), brush_.Get());
                             brush_->SetColor(soft);
                             rt->DrawTextW(ch.sub.c_str(), static_cast<UINT32>(ch.sub.size()), fontChildSub_.Get(),
-                                          D2D1::RectF(cr.right - 96.0f, cr.top, cr.right - 8.0f, cr.bottom), brush_.Get());
+                                          D2D1::RectF(cr.right - 86.0f, cr.top, cr.right - 8.0f, cr.bottom), brush_.Get());
                             hits_.push_back({"child", cr, c});
                         }
                         cy += 38.0f;
+                    }
+                    const float rightTotalH = static_cast<float>(folderChildren_.size()) * 38.0f + 12.0f;
+                    const float rightVisH = pvRc.bottom - hdrRc.bottom;
+                    if (rightTotalH > rightVisH + 1.0f) {
+                        const float thumbH = (std::max)(24.0f, (rightVisH / rightTotalH) * (rightVisH - 12.0f));
+                        const float maxSc = rightTotalH - rightVisH;
+                        const float ratio = std::clamp(scrollRight_ / maxSc, 0.0f, 1.0f);
+                        const float ty = hdrRc.bottom + 6.0f + ratio * ((rightVisH - 12.0f) - thumbH);
+                        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.24f) : Rgba(15, 23, 42, 0.18f));
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pvRc.right - 6.0f, ty, pvRc.right - 2.0f, ty + thumbH), 2.0f, 2.0f), brush_.Get());
                     }
                 }
                 rt->PopAxisAlignedClip();
@@ -1502,7 +1516,7 @@ bool SpotlightWindow::RenderPreview(
     activeIdx_ = previewFolderSplit ? 3 : 0;
     UpdateFolderChildrenForActive();
 
-    const float panelW = splitActive_ ? kSplitWidthDip : kSingleWidthDip;
+    const float panelW = kPanelWidthDip;
     const float panelH = kSearchHeightDip + kBodyMaxHeightDip + kFooterHeightDip;
     const int pxW = static_cast<int>(std::ceil(panelW + kPad * 2.0f));
     const int pxH = static_cast<int>(std::ceil(panelH + kPad * 2.0f));
