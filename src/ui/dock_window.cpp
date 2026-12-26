@@ -4111,6 +4111,7 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
 
     trayMenuOpen_ = true;
     AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置…");
+    AppendMenuW(menu, MF_STRING, kCmdRestoreTaskbar, L"一键恢复系统任务栏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
 
@@ -4137,6 +4138,12 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
 
     if (cmd == kCmdOpenSettings) {
         if (onOpenSettings_) onOpenSettings_();
+    } else if (cmd == kCmdRestoreTaskbar) {
+        if (onRestoreTaskbar_) {
+            onRestoreTaskbar_();
+        } else {
+            TaskbarShield::Instance().ForceRestoreIfCloaked();
+        }
     } else if (cmd == kCmdQuit) {
         PostQuitMessage(0);
     }

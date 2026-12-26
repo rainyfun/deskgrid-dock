@@ -683,6 +683,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case HitKind::BtnReloadConfig:
                         if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
                         return 0;
+                    case HitKind::BtnExportConfig:
+                        if (callbacks_.onExportConfig) callbacks_.onExportConfig();
+                        return 0;
+                    case HitKind::BtnImportConfig:
+                        if (callbacks_.onImportConfig) callbacks_.onImportConfig();
+                        return 0;
                     case HitKind::BtnBrowseOrganizeDir:
                         if (callbacks_.onBrowseOrganizeDir) callbacks_.onBrowseOrganizeDir();
                         return 0;
@@ -1271,16 +1277,16 @@ void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& b
     rt->DrawTextW(L"启动与行为", 5, fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 124.0f);
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 22.0f, body.right, body.top + 22.0f + 116.0f);
     DrawInsetCard(rt, c1);
 
     // Row 1: Launch at login
-    const D2D1_RECT_F r1 = D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 62.0f);
+    const D2D1_RECT_F r1 = D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 58.0f);
     brush_->SetColor(fg);
-    rt->DrawTextW(L"开机自动启动", 6, fontRowTitle_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 11.0f, r1.right - 80.0f, r1.top + 31.0f), brush_.Get());
+    rt->DrawTextW(L"开机自动启动", 6, fontRowTitle_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 9.0f, r1.right - 80.0f, r1.top + 29.0f), brush_.Get());
     brush_->SetColor(muted);
     const wchar_t* loginSub = L"仅保留唯一一条纯净注册表启动项，无重复项";
-    rt->DrawTextW(loginSub, static_cast<UINT32>(wcslen(loginSub)), fontRowSub_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 32.0f, r1.right - 80.0f, r1.top + 52.0f), brush_.Get());
+    rt->DrawTextW(loginSub, static_cast<UINT32>(wcslen(loginSub)), fontRowSub_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 30.0f, r1.right - 80.0f, r1.top + 49.0f), brush_.Get());
     const float swY = (r1.top + r1.bottom) * 0.5f;
     const D2D1_RECT_F swRc = D2D1::RectF(r1.right - 52.0f, swY - 11.0f, r1.right - 14.0f, swY + 11.0f);
     DrawSwitch(rt, swRc, settings_.launchAtLogin);
@@ -1307,44 +1313,63 @@ void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& b
     brush_->SetColor(fg);
     const wchar_t* orgTitle = L"桌面收纳目录";
     rt->DrawTextW(orgTitle, static_cast<UINT32>(wcslen(orgTitle)), fontRowTitle_.Get(),
-                  D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, rightBtnsLeft - 8.0f, r2.top + 31.0f), brush_.Get());
+                  D2D1::RectF(r2.left + 14.0f, r2.top + 9.0f, rightBtnsLeft - 8.0f, r2.top + 29.0f), brush_.Get());
     brush_->SetColor(muted);
     const std::wstring dirLabel = hasCustomDir
         ? AppLauncher::Utf8ToWide(settings_.organizeStorageDir)
         : L"Documents\\DeskGrid收纳（默认）";
     rt->DrawTextW(dirLabel.c_str(), static_cast<UINT32>(dirLabel.size()), fontRowSub_.Get(),
-                  D2D1::RectF(r2.left + 14.0f, r2.top + 32.0f, rightBtnsLeft - 8.0f, r2.top + 52.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                  D2D1::RectF(r2.left + 14.0f, r2.top + 30.0f, rightBtnsLeft - 8.0f, r2.top + 49.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     if (hasCustomDir) {
-        drawBtn(D2D1::RectF(r2.right - 150.0f, r2.top + 16.0f, r2.right - 98.0f, r2.top + 46.0f), L"默认", HitKind::BtnResetOrganizeDir);
+        drawBtn(D2D1::RectF(r2.right - 150.0f, r2.top + 14.0f, r2.right - 98.0f, r2.top + 44.0f), L"默认", HitKind::BtnResetOrganizeDir);
     }
-    drawBtn(D2D1::RectF(r2.right - 92.0f, r2.top + 16.0f, r2.right - 14.0f, r2.top + 46.0f), L"选择目录", HitKind::BtnBrowseOrganizeDir);
+    drawBtn(D2D1::RectF(r2.right - 92.0f, r2.top + 14.0f, r2.right - 14.0f, r2.top + 44.0f), L"选择目录", HitKind::BtnBrowseOrganizeDir);
 
-    // Config maintenance
-    const float s2y = c1.bottom + 18.0f;
+    // Config backup & maintenance
+    const float s2y = c1.bottom + 14.0f;
     brush_->SetColor(muted);
-    rt->DrawTextW(L"配置维护", 4, fontSection_.Get(),
+    const wchar_t* s2Title = L"配置备份与维护";
+    rt->DrawTextW(s2Title, static_cast<UINT32>(wcslen(s2Title)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 22.0f, body.right, s2y + 22.0f + 174.0f);
     DrawInsetCard(rt, c2);
 
-    const D2D1_RECT_F m1 = D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 62.0f);
+    // Row 1: Export / Import
+    const D2D1_RECT_F bRow = D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 58.0f);
     brush_->SetColor(fg);
-    rt->DrawTextW(L"本地配置文件", 6, fontRowTitle_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 11.0f, m1.right - 110.0f, m1.top + 31.0f), brush_.Get());
+    const wchar_t* bkTitle = L"配置一键备份与恢复";
+    rt->DrawTextW(bkTitle, static_cast<UINT32>(wcslen(bkTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(bRow.left + 14.0f, bRow.top + 9.0f, bRow.right - 190.0f, bRow.top + 29.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* bkSub = L"导出或导入 Dock、小组件、快捷键与全部偏好";
+    rt->DrawTextW(bkSub, static_cast<UINT32>(wcslen(bkSub)), fontRowSub_.Get(),
+                  D2D1::RectF(bRow.left + 14.0f, bRow.top + 30.0f, bRow.right - 190.0f, bRow.top + 49.0f), brush_.Get());
+    drawBtn(D2D1::RectF(bRow.right - 178.0f, bRow.top + 14.0f, bRow.right - 100.0f, bRow.top + 44.0f), L"导出配置", HitKind::BtnExportConfig);
+    drawBtn(D2D1::RectF(bRow.right - 92.0f, bRow.top + 14.0f, bRow.right - 14.0f, bRow.top + 44.0f), L"导入配置", HitKind::BtnImportConfig);
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, bRow.bottom + 0.5f), D2D1::Point2F(c2.right - 14.0f, bRow.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    // Row 2: Config dir
+    const D2D1_RECT_F m1 = D2D1::RectF(c2.left, bRow.bottom, c2.right, bRow.bottom + 58.0f);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"本地配置文件", 6, fontRowTitle_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 9.0f, m1.right - 110.0f, m1.top + 29.0f), brush_.Get());
     brush_->SetColor(muted);
     const wchar_t* cfgPathSub = L"%APPDATA%\\deskgrid-dock-native\\deskgrid-data.json";
-    rt->DrawTextW(cfgPathSub, static_cast<UINT32>(wcslen(cfgPathSub)), fontRowSub_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 32.0f, m1.right - 110.0f, m1.top + 52.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    drawBtn(D2D1::RectF(m1.right - 96.0f, m1.top + 16.0f, m1.right - 14.0f, m1.top + 46.0f), L"打开目录", HitKind::BtnOpenConfigDir);
+    rt->DrawTextW(cfgPathSub, static_cast<UINT32>(wcslen(cfgPathSub)), fontRowSub_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 30.0f, m1.right - 110.0f, m1.top + 49.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    drawBtn(D2D1::RectF(m1.right - 96.0f, m1.top + 14.0f, m1.right - 14.0f, m1.top + 44.0f), L"打开目录", HitKind::BtnOpenConfigDir);
 
     brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
     rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, m1.bottom + 0.5f), D2D1::Point2F(c2.right - 14.0f, m1.bottom + 0.5f), brush_.Get(), 1.0f);
 
+    // Row 3: Reload config
     const D2D1_RECT_F m2 = D2D1::RectF(c2.left, m1.bottom, c2.right, c2.bottom);
     brush_->SetColor(fg);
-    rt->DrawTextW(L"重新加载配置", 6, fontRowTitle_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 11.0f, m2.right - 110.0f, m2.top + 31.0f), brush_.Get());
+    rt->DrawTextW(L"重新加载配置", 6, fontRowTitle_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 9.0f, m2.right - 110.0f, m2.top + 29.0f), brush_.Get());
     brush_->SetColor(muted);
-    rt->DrawTextW(L"立即从磁盘同步最新图标与参数设置", 16, fontRowSub_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 32.0f, m2.right - 110.0f, m2.top + 52.0f), brush_.Get());
-    drawBtn(D2D1::RectF(m2.right - 96.0f, m2.top + 16.0f, m2.right - 14.0f, m2.top + 46.0f), L"重新加载", HitKind::BtnReloadConfig);
+    rt->DrawTextW(L"立即从磁盘同步最新图标与参数设置", 16, fontRowSub_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 30.0f, m2.right - 110.0f, m2.top + 49.0f), brush_.Get());
+    drawBtn(D2D1::RectF(m2.right - 96.0f, m2.top + 14.0f, m2.right - 14.0f, m2.top + 44.0f), L"重新加载", HitKind::BtnReloadConfig);
 }
 
 void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {

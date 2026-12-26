@@ -9,8 +9,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -686,6 +689,172 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             std::filesystem::create_directories(dir);
             ShellExecuteW(nullptr, L"open", L"explorer.exe", dir.wstring().c_str(), nullptr, SW_SHOWNORMAL);
         };
+        sc.onExportConfig = [&]() {
+            Microsoft::WRL::ComPtr<IFileSaveDialog> dlg;
+            if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg) {
+                return;
+            }
+            const COMDLG_FILTERSPEC filters[] = {{L"DeskGrid 备份 (*.json)", L"*.json"}};
+            dlg->SetFileTypes(1, filters);
+            dlg->SetDefaultExtension(L"json");
+            dlg->SetTitle(L"导出 DeskGrid 配置备份");
+            std::time_t now = std::time(nullptr);
+            std::tm tmLocal{};
+            localtime_s(&tmLocal, &now);
+            wchar_t defaultName[64]{};
+            swprintf_s(defaultName, L"DeskGrid-Backup-%04d%02d%02d.json",
+                       tmLocal.tm_year + 1900, tmLocal.tm_mon + 1, tmLocal.tm_mday);
+            dlg->SetFileName(defaultName);
+
+            if (SUCCEEDED(dlg->Show(settingsWin.Handle()))) {
+                Microsoft::WRL::ComPtr<IShellItem> item;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    PWSTR pathPtr = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                        const std::filesystem::path savePath(pathPtr);
+                        CoTaskMemFree(pathPtr);
+                        try {
+                            cfg.settings.leftToolOrder = dock.LeftToolOrder();
+                            nlohmann::json bundle = {
+                                {"format", "deskgrid-backup"},
+                                {"version", 2},
+                                {"config", nlohmann::json::parse(dg::ConfigStore::Serialize(cfg, 0))},
+                            };
+                            const std::filesystem::path wPath(dg::DesktopWidgetsManager::StateFilePath());
+                            if (std::filesystem::exists(wPath)) {
+                                std::ifstream winIn(wPath, std::ios::binary);
+                                if (winIn.is_open()) {
+                                    nlohmann::json wJson;
+                                    winIn >> wJson;
+                                    bundle["widgetsState"] = std::move(wJson);
+                                }
+                            }
+                            std::ofstream out(savePath, std::ios::binary | std::ios::trunc);
+                            if (out.is_open()) {
+                                const std::string text = bundle.dump(2);
+                                out.write(text.data(), static_cast<std::streamsize>(text.size()));
+                                out.close();
+                                MessageBoxW(settingsWin.Handle(), L"配置备份已成功导出！", L"DeskGrid 设置",
+                                            MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+                            } else {
+                                MessageBoxW(settingsWin.Handle(), L"写入备份文件失败，请检查目标目录权限。", L"DeskGrid 设置",
+                                            MB_OK | MB_ICONERROR | MB_TOPMOST);
+                            }
+                        } catch (...) {
+                            MessageBoxW(settingsWin.Handle(), L"生成备份数据时发生错误。", L"DeskGrid 设置",
+                                        MB_OK | MB_ICONERROR | MB_TOPMOST);
+                        }
+                    }
+                }
+            }
+            if (settingsWin.Handle() && settingsWin.IsVisible()) {
+                SetForegroundWindow(settingsWin.Handle());
+            }
+        };
+        sc.onImportConfig = [&]() {
+            Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+            if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg) {
+                return;
+            }
+            const COMDLG_FILTERSPEC filters[] = {{L"DeskGrid 备份 (*.json)", L"*.json"}};
+            dlg->SetFileTypes(1, filters);
+            dlg->SetTitle(L"导入 DeskGrid 配置备份");
+            DWORD opts = 0;
+            dlg->GetOptions(&opts);
+            dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+
+            if (SUCCEEDED(dlg->Show(settingsWin.Handle()))) {
+                Microsoft::WRL::ComPtr<IShellItem> item;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    PWSTR pathPtr = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                        const std::filesystem::path loadPath(pathPtr);
+                        CoTaskMemFree(pathPtr);
+                        try {
+                            std::ifstream in(loadPath, std::ios::binary);
+                            std::ostringstream ss;
+                            ss << in.rdbuf();
+                            const nlohmann::json root = nlohmann::json::parse(ss.str());
+                            std::string cfgText;
+                            const nlohmann::json* widgetsStatePtr = nullptr;
+                            if (root.is_object() && root.value("format", "") == "deskgrid-backup" &&
+                                root.contains("config") && root["config"].is_object()) {
+                                cfgText = root["config"].dump();
+                                if (root.contains("widgetsState") && root["widgetsState"].is_object()) {
+                                    widgetsStatePtr = &root["widgetsState"];
+                                }
+                            } else {
+                                cfgText = ss.str();
+                            }
+
+                            dg::AppConfig imported;
+                            std::string parseErr;
+                            if (!dg::ConfigStore::Parse(cfgText, imported, &parseErr)) {
+                                MessageBoxW(settingsWin.Handle(), L"备份文件格式无效，未改动当前配置。", L"DeskGrid 设置",
+                                            MB_OK | MB_ICONERROR | MB_TOPMOST);
+                            } else {
+                                cfg = std::move(imported);
+                                dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+                                if (widgetsStatePtr) {
+                                    const std::filesystem::path wPath(dg::DesktopWidgetsManager::StateFilePath());
+                                    std::filesystem::create_directories(wPath.parent_path());
+                                    std::ofstream wOut(wPath, std::ios::binary | std::ios::trunc);
+                                    if (wOut.is_open()) {
+                                        const std::string wt = widgetsStatePtr->dump(2);
+                                        wOut.write(wt.data(), static_cast<std::streamsize>(wt.size()));
+                                    }
+                                }
+                                dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+                                ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
+                                applyGlobalHotkeys();
+                                dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
+                                dg::FileIndex::Instance().RebuildNow();
+                                dock.ReloadConfig(cfg);
+                                const bool curDark = dock.IsDarkTheme();
+                                dg::MenuBarOptions barOpts;
+                                barOpts.showWeather = cfg.settings.topBarShowWeather;
+                                barOpts.showNetwork = cfg.settings.topBarShowNetwork;
+                                barOpts.showVolume = cfg.settings.topBarShowVolume;
+                                barOpts.showBattery = cfg.settings.topBarShowBattery;
+                                barOpts.showIme = cfg.settings.topBarShowIme;
+                                barOpts.showSeconds = cfg.settings.topBarShowSeconds;
+                                barOpts.hideOnFullscreen = cfg.settings.topBarHideOnFullscreen;
+                                if (cfg.settings.topMenuBar) {
+                                    menubar.SetOptions(barOpts, false);
+                                    if (!menubar.Handle()) {
+                                        menubar.Initialize(hInstance, curDark, true, true, menuCbs);
+                                    } else {
+                                        menubar.SetDarkTheme(curDark, true);
+                                        menubar.SetOptions(barOpts, true);
+                                    }
+                                } else {
+                                    menubar.Destroy();
+                                }
+                                widgets.Destroy();
+                                dg::DesktopWidgetsCallbacks wCbs;
+                                wCbs.onOpenWeatherLocation = [&]() {
+                                    if (menubar.Handle()) menubar.OpenWeatherLocationPicker();
+                                };
+                                wCbs.onCardVisibilityChanged = [&]() {
+                                    settingsWin.RefreshIfVisible();
+                                };
+                                widgets.Initialize(hInstance, curDark, cfg.settings.desktopWidgetsEnabled, std::move(wCbs));
+                                settingsWin.UpdateTheme(curDark);
+                                settingsWin.UpdateSettingsSnapshot(cfg.settings);
+                                MessageBoxW(settingsWin.Handle(), L"配置已成功导入并立即生效！", L"DeskGrid 设置",
+                                            MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+                            }
+                        } catch (...) {
+                            MessageBoxW(settingsWin.Handle(), L"读取或解析备份文件失败，未改动当前配置。", L"DeskGrid 设置",
+                                        MB_OK | MB_ICONERROR | MB_TOPMOST);
+                        }
+                    }
+                }
+            }
+            if (settingsWin.Handle() && settingsWin.IsVisible()) {
+                SetForegroundWindow(settingsWin.Handle());
+            }
+        };
         sc.onBrowseOrganizeDir = [&]() {
             Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
             if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
@@ -800,6 +969,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     });
     dock.SetReloadCallback(reloadAll);
     dock.SetOpenSettingsCallback(openSettings);
+    dock.SetRestoreTaskbarCallback([&]() {
+        dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
+        cfg.settings.hideTaskbar = false;
+        dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+        settingsWin.UpdateSettingsSnapshot(cfg.settings);
+    });
     dock.SetAdjustingSettingsCallback([&]() { return settingsWin.IsDraggingSlider(); });
 
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {

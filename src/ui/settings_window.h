@@ -28,6 +28,8 @@ struct SettingsCallbacks {
     std::function<void(const AppSettings&)> onSettingsApplied;
     std::function<void()> onReloadConfig;
     std::function<void()> onOpenConfigDir;
+    std::function<void()> onExportConfig;
+    std::function<void()> onImportConfig;
     std::function<void()> onBrowseOrganizeDir;
     std::function<void()> onResetOrganizeDir;
     std::function<bool(int kindIdx)> getWidgetCardEnabled;
@@ -95,6 +97,8 @@ private:
         DockSpanSeg,
         BtnOpenConfigDir,
         BtnReloadConfig,
+        BtnExportConfig,
+        BtnImportConfig,
         BtnBrowseOrganizeDir,
         BtnResetOrganizeDir,
         HotkeySettings,
