@@ -1037,19 +1037,24 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (pressTileIdx_ >= 0 && pressTileIdx_ < static_cast<int>(filtered_.size())) {
                 POINT cur{};
                 GetCursorPos(&cur);
-                if (!draggingTile_ && (std::abs(cur.x - pressScreenPt_.x) > 8 || std::abs(cur.y - pressScreenPt_.y) > 8)) {
-                    draggingTile_ = true;
-                    const auto& entry = filtered_[static_cast<size_t>(pressTileIdx_)];
-                    const IconPixels px = IconLoader::LoadFromPath(entry.archivedPath, 128);
-                    if (!dragGhost_) dragGhost_ = std::make_unique<DragGhostWindow>(ctx_);
-                    const bool onDock = callbacks_.isScreenPointOnDock && callbacks_.isScreenPointOnDock(cur);
-                    dragGhost_->Show(hInstance_, px, onDock ? L"松手固定到 Dock" : L"松手还原到桌面", cur, isDark_);
-                    Render(true);
-                }
-                if (draggingTile_) {
-                    const bool onDock = callbacks_.isScreenPointOnDock && callbacks_.isScreenPointOnDock(cur);
-                    if (dragGhost_) {
-                        dragGhost_->MoveTo(cur, onDock ? L"松手固定到 Dock" : L"松手还原到桌面");
+                if (std::abs(cur.x - pressScreenPt_.x) > 8 || std::abs(cur.y - pressScreenPt_.y) > 8) {
+                    const OrganizedEntry entry = filtered_[static_cast<size_t>(pressTileIdx_)];
+                    pressTileIdx_ = -1;
+                    draggingTile_ = false;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    KillTimer(hwnd, kTimerOutside);
+
+                    DWORD effect = DROPEFFECT_NONE;
+                    DesktopOrganizer::Instance().RunOleDragMoveToShell(hwnd, entry.archivedPath, &effect);
+
+                    std::error_code ec;
+                    const bool srcGone = !std::filesystem::exists(entry.archivedPath, ec);
+                    if (srcGone) {
+                        DesktopOrganizer::Instance().RemoveEntryById(entry.id);
+                    }
+                    RefreshEntries(true);
+                    if (visible_ && surface_.Handle()) {
+                        SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
                     }
                     return 0;
                 }

@@ -83,6 +83,7 @@ public:
     size_t TotalAppCount() const { return items_.size(); }
     bool IsDarkTheme() const { return isDark_; }
     bool IsScreenPointOnTrash(POINT screenPt) const;
+    bool IsInSelfOleDrag() const { return inSelfOleDrag_; }
     DockDropZone ClassifyDropZone(POINT screenPt, int* outInsertIdx = nullptr) const;
     void SetTrashDragHover(bool hovering);
     void SetDropZoneHover(DockDropZone zone, int insertIdx = -1);
@@ -212,7 +213,7 @@ private:
     double grabOffsetDipX_ = 0.0;
     bool draggingSlot_ = false;
     bool dragOutToDesktop_ = false;
-    bool suppressGhostHide_ = false;
+    bool inSelfOleDrag_ = false;
     int dragSlotIndex_ = -1;
     double dragCursorDipX_ = 0.0;
     bool dragOrderChanged_ = false;

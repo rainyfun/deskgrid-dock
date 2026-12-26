@@ -1129,7 +1129,7 @@ public:
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
         if (!pdwEffect) return E_POINTER;
         *pdwEffect = DROPEFFECT_NONE;
-        if (!dock_ || !pDataObj) return S_OK;
+        if (!dock_ || dock_->IsInSelfOleDrag() || !pDataObj) return S_OK;
 
         const POINT screenPt{pt.x, pt.y};
         int insertIdx = -1;
@@ -1179,10 +1179,14 @@ public:
 private:
     HRESULT UpdateEffect(POINTL pt, DWORD* pdwEffect) {
         if (!pdwEffect) return E_POINTER;
+        if (!dock_ || dock_->IsInSelfOleDrag()) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
         const POINT screenPt{pt.x, pt.y};
         int insertIdx = -1;
-        const DockDropZone zone = dock_ ? dock_->ClassifyDropZone(screenPt, &insertIdx) : DockDropZone::None;
-        if (dock_) dock_->SetDropZoneHover(zone, insertIdx);
+        const DockDropZone zone = dock_->ClassifyDropZone(screenPt, &insertIdx);
+        dock_->SetDropZoneHover(zone, insertIdx);
         *pdwEffect = (zone != DockDropZone::None) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
         return S_OK;
     }
@@ -2371,6 +2375,8 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
                 finalPath = entry.archivedPath;
                 displayName = entry.displayName;
             }
+        } else if (DesktopOrganizer::Instance().FindByArchivedPath(p)) {
+            DesktopOrganizer::Instance().SetPinnedStateForPath(p, true);
         }
         if (displayName.empty()) {
             std::filesystem::path fp(finalPath);
@@ -3270,24 +3276,56 @@ void DockWindow::OnMouseMove(int px, int py) {
                                         dragSlotIndex_ < static_cast<int>(slots_.size()) &&
                                         slots_[static_cast<size_t>(dragSlotIndex_)].id != "explorer");
             const bool wantRestore = (canRestoreOut && curDipY < shelfTop - 44.0);
-            if (wantRestore != dragOutToDesktop_) {
-                dragOutToDesktop_ = wantRestore;
-                if (dragOutToDesktop_) {
-                    POINT curScreen{};
-                    GetCursorPos(&curScreen);
-                    const auto& dSlot = slots_[static_cast<size_t>(dragSlotIndex_)];
-                    const IconPixels px = IconLoader::LoadForDockItem(dSlot.id, dSlot.target.launchPath, 128);
-                    if (!dragGhost_) dragGhost_ = std::make_unique<DragGhostWindow>(ctx_);
-                    dragGhost_->Show(hInstance_, px, L"松手还原到桌面", curScreen, isDark_);
-                } else if (dragGhost_) {
-                    dragGhost_->Hide();
+            if (wantRestore) {
+                const int dragIdx = dragSlotIndex_;
+                const std::wstring itemPath = slots_[static_cast<size_t>(dragIdx)].target.launchPath;
+                const std::wstring itemName = slots_[static_cast<size_t>(dragIdx)].displayName;
+                bool isTempFile = false;
+                const std::wstring dragFile = DesktopOrganizer::Instance().PrepareFileForOleDragOut(
+                    itemPath, itemName, isTempFile);
+                if (!dragFile.empty()) {
+                    pressSlotIndex_ = -1;
+                    draggingSlot_ = false;
+                    dragOutToDesktop_ = false;
+                    dragSlotIndex_ = -1;
+                    dragOrderChanged_ = false;
+                    if (dragGhost_) dragGhost_->Hide();
+                    if (GetCapture() == surface_.Handle()) ReleaseCapture();
+
+                    inSelfOleDrag_ = true;
+                    forceRedraw_ = true;
+                    RenderFrame(true);
+
+                    DWORD effect = DROPEFFECT_NONE;
+                    const bool dropped = DesktopOrganizer::Instance().RunOleDragMoveToShell(
+                        surface_.Handle(), dragFile, &effect);
+                    inSelfOleDrag_ = false;
+
+                    std::error_code ec;
+                    const bool srcMoved = !std::filesystem::exists(dragFile, ec);
+                    if (dropped || srcMoved) {
+                        if (!srcMoved) {
+                            std::filesystem::remove_all(dragFile, ec);
+                        }
+                        DesktopOrganizer::Instance().RemoveEntryByArchivedPath(itemPath);
+                        if (dragIdx >= 0 && dragIdx < static_cast<int>(config_.items.size())) {
+                            config_.items.erase(config_.items.begin() + dragIdx);
+                            SaveNativeConfig();
+                            ReloadConfig(config_);
+                        }
+                        if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                            organizerPopup_->RefreshEntries(true);
+                        }
+                    } else {
+                        if (isTempFile) {
+                            std::filesystem::remove(dragFile, ec);
+                        }
+                        forceRedraw_ = true;
+                        animRunning_ = true;
+                        RenderFrame(true);
+                    }
+                    return;
                 }
-                forceRedraw_ = true;
-                animRunning_ = true;
-            } else if (dragOutToDesktop_ && dragGhost_) {
-                POINT curScreen{};
-                GetCursorPos(&curScreen);
-                dragGhost_->MoveTo(curScreen);
             }
         }
         if (draggingSlot_ && dividerBeforeIndex_ > 1) {
@@ -3602,33 +3640,29 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     dragOutToDesktop_ = false;
     dragSlotIndex_ = -1;
     dragOrderChanged_ = false;
-
-    const bool willRestoreOut = (wasDragging && wasDragOut && finalDragIdx >= 0 &&
-                                 finalDragIdx < dividerBeforeIndex_ &&
-                                 finalDragIdx < static_cast<int>(config_.items.size()) &&
-                                 slots_[static_cast<size_t>(finalDragIdx)].id != "explorer");
-    suppressGhostHide_ = willRestoreOut;
-    if (!willRestoreOut && dragGhost_) dragGhost_->Hide();
+    if (dragGhost_) dragGhost_->Hide();
 
     if (GetCapture() == surface_.Handle()) {
         ReleaseCapture();
     }
 
-    if (willRestoreOut) {
+    if (wasDragging && wasDragOut && finalDragIdx >= 0 && finalDragIdx < dividerBeforeIndex_ &&
+        finalDragIdx < static_cast<int>(config_.items.size())) {
         POINT dropScreenPt{};
         GetCursorPos(&dropScreenPt);
         const std::wstring itemPath = slots_[static_cast<size_t>(finalDragIdx)].target.launchPath;
         const std::wstring itemName = slots_[static_cast<size_t>(finalDragIdx)].displayName;
-        config_.items.erase(config_.items.begin() + finalDragIdx);
-        SaveNativeConfig();
-        DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
-        suppressGhostHide_ = false;
-        if (dragGhost_) dragGhost_->Hide();
-        ReloadConfig(config_);
-        if (organizerPopup_ && organizerPopup_->IsVisible()) {
-            organizerPopup_->RefreshEntries(true);
+        const std::string itemId = slots_[static_cast<size_t>(finalDragIdx)].id;
+        if (itemId != "explorer") {
+            config_.items.erase(config_.items.begin() + finalDragIdx);
+            SaveNativeConfig();
+            DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
+            ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+            return;
         }
-        return;
     }
 
     if (wasDragging) {
@@ -4000,7 +4034,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_CAPTURECHANGED:
             pressSlotIndex_ = -1;
             dragOutToDesktop_ = false;
-            if (dragGhost_ && !suppressGhostHide_) dragGhost_->Hide();
+            if (dragGhost_) dragGhost_->Hide();
             if (draggingSlot_) {
                 draggingSlot_ = false;
                 dragSlotIndex_ = -1;

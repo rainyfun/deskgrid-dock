@@ -85,6 +85,17 @@ public:
         POINT dropScreenPt,
         std::wstring* outRestoredPath = nullptr);
 
+    std::wstring PrepareFileForOleDragOut(
+        const std::wstring& itemPath,
+        const std::wstring& displayName,
+        bool& outIsTempFile) const;
+    static bool RunOleDragMoveToShell(
+        HWND ownerHwnd,
+        const std::wstring& filePath,
+        DWORD* outEffect = nullptr);
+    bool RemoveEntryById(const std::string& id);
+    bool RemoveEntryByArchivedPath(const std::wstring& archivedPath);
+
     int RestoreAllToDesktop();
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
 
