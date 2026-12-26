@@ -334,6 +334,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
     bool restoreDesktopAndExit = false;
+    std::wstring elevatedBatchPath;
     bool forceDark = false;
     bool showError = false;
     int hoverIndex = 11;
@@ -363,6 +364,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--restore-desktop") {
                 restoreDesktopAndExit = true;
+            } else if (arg == L"--elevated-move-batch" && i + 1 < argc) {
+                elevatedBatchPath = argv[++i];
             } else if (arg == L"--tab" && i + 1 < argc) {
                 tabName = argv[++i];
             } else if (arg == L"--popup" && i + 1 < argc) {
@@ -398,6 +401,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (renderWifiDlgPreview) {
         const int rc = RunRenderWifiDialogPreview(hInstance, previewPath, forceDark, showError);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
+    if (!elevatedBatchPath.empty()) {
+        const int rc = dg::DesktopOrganizer::ExecuteElevatedMoveBatchFile(elevatedBatchPath);
         if (comOwned) OleUninitialize();
         return rc;
     }

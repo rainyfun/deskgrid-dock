@@ -30,6 +30,7 @@ add_library(deskgrid_core STATIC
     src/sys/desktop_organizer.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
+    src/ui/drag_ghost.cpp
     src/ui/organizer_popup.cpp
     src/ui/menubar_window.cpp
     src/ui/settings_window.cpp

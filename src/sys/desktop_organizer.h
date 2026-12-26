@@ -34,12 +34,17 @@ public:
     static DesktopOrganizer& Instance();
 
     static std::filesystem::path UserDesktopDir();
+    static std::filesystem::path PublicDesktopDir();
     static std::filesystem::path ResolveStorageDir(const std::string& configuredDir);
     static std::filesystem::path ManifestPath();
     static OrganizeCategory ClassifyPath(const std::wstring& path);
     static std::wstring CategorySubdirName(OrganizeCategory cat);
     static std::wstring CategoryDisplayName(OrganizeCategory cat);
-    static bool IsPathOnUserDesktop(const std::wstring& path);
+    static bool IsPathOnDesktop(const std::wstring& path);
+    static bool IsPathOnUserDesktop(const std::wstring& path) { return IsPathOnDesktop(path); }
+
+    static bool RunElevatedMoveBatch(const std::vector<std::pair<std::wstring, std::wstring>>& moves);
+    static int ExecuteElevatedMoveBatchFile(const std::wstring& jsonPath);
 
     static std::unordered_map<std::wstring, POINT> SnapshotDesktopIconPositions();
     static void PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt);

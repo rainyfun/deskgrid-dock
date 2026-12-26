@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -12,6 +13,7 @@
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
 #include "sys/desktop_organizer.h"
+#include "ui/drag_ghost.h"
 
 namespace dg {
 
@@ -55,6 +57,7 @@ private:
         None,
         BtnOrganize,
         BtnRestoreAll,
+        BtnClose,
         FilterTab,
         Tile,
     };
@@ -71,12 +74,14 @@ private:
     void EnsureResources();
     void ReleaseResources();
     void RebuildFilteredList();
+    float MaxScrollDip() const;
     ID2D1Bitmap* GetOrLoadIcon(const OrganizedEntry& e);
     void Render(bool updateWindow = true);
     void ShowTileContextMenu(const OrganizedEntry& entry, POINT screenPt);
 
     D2DContext& ctx_;
     LayeredSurface surface_;
+    std::unique_ptr<DragGhostWindow> dragGhost_;
     HINSTANCE hInstance_ = nullptr;
     OrganizerPopupCallbacks callbacks_;
 
@@ -98,7 +103,6 @@ private:
     int pressTileIdx_ = -1;
     POINT pressScreenPt_{};
     bool draggingTile_ = false;
-    POINT dragScreenPt_{};
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTitle_;
@@ -107,11 +111,16 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTile_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontGlyph_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontHint_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontClose_;
 
-    static constexpr float kPad = 14.0f;
-    static constexpr float kWinW = 468.0f;
-    static constexpr float kWinH = 388.0f;
-    static constexpr float kWinRadius = 18.0f;
+    static constexpr float kPad = 16.0f;
+    static constexpr float kWinW = 820.0f;
+    static constexpr float kWinH = 560.0f;
+    static constexpr float kWinRadius = 22.0f;
+    static constexpr int kCols = 6;
+    static constexpr float kColW = 126.0f;
+    static constexpr float kRowH = 112.0f;
+    static constexpr float kViewportH = 446.0f;
     static constexpr UINT_PTR kTimerOutside = 1;
 };
 

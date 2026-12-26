@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "sys/app_launcher.h"
+#include "sys/icon_loader.h"
 
 using Microsoft::WRL::ComPtr;
 using nlohmann::json;
@@ -77,7 +78,15 @@ void NotifyDesktopUpdated(const std::filesystem::path& desktopDir) {
     SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.wstring().c_str(), nullptr);
 }
 
+void NotifyAllDesktopsUpdated() {
+    NotifyDesktopUpdated(DesktopOrganizer::UserDesktopDir());
+    const auto pub = DesktopOrganizer::PublicDesktopDir();
+    if (!pub.empty()) NotifyDesktopUpdated(pub);
+}
+
 bool MoveFileCrossVolumeSafe(const std::filesystem::path& src, const std::filesystem::path& dst) {
+    std::error_code ec;
+    std::filesystem::create_directories(dst.parent_path(), ec);
     if (MoveFileExW(src.wstring().c_str(), dst.wstring().c_str(),
                     MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
         return true;
@@ -131,6 +140,16 @@ std::filesystem::path DesktopOrganizer::UserDesktopDir() {
     return {};
 }
 
+std::filesystem::path DesktopOrganizer::PublicDesktopDir() {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_PublicDesktop, 0, nullptr, &p)) && p) {
+        std::filesystem::path out(p);
+        CoTaskMemFree(p);
+        return out;
+    }
+    return {};
+}
+
 std::filesystem::path DesktopOrganizer::ResolveStorageDir(const std::string& configuredDir) {
     if (!configuredDir.empty()) {
         return std::filesystem::path(AppLauncher::Utf8ToWide(configuredDir));
@@ -160,7 +179,18 @@ OrganizeCategory DesktopOrganizer::ClassifyPath(const std::wstring& path) {
         return OrganizeCategory::Folder;
     }
     const std::wstring ext = LowerExtOf(path);
-    if (ext == L".lnk" || ext == L".url" || ext == L".exe" ||
+    if (ext == L".lnk") {
+        // Smart .lnk classification: shortcuts targeting folders belong in 文件夹!
+        const std::wstring resolved = IconLoader::ResolveShortcutTarget(path);
+        if (!resolved.empty()) {
+            const DWORD tAttrs = GetFileAttributesW(resolved.c_str());
+            if (tAttrs != INVALID_FILE_ATTRIBUTES && (tAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return OrganizeCategory::Folder;
+            }
+        }
+        return OrganizeCategory::App;
+    }
+    if (ext == L".url" || ext == L".exe" ||
         ext == L".appref-ms" || ext == L".bat" || ext == L".cmd" || ext == L".msi") {
         return OrganizeCategory::App;
     }
@@ -197,11 +227,82 @@ bool DesktopOrganizer::SamePath(const std::wstring& a, const std::wstring& b) {
     return NormalizeLower(a) == NormalizeLower(b);
 }
 
-bool DesktopOrganizer::IsPathOnUserDesktop(const std::wstring& path) {
-    const auto desktop = UserDesktopDir();
-    if (desktop.empty() || path.empty()) return false;
-    const std::filesystem::path p(path);
-    return SamePath(p.parent_path().wstring(), desktop.wstring());
+bool DesktopOrganizer::IsPathOnDesktop(const std::wstring& path) {
+    if (path.empty()) return false;
+    const std::wstring parent = std::filesystem::path(path).parent_path().wstring();
+    const auto userDesk = UserDesktopDir();
+    if (!userDesk.empty() && SamePath(parent, userDesk.wstring())) return true;
+    const auto pubDesk = PublicDesktopDir();
+    if (!pubDesk.empty() && SamePath(parent, pubDesk.wstring())) return true;
+    return false;
+}
+
+bool DesktopOrganizer::RunElevatedMoveBatch(const std::vector<std::pair<std::wstring, std::wstring>>& moves) {
+    if (moves.empty()) return false;
+    wchar_t tempDir[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempDir) == 0) return false;
+
+    const std::wstring jsonPath = std::wstring(tempDir) + L"dg_elevated_moves_" + std::to_wstring(GetTickCount64()) + L".json";
+    json arr = json::array();
+    for (const auto& [from, to] : moves) {
+        arr.push_back({
+            {"from", AppLauncher::WideToUtf8(from)},
+            {"to", AppLauncher::WideToUtf8(to)},
+        });
+    }
+    {
+        std::ofstream ofs(std::filesystem::path(jsonPath), std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        const std::string text = arr.dump();
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+
+    wchar_t exePath[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    const std::wstring params = L"--elevated-move-batch \"" + jsonPath + L"\"";
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exePath;
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+
+    bool ok = false;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 60000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(sei.hProcess, &exitCode);
+        CloseHandle(sei.hProcess);
+        ok = (exitCode == 0);
+    }
+    DeleteFileW(jsonPath.c_str());
+    return ok;
+}
+
+int DesktopOrganizer::ExecuteElevatedMoveBatchFile(const std::wstring& jsonPath) {
+    std::ifstream ifs(std::filesystem::path(jsonPath), std::ios::binary);
+    if (!ifs.is_open()) return 1;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    try {
+        const json arr = json::parse(text);
+        if (!arr.is_array()) return 1;
+        int moved = 0;
+        for (const auto& item : arr) {
+            if (!item.is_object()) continue;
+            const std::wstring from = AppLauncher::Utf8ToWide(item.value("from", ""));
+            const std::wstring to = AppLauncher::Utf8ToWide(item.value("to", ""));
+            if (from.empty() || to.empty()) continue;
+            if (MoveFileCrossVolumeSafe(from, to)) {
+                ++moved;
+            }
+        }
+        return moved > 0 ? 0 : 2;
+    } catch (...) {
+        return 3;
+    }
 }
 
 std::wstring DesktopOrganizer::MakeUniqueDestination(const std::filesystem::path& dir, const std::wstring& fileName) {
@@ -323,7 +424,6 @@ void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<s
     auto* remoteText = reinterpret_cast<wchar_t*>(remoteBase + sizeof(LVITEMW));
     auto* remotePt = reinterpret_cast<POINT*>(remoteBase + sizeof(LVITEMW) + kTextChars * sizeof(wchar_t));
 
-    // Build lookup map of desired screen points.
     std::unordered_map<std::wstring, POINT> wanted;
     for (const auto& [name, pt] : targets) {
         const std::wstring full = NormalizeLower(name);
@@ -364,10 +464,7 @@ void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<s
 }
 
 void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt) {
-    const auto desktop = UserDesktopDir();
-    NotifyDesktopUpdated(desktop);
-
-    // Retry briefly so Explorer indexes the newly restored/created item before positioning.
+    NotifyAllDesktopsUpdated();
     const std::wstring targetFull = NormalizeLower(fileName);
     const std::wstring targetStem = LowerStemOf(fileName);
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -470,51 +567,88 @@ const OrganizedEntry* DesktopOrganizer::FindByArchivedPath(const std::wstring& p
 }
 
 int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir) {
-    const auto desktop = UserDesktopDir();
     const auto storageDir = ResolveStorageDir(configuredStorageDir);
-    if (desktop.empty() || storageDir.empty()) return 0;
+    if (storageDir.empty()) return 0;
+
+    std::vector<std::filesystem::path> roots;
+    const auto userDesk = UserDesktopDir();
+    if (!userDesk.empty()) roots.push_back(userDesk);
+    const auto pubDesk = PublicDesktopDir();
+    if (!pubDesk.empty() && !SamePath(pubDesk.wstring(), userDesk.wstring())) {
+        roots.push_back(pubDesk);
+    }
+    if (roots.empty()) return 0;
 
     const auto desktopPositions = SnapshotDesktopIconPositions();
     std::error_code ec;
     int moved = 0;
 
-    for (const auto& dirEntry : std::filesystem::directory_iterator(desktop, ec)) {
-        const auto p = dirEntry.path();
-        const std::wstring name = p.filename().wstring();
-        if (NormalizeLower(name) == L"desktop.ini") continue;
-        if (SamePath(p.wstring(), storageDir.wstring())) continue;
+    struct PendingItem {
+        std::wstring from;
+        std::wstring to;
+        OrganizedEntry entry;
+    };
+    std::vector<PendingItem> pendingElevated;
 
-        const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES) continue;
-        if ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
+    for (const auto& root : roots) {
+        if (!std::filesystem::exists(root, ec)) continue;
+        for (const auto& dirEntry : std::filesystem::directory_iterator(root, ec)) {
+            const auto p = dirEntry.path();
+            const std::wstring name = p.filename().wstring();
+            if (NormalizeLower(name) == L"desktop.ini" || NormalizeLower(name) == L"thumbs.db") continue;
+            if (SamePath(p.wstring(), storageDir.wstring())) continue;
 
-        const OrganizeCategory cat = ClassifyPath(p.wstring());
-        const auto dstDir = storageDir / CategorySubdirName(cat);
-        const std::wstring dstPath = MakeUniqueDestination(dstDir, name);
-        if (!MoveFileCrossVolumeSafe(p, dstPath)) continue;
+            const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+            if ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
 
-        OrganizedEntry e;
-        e.id = GenerateEntryId(dstPath);
-        e.displayName = (cat == OrganizeCategory::Folder) ? name : p.stem().wstring();
-        e.originalPath = p.wstring();
-        e.archivedPath = dstPath;
-        e.category = cat;
-        e.pinnedToDock = false;
+            const OrganizeCategory cat = ClassifyPath(p.wstring());
+            const auto dstDir = storageDir / CategorySubdirName(cat);
+            const std::wstring dstPath = MakeUniqueDestination(dstDir, name);
 
-        auto pit = desktopPositions.find(NormalizeLower(name));
-        if (pit == desktopPositions.end()) pit = desktopPositions.find(LowerStemOf(name));
-        if (pit != desktopPositions.end()) {
-            e.hasDesktopPos = true;
-            e.desktopX = pit->second.x;
-            e.desktopY = pit->second.y;
+            OrganizedEntry e;
+            e.id = GenerateEntryId(dstPath);
+            e.displayName = (cat == OrganizeCategory::Folder && LowerExtOf(name) != L".lnk") ? name : p.stem().wstring();
+            e.originalPath = p.wstring();
+            e.archivedPath = dstPath;
+            e.category = cat;
+            e.pinnedToDock = false;
+
+            auto pit = desktopPositions.find(NormalizeLower(name));
+            if (pit == desktopPositions.end()) pit = desktopPositions.find(LowerStemOf(name));
+            if (pit != desktopPositions.end()) {
+                e.hasDesktopPos = true;
+                e.desktopX = pit->second.x;
+                e.desktopY = pit->second.y;
+            }
+
+            if (MoveFileCrossVolumeSafe(p, dstPath)) {
+                entries_.push_back(std::move(e));
+                ++moved;
+            } else {
+                pendingElevated.push_back({p.wstring(), dstPath, std::move(e)});
+            }
         }
-        entries_.push_back(std::move(e));
-        ++moved;
+    }
+
+    if (!pendingElevated.empty()) {
+        std::vector<std::pair<std::wstring, std::wstring>> batch;
+        batch.reserve(pendingElevated.size());
+        for (const auto& item : pendingElevated) {
+            batch.emplace_back(item.from, item.to);
+        }
+        RunElevatedMoveBatch(batch);
+        for (auto& item : pendingElevated) {
+            if (std::filesystem::exists(item.to, ec)) {
+                entries_.push_back(std::move(item.entry));
+                ++moved;
+            }
+        }
     }
 
     if (moved > 0) {
         SaveManifest();
-        NotifyDesktopUpdated(desktop);
+        NotifyAllDesktopsUpdated();
     }
     return moved;
 }
@@ -535,7 +669,6 @@ bool DesktopOrganizer::ArchiveSinglePath(
     if (NormalizeLower(name) == L"desktop.ini") return false;
     if (SamePath(p.wstring(), storageDir.wstring())) return false;
 
-    // Avoid re-archiving an already archived entry.
     if (const auto* existing = FindByArchivedPath(srcPath)) {
         outEntry = *existing;
         if (pinToDock && !existing->pinnedToDock) {
@@ -547,7 +680,7 @@ bool DesktopOrganizer::ArchiveSinglePath(
 
     bool hasPos = false;
     int dx = 0, dy = 0;
-    const bool fromDesktop = IsPathOnUserDesktop(srcPath);
+    const bool fromDesktop = IsPathOnDesktop(srcPath);
     if (fromDesktop) {
         const auto pos = SnapshotDesktopIconPositions();
         auto pit = pos.find(NormalizeLower(name));
@@ -562,11 +695,17 @@ bool DesktopOrganizer::ArchiveSinglePath(
     const OrganizeCategory cat = ClassifyPath(srcPath);
     const auto dstDir = storageDir / CategorySubdirName(cat);
     const std::wstring dstPath = MakeUniqueDestination(dstDir, name);
-    if (!MoveFileCrossVolumeSafe(p, dstPath)) return false;
+
+    bool moved = MoveFileCrossVolumeSafe(p, dstPath);
+    if (!moved) {
+        RunElevatedMoveBatch({{srcPath, dstPath}});
+        moved = std::filesystem::exists(dstPath, ec);
+    }
+    if (!moved) return false;
 
     OrganizedEntry e;
     e.id = GenerateEntryId(dstPath);
-    e.displayName = (cat == OrganizeCategory::Folder) ? name : p.stem().wstring();
+    e.displayName = (cat == OrganizeCategory::Folder && LowerExtOf(name) != L".lnk") ? name : p.stem().wstring();
     e.originalPath = srcPath;
     e.archivedPath = dstPath;
     e.category = cat;
@@ -579,7 +718,7 @@ bool DesktopOrganizer::ArchiveSinglePath(
     outEntry = std::move(e);
     SaveManifest();
     if (fromDesktop) {
-        NotifyDesktopUpdated(UserDesktopDir());
+        NotifyAllDesktopsUpdated();
     }
     return true;
 }
@@ -599,9 +738,13 @@ bool DesktopOrganizer::RestoreEntryById(
     const std::wstring fileName = std::filesystem::path(copy.originalPath).filename().wstring();
     const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
 
-    if (!MoveFileCrossVolumeSafe(copy.archivedPath, dstPath)) {
-        return false;
+    std::error_code ec;
+    bool moved = MoveFileCrossVolumeSafe(copy.archivedPath, dstPath);
+    if (!moved) {
+        RunElevatedMoveBatch({{copy.archivedPath, dstPath}});
+        moved = std::filesystem::exists(dstPath, ec);
     }
+    if (!moved) return false;
 
     entries_.erase(it);
     SaveManifest();
@@ -612,7 +755,7 @@ bool DesktopOrganizer::RestoreEntryById(
     } else if (copy.hasDesktopPos) {
         PlaceDesktopIconAtScreenPoint(restoredName, POINT{copy.desktopX, copy.desktopY});
     } else {
-        NotifyDesktopUpdated(dstParent);
+        NotifyAllDesktopsUpdated();
     }
 
     if (outRestoredPath) *outRestoredPath = dstPath;
@@ -624,7 +767,6 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     const std::wstring& displayName,
     POINT dropScreenPt,
     std::wstring* outRestoredPath) {
-    // 1. If it came from Desktop organizer manifest, move the real archived file back!
     if (const auto* entry = FindByArchivedPath(itemPath)) {
         return RestoreEntryById(entry->id, dropScreenPt, outRestoredPath);
     }
@@ -632,11 +774,10 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     const auto desktop = UserDesktopDir();
     if (desktop.empty()) return false;
 
-    // 2. If it's a .lnk/.url directly on disk inside DeskGrid storage, move it to Desktop.
     const std::wstring ext = LowerExtOf(itemPath);
     std::error_code ec;
     if ((ext == L".lnk" || ext == L".url") && std::filesystem::exists(itemPath, ec) &&
-        !IsPathOnUserDesktop(itemPath) &&
+        !IsPathOnDesktop(itemPath) &&
         NormalizeLower(itemPath).find(L"deskgrid") != std::wstring::npos) {
         const std::wstring fname = std::filesystem::path(itemPath).filename().wstring();
         const std::wstring dst = MakeUniqueDestination(desktop, fname);
@@ -647,7 +788,6 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
         }
     }
 
-    // 3. Otherwise create a clean .lnk shortcut on Desktop at the dropped mouse position.
     std::wstring safeName = displayName.empty() ? std::filesystem::path(itemPath).stem().wstring() : displayName;
     for (wchar_t& ch : safeName) {
         if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
@@ -668,6 +808,12 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     if (entries_.empty()) return 0;
     std::vector<std::pair<std::wstring, POINT>> posTargets;
     std::vector<OrganizedEntry> remaining;
+    struct PendingRestore {
+        std::wstring from;
+        std::wstring to;
+        OrganizedEntry entry;
+    };
+    std::vector<PendingRestore> pendingElevated;
     int restored = 0;
 
     for (const auto& e : entries_) {
@@ -682,13 +828,34 @@ int DesktopOrganizer::RestoreAllToDesktop() {
                                         POINT{e.desktopX, e.desktopY});
             }
         } else {
-            remaining.push_back(e);
+            pendingElevated.push_back({e.archivedPath, dstPath, e});
+        }
+    }
+
+    if (!pendingElevated.empty()) {
+        std::vector<std::pair<std::wstring, std::wstring>> batch;
+        batch.reserve(pendingElevated.size());
+        for (const auto& item : pendingElevated) {
+            batch.emplace_back(item.from, item.to);
+        }
+        RunElevatedMoveBatch(batch);
+        std::error_code ec;
+        for (auto& item : pendingElevated) {
+            if (std::filesystem::exists(item.to, ec)) {
+                ++restored;
+                if (item.entry.hasDesktopPos) {
+                    posTargets.emplace_back(std::filesystem::path(item.to).filename().wstring(),
+                                            POINT{item.entry.desktopX, item.entry.desktopY});
+                }
+            } else {
+                remaining.push_back(std::move(item.entry));
+            }
         }
     }
 
     entries_ = std::move(remaining);
     SaveManifest();
-    NotifyDesktopUpdated(UserDesktopDir());
+    NotifyAllDesktopsUpdated();
 
     if (!posTargets.empty()) {
         Sleep(160);

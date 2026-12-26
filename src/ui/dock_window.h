@@ -19,6 +19,7 @@
 #include "sys/icon_loader.h"
 #include "sys/system_status.h"
 #include "ui/dock_magnify.h"
+#include "ui/drag_ghost.h"
 #include "ui/organizer_popup.h"
 
 namespace dg {
@@ -82,12 +83,12 @@ public:
     size_t TotalAppCount() const { return items_.size(); }
     bool IsDarkTheme() const { return isDark_; }
     bool IsScreenPointOnTrash(POINT screenPt) const;
-    DockDropZone ClassifyDropZone(POINT screenPt) const;
+    DockDropZone ClassifyDropZone(POINT screenPt, int* outInsertIdx = nullptr) const;
     void SetTrashDragHover(bool hovering);
-    void SetDropZoneHover(DockDropZone zone);
+    void SetDropZoneHover(DockDropZone zone, int insertIdx = -1);
     void HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths);
     void HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths);
-    void HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths);
+    void HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths, int insertIdx = -1);
     void ToggleOrganizerPopup();
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
@@ -197,11 +198,13 @@ private:
     bool trashDragHover_ = false;
     bool organizerDragHover_ = false;
     bool dockZoneDragHover_ = false;
+    int externalDragInsertIdx_ = -1;
     double trashHoverPhase_ = 0.0;
     double trashDropAnim_ = 0.0;
 
-    // Organizer popup panel
+    // Organizer popup panel & screen-wide drag ghost
     std::unique_ptr<OrganizerPopup> organizerPopup_;
+    std::unique_ptr<DragGhostWindow> dragGhost_;
 
     // Magnetic-glide drag-to-reorder & drag-out-to-desktop state
     int pressSlotIndex_ = -1;
