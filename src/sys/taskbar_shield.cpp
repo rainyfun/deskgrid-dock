@@ -230,35 +230,38 @@ void TaskbarShield::UncloakHwnd(HWND hwnd) {
 }
 
 bool TaskbarShield::Hide() {
+    if (hidden_) {
+        GuardTick();
+        return true;
+    }
+
     HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!primary) return false;
 
-    if (!hidden_) {
-        origAbmState_ = GetTaskbarAbmState(primary);
-        origPrimaryExStyle_ = GetWindowLongW(primary, GWL_EXSTYLE);
-        const bool alreadyCloaked = ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) || !IsWindowVisible(primary);
-        if (alreadyCloaked) {
-            // Never let a prior abnormal exit poison the saved taskbar state with ABS_AUTOHIDE.
-            origAbmState_ &= ~static_cast<UINT>(kAbsAutoHide);
-        }
-        if ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) {
-            origPrimaryExStyle_ &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
-        }
-        hasOrigPrimaryExStyle_ = true;
-
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &origWorkArea_, 0);
-        HMONITOR mon = MonitorFromWindow(primary, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            monitorRect_ = mi.rcMonitor;
-        } else {
-            monitorRect_ = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-        }
-
-        hasBackup_ = true;
-        SaveBackup();
+    origAbmState_ = GetTaskbarAbmState(primary);
+    origPrimaryExStyle_ = GetWindowLongW(primary, GWL_EXSTYLE);
+    const bool alreadyCloaked = ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) || !IsWindowVisible(primary);
+    if (alreadyCloaked) {
+        // Never let a prior abnormal exit poison the saved taskbar state with ABS_AUTOHIDE.
+        origAbmState_ &= ~static_cast<UINT>(kAbsAutoHide);
     }
+    if ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) {
+        origPrimaryExStyle_ &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    }
+    hasOrigPrimaryExStyle_ = true;
+
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &origWorkArea_, 0);
+    HMONITOR mon = MonitorFromWindow(primary, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        monitorRect_ = mi.rcMonitor;
+    } else {
+        monitorRect_ = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+
+    hasBackup_ = true;
+    SaveBackup();
 
     // 1. Switch Windows taskbar into auto-hide so the OS releases full screen work area cleanly.
     SetTaskbarAbmState(primary, origAbmState_ | static_cast<UINT>(kAbsAutoHide));

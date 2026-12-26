@@ -2231,13 +2231,41 @@ void DockWindow::UploadIcons() {
 }
 
 void DockWindow::ReloadConfig(const AppConfig& config) {
+    bool itemsChanged = (config.items.size() != config_.items.size()) ||
+                        (config.settings.leftToolOrder != config_.settings.leftToolOrder);
+    if (!itemsChanged) {
+        for (size_t i = 0; i < config.items.size(); ++i) {
+            if (config.items[i].id != config_.items[i].id ||
+                config.items[i].path != config_.items[i].path ||
+                config.items[i].name != config_.items[i].name) {
+                itemsChanged = true;
+                break;
+            }
+        }
+    }
+
     config_ = config;
-    ApplyConfig(config_);
-    DetectTheme();
-    RecomputeWindowBounds();
-    UploadIcons();
-    trashEmpty_ = IconLoader::IsRecycleBinEmpty();
-    runningMap_ = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+    if (itemsChanged) {
+        ApplyConfig(config_);
+        DetectTheme();
+        RecomputeWindowBounds();
+        UploadIcons();
+        trashEmpty_ = IconLoader::IsRecycleBinEmpty();
+        runningMap_ = AppLauncher::RefreshRunningMap(items_, GetCurrentProcessId());
+    } else {
+        preferredIconSize_ = std::clamp(static_cast<double>(config_.settings.iconSize), magnify::MIN_ICON_SIZE, 96.0);
+        preferredMaxScale_ = std::clamp(config_.settings.magnifyScale, 1.0, 2.2);
+        maxSpanRatio_ = std::clamp(config_.settings.dockMaxSpanRatio, 0.55, 0.85);
+        const float nextOp = static_cast<float>(std::clamp(config_.settings.dockGlassOpacity, 0.55, 0.98));
+        if (std::abs(nextOp - shelfGlassOpacity_) > 0.004f) {
+            shelfGlassOpacity_ = nextOp;
+            shelfStopsLight_.Reset();
+            shelfStopsDark_.Reset();
+        }
+        dockBottomOffset_ = std::clamp(static_cast<double>(config_.settings.dockBottomOffset), 0.0, 96.0);
+        DetectTheme();
+        RecomputeWindowBounds();
+    }
     mouseDipX_.reset();
     hoveredIndex_ = -1;
 

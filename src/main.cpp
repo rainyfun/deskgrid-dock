@@ -602,33 +602,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         dg::SettingsCallbacks sc;
         sc.onSettingsApplied = [&](const dg::AppSettings& nextSettings) {
             const bool prevBar = cfg.settings.topMenuBar;
+            const bool prevHideTaskbar = cfg.settings.hideTaskbar;
             const bool prevLogin = cfg.settings.launchAtLogin;
+            const bool prevWidgets = cfg.settings.desktopWidgetsEnabled;
+            const bool prevDark = dock.IsDarkTheme();
+            const bool hotkeysChanged =
+                (nextSettings.settingsShortcut != cfg.settings.settingsShortcut ||
+                 nextSettings.dockRevealShortcut != cfg.settings.dockRevealShortcut ||
+                 nextSettings.spotlightShortcut != cfg.settings.spotlightShortcut);
+
             cfg.settings = nextSettings;
             cfg.settings.leftToolOrder = dock.LeftToolOrder();
             cfg.widgets.enabled = cfg.settings.desktopWidgetsEnabled;
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
-            dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+
+            if (cfg.settings.hideTaskbar != prevHideTaskbar) {
+                dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+            }
             if (cfg.settings.launchAtLogin != prevLogin) {
                 ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
             }
-            applyGlobalHotkeys();
+            if (hotkeysChanged) {
+                applyGlobalHotkeys();
+            }
+
             dock.ReloadConfig(cfg);
-            menubar.SetDarkTheme(dock.IsDarkTheme(), true);
-            widgets.SetDarkTheme(dock.IsDarkTheme(), true);
-            widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
-            settingsWin.UpdateTheme(dock.IsDarkTheme());
+            const bool curDark = dock.IsDarkTheme();
+            if (curDark != prevDark) {
+                menubar.SetDarkTheme(curDark, true);
+                widgets.SetDarkTheme(curDark, true);
+                settingsWin.UpdateTheme(curDark);
+            }
+            if (cfg.settings.desktopWidgetsEnabled != prevWidgets) {
+                widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
+            }
             if (cfg.settings.topMenuBar != prevBar) {
                 if (cfg.settings.topMenuBar) {
                     if (!menubar.Handle()) {
-                        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
+                        menubar.Initialize(hInstance, curDark, /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
                     } else {
                         menubar.SetVisibleForFullscreen(false);
                     }
                 } else {
                     menubar.Destroy();
                 }
-            } else if (menubar.Handle()) {
-                menubar.RefreshStateAndDraw(true);
             }
         };
         sc.onReloadConfig = reloadAll;
