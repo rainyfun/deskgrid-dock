@@ -513,6 +513,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case HitKind::BtnReloadConfig:
                         if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
                         return 0;
+                    case HitKind::BtnBrowseOrganizeDir:
+                        if (callbacks_.onBrowseOrganizeDir) callbacks_.onBrowseOrganizeDir();
+                        return 0;
+                    case HitKind::BtnResetOrganizeDir:
+                        if (callbacks_.onResetOrganizeDir) callbacks_.onResetOrganizeDir();
+                        return 0;
                     case HitKind::HotkeySettings:
                     case HitKind::HotkeyDockReveal:
                         recordingHotkey_ = (recordingHotkey_ == it->kind) ? HitKind::None : it->kind;
@@ -969,30 +975,6 @@ void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& b
     brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
     rt->DrawLine(D2D1::Point2F(c1.left + 14.0f, r1.bottom + 0.5f), D2D1::Point2F(c1.right - 14.0f, r1.bottom + 0.5f), brush_.Get(), 1.0f);
 
-    // Row 2: Organize folder
-    const D2D1_RECT_F r2 = D2D1::RectF(c1.left, r1.bottom, c1.right, c1.bottom);
-    brush_->SetColor(fg);
-    rt->DrawTextW(L"桌面收纳目录", 6, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
-    brush_->SetColor(muted);
-    rt->DrawTextW(L"快捷方式归档默认存放位置", 12, fontRowSub_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 32.0f, r2.left + 210.0f, r2.top + 52.0f), brush_.Get());
-    const D2D1_RECT_F pathRc = D2D1::RectF(r2.right - 208.0f, r2.top + 18.0f, r2.right - 14.0f, r2.top + 44.0f);
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.05f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(pathRc, 6.0f, 6.0f), brush_.Get());
-    brush_->SetColor(isDark_ ? Rgba(203, 213, 225) : Rgba(71, 85, 105));
-    const std::wstring dirLabel = settings_.organizeStorageDir.empty()
-        ? L"Documents\\DeskGrid收纳"
-        : AppLauncher::Utf8ToWide(settings_.organizeStorageDir);
-    rt->DrawTextW(dirLabel.c_str(), static_cast<UINT32>(dirLabel.size()), fontMono_.Get(), pathRc, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-    // Config maintenance
-    const float s2y = c1.bottom + 18.0f;
-    brush_->SetColor(muted);
-    rt->DrawTextW(L"配置维护", 4, fontSection_.Get(),
-                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
-
-    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
-    DrawInsetCard(rt, c2);
-
     auto drawBtn = [&](const D2D1_RECT_F& btn, const wchar_t* label, HitKind hk) {
         const bool hov = (hoverKind_ == hk);
         brush_->SetColor(hov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f) : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
@@ -1003,6 +985,34 @@ void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& b
         rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), fontCenterBold_.Get(), btn, brush_.Get());
         hits_.push_back({hk, btn, 0});
     };
+
+    // Row 2: Organize folder (customizable!)
+    const D2D1_RECT_F r2 = D2D1::RectF(c1.left, r1.bottom, c1.right, c1.bottom);
+    const bool hasCustomDir = !settings_.organizeStorageDir.empty();
+    const float rightBtnsLeft = hasCustomDir ? (r2.right - 158.0f) : (r2.right - 98.0f);
+    brush_->SetColor(fg);
+    const wchar_t* orgTitle = L"桌面收纳目录";
+    rt->DrawTextW(orgTitle, static_cast<UINT32>(wcslen(orgTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, rightBtnsLeft - 8.0f, r2.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const std::wstring dirLabel = hasCustomDir
+        ? AppLauncher::Utf8ToWide(settings_.organizeStorageDir)
+        : L"Documents\\DeskGrid收纳（默认）";
+    rt->DrawTextW(dirLabel.c_str(), static_cast<UINT32>(dirLabel.size()), fontRowSub_.Get(),
+                  D2D1::RectF(r2.left + 14.0f, r2.top + 32.0f, rightBtnsLeft - 8.0f, r2.top + 52.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (hasCustomDir) {
+        drawBtn(D2D1::RectF(r2.right - 150.0f, r2.top + 16.0f, r2.right - 98.0f, r2.top + 46.0f), L"默认", HitKind::BtnResetOrganizeDir);
+    }
+    drawBtn(D2D1::RectF(r2.right - 92.0f, r2.top + 16.0f, r2.right - 14.0f, r2.top + 46.0f), L"选择目录", HitKind::BtnBrowseOrganizeDir);
+
+    // Config maintenance
+    const float s2y = c1.bottom + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"配置维护", 4, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    DrawInsetCard(rt, c2);
 
     const D2D1_RECT_F m1 = D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 62.0f);
     brush_->SetColor(fg);

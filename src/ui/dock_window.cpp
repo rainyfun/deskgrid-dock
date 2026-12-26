@@ -2507,7 +2507,7 @@ void DockWindow::ToggleOrganizerPopup() {
         RenderFrame(true);
     };
 
-    organizerPopup_->ToggleAt(hInstance_, anchor, isDark_, std::move(cbs));
+    organizerPopup_->ToggleAt(hInstance_, surface_.Handle(), anchor, isDark_, std::move(cbs));
 }
 
 void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths) {

@@ -555,6 +555,7 @@ void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileNam
 
 void DesktopOrganizer::LoadManifest() {
     entries_.clear();
+    customGroups_.clear();
     const auto mp = ManifestPath();
     if (mp.empty()) return;
     std::error_code ec;
@@ -565,6 +566,16 @@ void DesktopOrganizer::LoadManifest() {
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     try {
         const json root = json::parse(content);
+        if (root.contains("customGroups") && root["customGroups"].is_array()) {
+            for (const auto& g : root["customGroups"]) {
+                if (g.is_string()) {
+                    const std::string gs = g.get<std::string>();
+                    if (!gs.empty() && std::find(customGroups_.begin(), customGroups_.end(), gs) == customGroups_.end()) {
+                        customGroups_.push_back(gs);
+                    }
+                }
+            }
+        }
         if (!root.contains("entries") || !root["entries"].is_array()) return;
         for (const auto& item : root["entries"]) {
             if (!item.is_object()) continue;
@@ -578,6 +589,11 @@ void DesktopOrganizer::LoadManifest() {
             e.desktopX = item.value("desktopX", 0);
             e.desktopY = item.value("desktopY", 0);
             e.pinnedToDock = item.value("pinnedToDock", false);
+            e.customGroup = item.value("customGroup", "");
+            if (!e.customGroup.empty() &&
+                std::find(customGroups_.begin(), customGroups_.end(), e.customGroup) == customGroups_.end()) {
+                customGroups_.push_back(e.customGroup);
+            }
             if (!e.archivedPath.empty() && std::filesystem::exists(e.archivedPath, ec)) {
                 entries_.push_back(std::move(e));
             }
@@ -604,9 +620,14 @@ bool DesktopOrganizer::SaveManifest() const {
             {"desktopX", e.desktopX},
             {"desktopY", e.desktopY},
             {"pinnedToDock", e.pinnedToDock},
+            {"customGroup", e.customGroup},
         });
     }
-    json root = {{"version", 1}, {"entries", std::move(arr)}};
+    json groupsArr = json::array();
+    for (const auto& g : customGroups_) {
+        groupsArr.push_back(g);
+    }
+    json root = {{"version", 2}, {"customGroups", std::move(groupsArr)}, {"entries", std::move(arr)}};
     const std::string text = root.dump(2);
 
     const std::filesystem::path tmp = mp.wstring() + L".tmp";
@@ -617,6 +638,65 @@ bool DesktopOrganizer::SaveManifest() const {
     }
     return MoveFileExW(tmp.wstring().c_str(), mp.wstring().c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+size_t DesktopOrganizer::CountByCustomGroup(const std::string& groupName) const {
+    size_t n = 0;
+    for (const auto& e : entries_) {
+        if (e.customGroup == groupName) ++n;
+    }
+    return n;
+}
+
+bool DesktopOrganizer::AddCustomGroup(const std::string& groupName) {
+    if (groupName.empty()) return false;
+    if (std::find(customGroups_.begin(), customGroups_.end(), groupName) != customGroups_.end()) {
+        return false;
+    }
+    customGroups_.push_back(groupName);
+    SaveManifest();
+    return true;
+}
+
+bool DesktopOrganizer::RenameCustomGroup(const std::string& oldName, const std::string& newName) {
+    if (oldName.empty() || newName.empty() || oldName == newName) return false;
+    auto it = std::find(customGroups_.begin(), customGroups_.end(), oldName);
+    if (it == customGroups_.end()) return false;
+    if (std::find(customGroups_.begin(), customGroups_.end(), newName) != customGroups_.end()) return false;
+    *it = newName;
+    for (auto& e : entries_) {
+        if (e.customGroup == oldName) e.customGroup = newName;
+    }
+    SaveManifest();
+    return true;
+}
+
+bool DesktopOrganizer::DeleteCustomGroup(const std::string& groupName) {
+    auto it = std::find(customGroups_.begin(), customGroups_.end(), groupName);
+    if (it == customGroups_.end()) return false;
+    customGroups_.erase(it);
+    for (auto& e : entries_) {
+        if (e.customGroup == groupName) e.customGroup.clear();
+    }
+    SaveManifest();
+    return true;
+}
+
+bool DesktopOrganizer::SetEntryCustomGroup(const std::string& entryId, const std::string& groupName) {
+    bool found = false;
+    for (auto& e : entries_) {
+        if (e.id == entryId) {
+            if (!groupName.empty() &&
+                std::find(customGroups_.begin(), customGroups_.end(), groupName) == customGroups_.end()) {
+                customGroups_.push_back(groupName);
+            }
+            e.customGroup = groupName;
+            found = true;
+            break;
+        }
+    }
+    if (found) SaveManifest();
+    return found;
 }
 
 size_t DesktopOrganizer::CountByCategory(OrganizeCategory cat) const {

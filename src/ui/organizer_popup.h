@@ -37,6 +37,7 @@ public:
 
     void ToggleAt(
         HINSTANCE hInstance,
+        HWND dockHwnd,
         POINT anchorCenterScreen,
         bool isDark,
         OrganizerPopupCallbacks callbacks);
@@ -59,6 +60,8 @@ private:
         BtnRestoreAll,
         BtnClose,
         FilterTab,
+        CustomGroupTab,
+        BtnAddGroup,
         Tile,
     };
 
@@ -78,19 +81,24 @@ private:
     ID2D1Bitmap* GetOrLoadIcon(const OrganizedEntry& e);
     void Render(bool updateWindow = true);
     void ShowTileContextMenu(const OrganizedEntry& entry, POINT screenPt);
+    void ShowGroupContextMenu(const std::string& groupName, POINT screenPt);
 
     D2DContext& ctx_;
     LayeredSurface surface_;
     std::unique_ptr<DragGhostWindow> dragGhost_;
     HINSTANCE hInstance_ = nullptr;
+    HWND dockHwnd_ = nullptr;
     OrganizerPopupCallbacks callbacks_;
 
     bool created_ = false;
     bool visible_ = false;
     bool isDark_ = false;
     bool previewMode_ = false;
+    ULONGLONG lastClosedAt_ = 0;
 
     Filter activeFilter_ = Filter::All;
+    std::string activeCustomGroup_;
+    std::vector<std::string> customGroups_;
     std::vector<OrganizedEntry> allEntries_;
     std::vector<OrganizedEntry> filtered_;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID2D1Bitmap>> iconCache_;
@@ -108,6 +116,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBtn_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontPill_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontLabel_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTile_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontGlyph_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontHint_;
@@ -120,7 +129,7 @@ private:
     static constexpr int kCols = 6;
     static constexpr float kColW = 126.0f;
     static constexpr float kRowH = 112.0f;
-    static constexpr float kViewportH = 446.0f;
+    static constexpr float kViewportH = 406.0f;
     static constexpr UINT_PTR kTimerOutside = 1;
 };
 

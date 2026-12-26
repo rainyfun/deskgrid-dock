@@ -26,6 +26,8 @@ struct SettingsCallbacks {
     std::function<void(const AppSettings&)> onSettingsApplied;
     std::function<void()> onReloadConfig;
     std::function<void()> onOpenConfigDir;
+    std::function<void()> onBrowseOrganizeDir;
+    std::function<void()> onResetOrganizeDir;
     std::function<double()> getDisplayHz;
     std::function<double()> getPrivateMemMB;
 };
@@ -75,6 +77,8 @@ private:
         SliderBottomOffset,
         BtnOpenConfigDir,
         BtnReloadConfig,
+        BtnBrowseOrganizeDir,
+        BtnResetOrganizeDir,
         HotkeySettings,
         HotkeyDockReveal,
         BtnResetShortcuts,

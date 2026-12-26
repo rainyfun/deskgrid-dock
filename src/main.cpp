@@ -1,4 +1,5 @@
 #include <Windows.h>
+#include <ShObjIdl.h>
 #include <Psapi.h>
 #include <dwmapi.h>
 #include <ole2.h>
@@ -528,6 +529,37 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const auto dir = dg::ConfigStore::DefaultNativeBackupConfigPath().parent_path();
             std::filesystem::create_directories(dir);
             ShellExecuteW(nullptr, L"open", L"explorer.exe", dir.wstring().c_str(), nullptr, SW_SHOWNORMAL);
+        };
+        sc.onBrowseOrganizeDir = [&]() {
+            Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+                DWORD opts = 0;
+                dlg->GetOptions(&opts);
+                dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+                dlg->SetTitle(L"选择桌面收纳目录");
+                if (SUCCEEDED(dlg->Show(settingsWin.Handle()))) {
+                    Microsoft::WRL::ComPtr<IShellItem> item;
+                    if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                        PWSTR pathPtr = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                            cfg.settings.organizeStorageDir = dg::AppLauncher::WideToUtf8(pathPtr);
+                            CoTaskMemFree(pathPtr);
+                            dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+                            dock.ReloadConfig(cfg);
+                            settingsWin.UpdateSettingsSnapshot(cfg.settings);
+                        }
+                    }
+                }
+                if (settingsWin.Handle() && settingsWin.IsVisible()) {
+                    SetForegroundWindow(settingsWin.Handle());
+                }
+            }
+        };
+        sc.onResetOrganizeDir = [&]() {
+            cfg.settings.organizeStorageDir.clear();
+            dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+            dock.ReloadConfig(cfg);
+            settingsWin.UpdateSettingsSnapshot(cfg.settings);
         };
         sc.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
         sc.getPrivateMemMB = []() {

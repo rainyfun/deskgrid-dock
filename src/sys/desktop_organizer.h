@@ -27,6 +27,7 @@ struct OrganizedEntry {
     int desktopX = 0;
     int desktopY = 0;
     bool pinnedToDock = false;
+    std::string customGroup;
 };
 
 class DesktopOrganizer {
@@ -55,9 +56,16 @@ public:
     bool SaveManifest() const;
 
     const std::vector<OrganizedEntry>& Entries() const { return entries_; }
+    const std::vector<std::string>& CustomGroups() const { return customGroups_; }
     size_t CountByCategory(OrganizeCategory cat) const;
+    size_t CountByCustomGroup(const std::string& groupName) const;
     const OrganizedEntry* FindById(const std::string& id) const;
     const OrganizedEntry* FindByArchivedPath(const std::wstring& path) const;
+
+    bool AddCustomGroup(const std::string& groupName);
+    bool RenameCustomGroup(const std::string& oldName, const std::string& newName);
+    bool DeleteCustomGroup(const std::string& groupName);
+    bool SetEntryCustomGroup(const std::string& entryId, const std::string& groupName);
 
     int OrganizeDesktopAll(const std::string& configuredStorageDir);
     bool ArchiveSinglePath(
@@ -88,6 +96,7 @@ private:
     static bool SamePath(const std::wstring& a, const std::wstring& b);
 
     std::vector<OrganizedEntry> entries_;
+    std::vector<std::string> customGroups_;
 };
 
 } // namespace dg
