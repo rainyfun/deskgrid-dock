@@ -109,6 +109,7 @@ private:
     void ExecuteActive(bool openLocation = false);
     void ExecuteChild(int childIdx);
     void CopyCalcResultToClipboard();
+    void PreloadVisibleIcons();
     ID2D1Bitmap* GetOrLoadBitmap(const std::wstring& path);
     void DrawVectorItemIcon(
         ID2D1DCRenderTarget* rt,
@@ -133,6 +134,9 @@ private:
     bool splitActive_ = false;
     bool focusRightPane_ = false;
     bool caretVisible_ = true;
+    bool rendering_ = false;
+    bool preloadingIcons_ = false;
+    bool suppressDeactivate_ = false;
 
     std::wstring query_;
     std::wstring calcExpr_;

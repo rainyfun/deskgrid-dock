@@ -283,6 +283,25 @@ void SpotlightWindow::ClearIconCache() {
     iconCache_.clear();
 }
 
+void SpotlightWindow::PreloadVisibleIcons() {
+    if (previewMode_ || preloadingIcons_ || !surface_.RenderTarget()) return;
+    preloadingIcons_ = true;
+    suppressDeactivate_ = true;
+    const size_t limit = (std::min)(filteredIndices_.size(), size_t{12});
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& it = catalog_[static_cast<size_t>(filteredIndices_[i])];
+        if (it.kind == ItemKind::Action || it.kind == ItemKind::OrganizerGroup || it.path.empty()) continue;
+        if (iconCache_.find(it.path) != iconCache_.end()) continue;
+        try {
+            GetOrLoadBitmap(it.path);
+        } catch (...) {
+            iconCache_.emplace(it.path, ComPtr<ID2D1Bitmap>{});
+        }
+    }
+    preloadingIcons_ = false;
+    suppressDeactivate_ = false;
+}
+
 ID2D1Bitmap* SpotlightWindow::GetOrLoadBitmap(const std::wstring& path) {
     if (previewMode_ || path.empty()) return nullptr;
     auto it = iconCache_.find(path);
@@ -662,6 +681,8 @@ void SpotlightWindow::ResizeForCurrentMode(bool centerOnShow) {
     }
 
     if (!created_) {
+        const bool prevSup = suppressDeactivate_;
+        suppressDeactivate_ = true;
         if (FAILED(surface_.Create(
                 ctx_, hInstance_,
                 L"DeskGridNativeV2_Spotlight",
@@ -670,11 +691,16 @@ void SpotlightWindow::ResizeForCurrentMode(bool centerOnShow) {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 &SpotlightWindow::WndProc,
                 this))) {
+            suppressDeactivate_ = prevSup;
             return;
         }
+        suppressDeactivate_ = prevSup;
         created_ = true;
     } else {
+        const bool prevSup = suppressDeactivate_;
+        suppressDeactivate_ = true;
         surface_.SetBounds(x, y, pxW, pxH);
+        suppressDeactivate_ = prevSup;
     }
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
 }
@@ -688,6 +714,7 @@ void SpotlightWindow::ShowOrToggle(
         Hide();
         return;
     }
+    suppressDeactivate_ = true;
     hInstance_ = hInstance;
     isDark_ = isDark;
     hotkeyLabel_ = hotkeyLabel.empty() ? "Alt+Space" : hotkeyLabel;
@@ -700,7 +727,10 @@ void SpotlightWindow::ShowOrToggle(
     RebuildCatalog();
     RefreshFiltered();
     ResizeForCurrentMode(true);
-    if (!created_) return;
+    if (!created_) {
+        suppressDeactivate_ = false;
+        return;
+    }
 
     EnsureResources();
     Render(true);
@@ -712,6 +742,7 @@ void SpotlightWindow::ShowOrToggle(
     SetFocus(surface_.Handle());
     SetTimer(surface_.Handle(), kTimerCaret, 530, nullptr);
     visible_ = true;
+    suppressDeactivate_ = false;
 }
 
 void SpotlightWindow::Hide() {
@@ -850,10 +881,14 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_) {
+            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ &&
+                !suppressDeactivate_ && !preloadingIcons_ && !rendering_) {
                 Hide();
                 return 0;
             }
+            break;
+        case WM_SYSCHAR:
+            if (wParam == VK_SPACE) return 0;
             break;
         case WM_TIMER:
             if (wParam == kTimerCaret && visible_) {
@@ -1127,10 +1162,15 @@ void SpotlightWindow::DrawFolderChildIcon(ID2D1DCRenderTarget* rt, const D2D1_RE
 }
 
 void SpotlightWindow::Render(bool updateWindow) {
-    if (!surface_.RenderTarget()) return;
+    if (rendering_ || !surface_.RenderTarget()) return;
     EnsureResources();
+    PreloadVisibleIcons();
+    rendering_ = true;
     ID2D1DCRenderTarget* rt = surface_.BeginDraw();
-    if (!rt) return;
+    if (!rt) {
+        rendering_ = false;
+        return;
+    }
     hits_.clear();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
@@ -1174,7 +1214,7 @@ void SpotlightWindow::Render(bool updateWindow) {
     if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(win, kRadiusDip, kRadiusDip), &geo))) {
         rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get()), nullptr);
 
-        brush_->SetColor(isDark_ ? Rgba(20, 26, 38, 0.88f) : Rgba(248, 250, 253, 0.78f));
+        brush_->SetColor(isDark_ ? Rgba(22, 27, 40, 0.94f) : Rgba(249, 250, 253, 0.94f));
         rt->FillRectangle(win, brush_.Get());
 
         // Subtle inner top gloss
@@ -1303,8 +1343,11 @@ void SpotlightWindow::Render(bool updateWindow) {
                         rt->DrawRoundedRectangle(D2D1::RoundedRect(rowRc, 13.0f, 13.0f), brush_.Get(), 1.0f);
                     }
                     const D2D1_RECT_F icRc = D2D1::RectF(rowRc.left + 10.0f, rowRc.top + 8.0f, rowRc.left + 42.0f, rowRc.top + 40.0f);
-                    ID2D1Bitmap* bmp = (it.kind != ItemKind::Action && it.kind != ItemKind::OrganizerGroup)
-                        ? GetOrLoadBitmap(it.path) : nullptr;
+                    ID2D1Bitmap* bmp = nullptr;
+                    if (!previewMode_ && it.kind != ItemKind::Action && it.kind != ItemKind::OrganizerGroup && !it.path.empty()) {
+                        auto cit = iconCache_.find(it.path);
+                        if (cit != iconCache_.end()) bmp = cit->second.Get();
+                    }
                     if (bmp) {
                         rt->DrawBitmap(bmp, icRc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     } else {
@@ -1424,6 +1467,7 @@ void SpotlightWindow::Render(bool updateWindow) {
     rt->DrawRoundedRectangle(D2D1::RoundedRect(win, kRadiusDip, kRadiusDip), brush_.Get(), 0.9f);
 
     surface_.EndDrawAndPresent(updateWindow);
+    rendering_ = false;
 }
 
 bool SpotlightWindow::RenderPreview(
