@@ -20,6 +20,7 @@ enum class SettingsTab {
     Widgets,
     System,
     Shortcuts,
+    SearchIndex,
     About,
 };
 
@@ -32,6 +33,12 @@ struct SettingsCallbacks {
     std::function<bool(int kindIdx)> getWidgetCardEnabled;
     std::function<void(int kindIdx, bool enabled)> onWidgetCardToggled;
     std::function<void()> onResetWidgetsLayout;
+    std::function<size_t()> getIndexedCount;
+    std::function<bool()> isIndexScanning;
+    std::function<bool()> isIndexWatching;
+    std::function<void()> onRebuildIndex;
+    std::function<void()> onAddIndexExcludeDir;
+    std::function<void(int idx)> onRemoveIndexExcludeDir;
     std::function<double()> getDisplayHz;
     std::function<double()> getPrivateMemMB;
 };
@@ -98,6 +105,10 @@ private:
         SwitchDesktopWidgets,
         SwitchWidgetCard,
         BtnResetWidgetsLayout,
+        BtnRebuildIndex,
+        DriveChip,
+        BtnAddExcludeDir,
+        BtnRemoveExcludeDir,
     };
 
     struct HitRect {
@@ -125,6 +136,7 @@ private:
     void DrawTabWidgets(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
+    void DrawTabSearchIndex(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
 
     D2DContext& ctx_;
@@ -141,6 +153,7 @@ private:
     HitKind recordingHotkey_ = HitKind::None;
 
     std::vector<HitRect> hits_;
+    std::vector<std::wstring> fixedDrives_;
     HitKind hoverKind_ = HitKind::None;
     int hoverIndex_ = -1;
     HitKind draggingSlider_ = HitKind::None;
@@ -174,6 +187,7 @@ private:
     static constexpr float kCardRadius = 12.0f;
     static constexpr float kSidebarW = 196.0f;
     static constexpr float kGlassOpacity = 0.92f;
+    static constexpr UINT_PTR kTimerIndexRefresh = 701;
 };
 
 } // namespace dg

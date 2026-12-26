@@ -7,6 +7,7 @@
 
 #include "app/config_store.h"
 #include "sys/app_launcher.h"
+#include "sys/file_index.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -49,6 +50,7 @@ const wchar_t* TabLabel(SettingsTab t) {
         case SettingsTab::Widgets:    return L"卡片组件";
         case SettingsTab::System:     return L"系统与启动";
         case SettingsTab::Shortcuts:  return L"快捷操作";
+        case SettingsTab::SearchIndex:return L"搜索索引";
         case SettingsTab::About:      return L"关于";
     }
     return L"设置";
@@ -185,6 +187,7 @@ void SettingsWindow::ShowOrFocus(
         activeTab_ = SettingsTab::Appearance;
         recordingHotkey_ = HitKind::None;
     }
+    fixedDrives_ = FileIndex::EnumerateFixedDrives();
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
     Render(true);
     surface_.Show(SW_SHOW);
@@ -211,6 +214,7 @@ void SettingsWindow::Hide() {
     if (!created_ || !visible_) return;
     draggingSlider_ = HitKind::None;
     recordingHotkey_ = HitKind::None;
+    if (surface_.Handle()) KillTimer(surface_.Handle(), kTimerIndexRefresh);
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
@@ -236,6 +240,10 @@ bool SettingsWindow::RenderPreview(
     settings_ = settings;
     activeTab_ = tab;
     isDark_ = isDark;
+    fixedDrives_ = FileIndex::EnumerateFixedDrives();
+    if (fixedDrives_.empty()) {
+        fixedDrives_ = {L"C", L"D", L"E"};
+    }
 
     const UINT dpi = 96;
     const int pxW = static_cast<int>(kWinW + kPad * 2.0f);
@@ -530,6 +538,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (nextTab != activeTab_) {
                             activeTab_ = nextTab;
                             recordingHotkey_ = HitKind::None;
+                            if (activeTab_ == SettingsTab::SearchIndex) {
+                                fixedDrives_ = FileIndex::EnumerateFixedDrives();
+                                SetTimer(hwnd, kTimerIndexRefresh, 500, nullptr);
+                            } else {
+                                KillTimer(hwnd, kTimerIndexRefresh);
+                            }
                             Render(true);
                         }
                         return 0;
@@ -581,6 +595,46 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     case HitKind::BtnResetWidgetsLayout:
                         if (callbacks_.onResetWidgetsLayout) callbacks_.onResetWidgetsLayout();
+                        return 0;
+                    case HitKind::BtnRebuildIndex:
+                        if (callbacks_.onRebuildIndex) callbacks_.onRebuildIndex();
+                        SetTimer(hwnd, kTimerIndexRefresh, 400, nullptr);
+                        Render(true);
+                        return 0;
+                    case HitKind::DriveChip: {
+                        if (it->index >= 0 && static_cast<size_t>(it->index) < fixedDrives_.size()) {
+                            std::string target(1, static_cast<char>(fixedDrives_[static_cast<size_t>(it->index)][0]));
+                            std::vector<std::string> next = settings_.indexDrives;
+                            if (next.empty()) {
+                                for (const auto& d : fixedDrives_) {
+                                    if (!d.empty()) next.emplace_back(1, static_cast<char>(d[0]));
+                                }
+                            }
+                            auto found = std::find(next.begin(), next.end(), target);
+                            if (found != next.end()) {
+                                if (next.size() > 1) {
+                                    next.erase(found);
+                                } else {
+                                    return 0; // keep at least one drive enabled
+                                }
+                            } else {
+                                next.push_back(target);
+                                std::sort(next.begin(), next.end());
+                            }
+                            settings_.indexDrives = std::move(next);
+                            EmitSettingsApplied();
+                            SetTimer(hwnd, kTimerIndexRefresh, 400, nullptr);
+                            Render(true);
+                        }
+                        return 0;
+                    }
+                    case HitKind::BtnAddExcludeDir:
+                        if (callbacks_.onAddIndexExcludeDir) callbacks_.onAddIndexExcludeDir();
+                        SetTimer(hwnd, kTimerIndexRefresh, 400, nullptr);
+                        return 0;
+                    case HitKind::BtnRemoveExcludeDir:
+                        if (callbacks_.onRemoveIndexExcludeDir) callbacks_.onRemoveIndexExcludeDir(it->index);
+                        SetTimer(hwnd, kTimerIndexRefresh, 400, nullptr);
                         return 0;
                     case HitKind::SliderIconSize:
                     case HitKind::SliderMagnify:
@@ -674,6 +728,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CAPTURECHANGED:
             draggingSlider_ = HitKind::None;
             return 0;
+        case WM_TIMER:
+            if (wParam == kTimerIndexRefresh) {
+                if (visible_ && activeTab_ == SettingsTab::SearchIndex) {
+                    Render(true);
+                    const bool busy = callbacks_.isIndexScanning ? callbacks_.isIndexScanning() : false;
+                    if (!busy) {
+                        KillTimer(hwnd, kTimerIndexRefresh);
+                    }
+                } else {
+                    KillTimer(hwnd, kTimerIndexRefresh);
+                }
+                return 0;
+            }
+            break;
         default:
             break;
     }
@@ -732,6 +800,7 @@ void SettingsWindow::DrawTabIcon(ID2D1DCRenderTarget* rt, SettingsTab tab, const
         case SettingsTab::Widgets:    c0 = Rgba(99, 102, 241); c1 = Rgba(139, 92, 246); break;
         case SettingsTab::System:     c0 = Rgba(245, 158, 11); c1 = Rgba(234, 88, 12);  break;
         case SettingsTab::Shortcuts:  c0 = Rgba(6, 182, 212);  c1 = Rgba(59, 130, 246); break;
+        case SettingsTab::SearchIndex:c0 = Rgba(79, 70, 229);  c1 = Rgba(124, 58, 237); break;
         case SettingsTab::About:      c0 = Rgba(100, 116, 139); c1 = Rgba(51, 65, 85);  break;
     }
     FillGradRect(rt, rc, 6.0f, c0, c1, true);
@@ -779,6 +848,10 @@ void SettingsWindow::DrawTabIcon(ID2D1DCRenderTarget* rt, SettingsTab tab, const
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + o + 1.5f, cy + o + 1.5f), r, r), brush_.Get(), 1.25f);
             break;
         }
+        case SettingsTab::SearchIndex:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 1.4f, cy - 1.4f), 4.4f, 4.4f), brush_.Get(), 1.6f);
+            rt->DrawLine(D2D1::Point2F(cx + 1.9f, cy + 1.9f), D2D1::Point2F(cx + 5.6f, cy + 5.6f), brush_.Get(), 1.8f);
+            break;
         case SettingsTab::About:
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.6f, 5.6f), brush_.Get(), 1.4f);
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 2.6f), 0.9f, 0.9f), brush_.Get());
@@ -1432,6 +1505,153 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     }
 }
 
+void SettingsWindow::DrawTabSearchIndex(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+
+    auto drawBtn = [&](const D2D1_RECT_F& btn, const wchar_t* label, HitKind hk, int idx = 0) {
+        const bool hov = (hoverKind_ == hk && hoverIndex_ == idx);
+        brush_->SetColor(hov
+            ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f)
+            : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(hov
+            ? Rgba(0, 122, 255, 0.85f)
+            : (isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.12f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(btn, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(hov ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+        rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), fontCenterBold_.Get(), btn, brush_.Get());
+        hits_.push_back({hk, btn, idx});
+    };
+
+    // Section 1: Engine status & rebuild
+    brush_->SetColor(muted);
+    const wchar_t* s1 = L"索引引擎与实时监听";
+    rt->DrawTextW(s1, static_cast<UINT32>(wcslen(s1)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 22.0f, body.right, body.top + 84.0f);
+    DrawInsetCard(rt, c1);
+
+    const size_t cnt = callbacks_.getIndexedCount ? callbacks_.getIndexedCount() : 48320;
+    const bool scanning = callbacks_.isIndexScanning ? callbacks_.isIndexScanning() : false;
+    const bool watching = callbacks_.isIndexWatching ? callbacks_.isIndexWatching() : true;
+
+    brush_->SetColor(fg);
+    const wchar_t* title1 = L"本地文件预索引";
+    rt->DrawTextW(title1, static_cast<UINT32>(wcslen(title1)), fontRowTitle_.Get(),
+                  D2D1::RectF(c1.left + 14.0f, c1.top + 10.0f, c1.right - 124.0f, c1.top + 30.0f), brush_.Get());
+
+    wchar_t statusBuf[128]{};
+    if (scanning) {
+        swprintf_s(statusBuf, L"正在后台重建索引…（已索引 %zu 项）", cnt);
+    } else if (watching) {
+        swprintf_s(statusBuf, L"已索引 %zu 项 · 实时监听已开启（新建/重命名/删除秒同步）", cnt);
+    } else {
+        swprintf_s(statusBuf, L"已索引 %zu 项 · 等待实时监听就绪", cnt);
+    }
+    brush_->SetColor(scanning ? Rgba(245, 158, 11) : (watching ? (isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87)) : muted));
+    rt->DrawTextW(statusBuf, static_cast<UINT32>(wcslen(statusBuf)), fontRowSub_.Get(),
+                  D2D1::RectF(c1.left + 14.0f, c1.top + 31.0f, c1.right - 124.0f, c1.top + 51.0f), brush_.Get());
+
+    drawBtn(D2D1::RectF(c1.right - 110.0f, c1.top + 16.0f, c1.right - 14.0f, c1.top + 46.0f),
+            L"立即重建索引", HitKind::BtnRebuildIndex, 0);
+
+    // Section 2: Fixed drives chips
+    const float s2y = c1.bottom + 14.0f;
+    brush_->SetColor(muted);
+    const wchar_t* s2 = L"扫描磁盘范围";
+    rt->DrawTextW(s2, static_cast<UINT32>(wcslen(s2)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 22.0f, body.right, s2y + 94.0f);
+    DrawInsetCard(rt, c2);
+
+    brush_->SetColor(fg);
+    const wchar_t* dTitle = L"选择参与索引的本地盘符";
+    rt->DrawTextW(dTitle, static_cast<UINT32>(wcslen(dTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(c2.left + 14.0f, c2.top + 9.0f, c2.left + 210.0f, c2.top + 28.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* dHint = L"取消或勾选后自动重建索引";
+    rt->DrawTextW(dHint, static_cast<UINT32>(wcslen(dHint)), fontRowSub_.Get(),
+                  D2D1::RectF(c2.right - 180.0f, c2.top + 9.0f, c2.right - 14.0f, c2.top + 28.0f), brush_.Get());
+
+    if (fixedDrives_.empty()) {
+        fixedDrives_ = FileIndex::EnumerateFixedDrives();
+    }
+    const bool allDefault = settings_.indexDrives.empty();
+    float dx = c2.left + 14.0f;
+    const float dy = c2.top + 35.0f;
+    for (size_t i = 0; i < fixedDrives_.size(); ++i) {
+        if (fixedDrives_[i].empty()) continue;
+        const std::string drvKey(1, static_cast<char>(fixedDrives_[i][0]));
+        const bool on = allDefault ||
+            (std::find(settings_.indexDrives.begin(), settings_.indexDrives.end(), drvKey) != settings_.indexDrives.end());
+        const bool hov = (hoverKind_ == HitKind::DriveChip && hoverIndex_ == static_cast<int>(i));
+        const D2D1_RECT_F chip = D2D1::RectF(dx, dy, dx + 56.0f, dy + 26.0f);
+        if (chip.right > c2.right - 12.0f) break;
+        brush_->SetColor(on
+            ? (hov ? Rgba(0, 108, 232) : Rgba(0, 122, 255, 0.96f))
+            : (isDark_ ? Rgba(255, 255, 255, hov ? 0.14f : 0.08f) : Rgba(15, 23, 42, hov ? 0.10f : 0.06f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(chip, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(on ? D2D1::ColorF(1, 1, 1, 1) : fg);
+        const std::wstring lbl = fixedDrives_[i] + L": 盘";
+        rt->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), fontBadge_.Get(), chip, brush_.Get());
+        hits_.push_back({HitKind::DriveChip, chip, static_cast<int>(i)});
+        dx += 64.0f;
+    }
+
+    // Section 3: Excluded directories
+    const float s3y = c2.bottom + 14.0f;
+    brush_->SetColor(muted);
+    const wchar_t* s3 = L"自定义排除目录";
+    rt->DrawTextW(s3, static_cast<UINT32>(wcslen(s3)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s3y, body.right, s3y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c3 = D2D1::RectF(body.left, s3y + 22.0f, body.right, s3y + 190.0f);
+    DrawInsetCard(rt, c3);
+
+    const D2D1_RECT_F hdr = D2D1::RectF(c3.left, c3.top, c3.right, c3.top + 46.0f);
+    brush_->SetColor(fg);
+    const wchar_t* exTitle = L"跳过以下目录及其所有子文件";
+    rt->DrawTextW(exTitle, static_cast<UINT32>(wcslen(exTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.right - 110.0f, hdr.bottom), brush_.Get());
+    drawBtn(D2D1::RectF(hdr.right - 98.0f, hdr.top + 9.0f, hdr.right - 14.0f, hdr.top + 37.0f),
+            L"+ 添加目录", HitKind::BtnAddExcludeDir, 0);
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(c3.left + 14.0f, hdr.bottom + 0.5f), D2D1::Point2F(c3.right - 14.0f, hdr.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    if (settings_.indexExcludedDirs.empty()) {
+        brush_->SetColor(muted);
+        const wchar_t* emptyTxt = L"暂未添加排除目录（Windows、node_modules、.git 等已默认跳过）";
+        rt->DrawTextW(emptyTxt, static_cast<UINT32>(wcslen(emptyTxt)), fontCenter_.Get(),
+                      D2D1::RectF(c3.left + 16.0f, hdr.bottom + 8.0f, c3.right - 16.0f, c3.bottom - 8.0f), brush_.Get());
+    } else {
+        const size_t showN = (std::min)(settings_.indexExcludedDirs.size(), size_t{3});
+        for (size_t i = 0; i < showN; ++i) {
+            const float ry = hdr.bottom + 4.0f + static_cast<float>(i) * 34.0f;
+            if (i > 0) {
+                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.05f) : Rgba(15, 23, 42, 0.05f));
+                rt->DrawLine(D2D1::Point2F(c3.left + 14.0f, ry + 0.5f), D2D1::Point2F(c3.right - 14.0f, ry + 0.5f), brush_.Get(), 1.0f);
+            }
+            const std::wstring wp = AppLauncher::Utf8ToWide(settings_.indexExcludedDirs[i]);
+            brush_->SetColor(fg);
+            rt->DrawTextW(wp.c_str(), static_cast<UINT32>(wp.size()), fontRowSub_.Get(),
+                          D2D1::RectF(c3.left + 14.0f, ry, c3.right - 72.0f, ry + 34.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            drawBtn(D2D1::RectF(c3.right - 62.0f, ry + 5.0f, c3.right - 14.0f, ry + 29.0f),
+                    L"移除", HitKind::BtnRemoveExcludeDir, static_cast<int>(i));
+        }
+        if (settings_.indexExcludedDirs.size() > 3) {
+            wchar_t moreBuf[48]{};
+            swprintf_s(moreBuf, L"+ 另有 %zu 个排除目录", settings_.indexExcludedDirs.size() - 3);
+            brush_->SetColor(muted);
+            rt->DrawTextW(moreBuf, static_cast<UINT32>(wcslen(moreBuf)), fontBadge_.Get(),
+                          D2D1::RectF(c3.left + 14.0f, c3.bottom - 18.0f, c3.right - 14.0f, c3.bottom - 2.0f), brush_.Get());
+        }
+    }
+}
+
 void SettingsWindow::Render(bool updateWindow) {
     if (!surface_.RenderTarget()) return;
     EnsureResources();
@@ -1496,17 +1716,18 @@ void SettingsWindow::Render(bool updateWindow) {
         brush_->SetColor(muted);
         rt->DrawTextW(L"Native v2.0", 11, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
 
-        // Sidebar 7 category tabs
-        const SettingsTab tabs[7] = {
+        // Sidebar 8 category tabs
+        const SettingsTab tabs[8] = {
             SettingsTab::Appearance,
             SettingsTab::Dock,
             SettingsTab::Bars,
             SettingsTab::Widgets,
             SettingsTab::System,
             SettingsTab::Shortcuts,
+            SettingsTab::SearchIndex,
             SettingsTab::About,
         };
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 8; ++i) {
             const float ty = sb.top + 66.0f + i * 40.0f;
             const D2D1_RECT_F itemRc = D2D1::RectF(sb.left + 10.0f, ty, sb.right - 10.0f, ty + 35.0f);
             const bool active = (tabs[i] == activeTab_);
@@ -1574,6 +1795,7 @@ void SettingsWindow::Render(bool updateWindow) {
             case SettingsTab::Widgets:    DrawTabWidgets(rt, body);    break;
             case SettingsTab::System:     DrawTabSystem(rt, body);     break;
             case SettingsTab::Shortcuts:  DrawTabShortcuts(rt, body);  break;
+            case SettingsTab::SearchIndex:DrawTabSearchIndex(rt, body);break;
             case SettingsTab::About:      DrawTabAbout(rt, body);      break;
         }
 

@@ -175,7 +175,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
-                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "leftToolOrder", "newWindowTrigger",
+                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "indexDrives", "indexExcludedDirs", "leftToolOrder", "newWindowTrigger",
                 "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
@@ -204,6 +204,35 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "dockRevealShortcut", cfg.settings.dockRevealShortcut);
             ReadField(s, "settingsShortcut", cfg.settings.settingsShortcut);
             ReadField(s, "spotlightShortcut", cfg.settings.spotlightShortcut);
+            if (s.contains("indexDrives") && s["indexDrives"].is_array()) {
+                std::vector<std::string> cleanDrives;
+                for (const auto& el : s["indexDrives"]) {
+                    if (!el.is_string()) continue;
+                    std::string d = el.get<std::string>();
+                    if (d.empty()) continue;
+                    char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(d[0])));
+                    if (ch >= 'A' && ch <= 'Z') {
+                        std::string norm(1, ch);
+                        if (std::find(cleanDrives.begin(), cleanDrives.end(), norm) == cleanDrives.end()) {
+                            cleanDrives.push_back(std::move(norm));
+                        }
+                    }
+                }
+                std::sort(cleanDrives.begin(), cleanDrives.end());
+                cfg.settings.indexDrives = std::move(cleanDrives);
+            }
+            if (s.contains("indexExcludedDirs") && s["indexExcludedDirs"].is_array()) {
+                std::vector<std::string> cleanDirs;
+                for (const auto& el : s["indexExcludedDirs"]) {
+                    if (!el.is_string()) continue;
+                    std::string p = el.get<std::string>();
+                    while (p.size() > 3 && (p.back() == '\\' || p.back() == '/')) p.pop_back();
+                    if (!p.empty() && std::find(cleanDirs.begin(), cleanDirs.end(), p) == cleanDirs.end()) {
+                        cleanDirs.push_back(std::move(p));
+                    }
+                }
+                cfg.settings.indexExcludedDirs = std::move(cleanDirs);
+            }
             if (s.contains("leftToolOrder") && s["leftToolOrder"].is_array()) {
                 std::vector<std::string> clean;
                 const std::string valid[3] = {"spotlight", "organizer", "settings"};
@@ -305,6 +334,8 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"dockRevealShortcut", config.settings.dockRevealShortcut},
         {"settingsShortcut", config.settings.settingsShortcut},
         {"spotlightShortcut", config.settings.spotlightShortcut},
+        {"indexDrives", config.settings.indexDrives},
+        {"indexExcludedDirs", config.settings.indexExcludedDirs},
         {"leftToolOrder", config.settings.leftToolOrder},
         {"newWindowTrigger", config.settings.newWindowTrigger},
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},

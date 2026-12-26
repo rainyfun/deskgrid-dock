@@ -321,6 +321,7 @@ int RunRenderSettingsPreview(
     else if (tabName == L"widgets") tab = dg::SettingsTab::Widgets;
     else if (tabName == L"system") tab = dg::SettingsTab::System;
     else if (tabName == L"shortcuts") tab = dg::SettingsTab::Shortcuts;
+    else if (tabName == L"search") tab = dg::SettingsTab::SearchIndex;
     else if (tabName == L"about") tab = dg::SettingsTab::About;
 
     dg::SettingsWindow sw(ctx);
@@ -610,11 +611,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 (nextSettings.settingsShortcut != cfg.settings.settingsShortcut ||
                  nextSettings.dockRevealShortcut != cfg.settings.dockRevealShortcut ||
                  nextSettings.spotlightShortcut != cfg.settings.spotlightShortcut);
+            const bool indexRulesChanged =
+                (nextSettings.indexDrives != cfg.settings.indexDrives ||
+                 nextSettings.indexExcludedDirs != cfg.settings.indexExcludedDirs);
 
             cfg.settings = nextSettings;
             cfg.settings.leftToolOrder = dock.LeftToolOrder();
             cfg.widgets.enabled = cfg.settings.desktopWidgetsEnabled;
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+
+            if (indexRulesChanged) {
+                dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
+                dg::FileIndex::Instance().RebuildNow();
+            }
 
             if (cfg.settings.hideTaskbar != prevHideTaskbar) {
                 dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
@@ -694,6 +703,53 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         sc.onResetWidgetsLayout = [&]() {
             widgets.ResetDefaultPositions();
         };
+        sc.getIndexedCount = []() { return dg::FileIndex::Instance().IndexedCount(); };
+        sc.isIndexScanning = []() { return dg::FileIndex::Instance().IsScanning(); };
+        sc.isIndexWatching = []() { return dg::FileIndex::Instance().IsWatching(); };
+        sc.onRebuildIndex = [&]() {
+            dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
+            dg::FileIndex::Instance().RebuildNow();
+        };
+        sc.onAddIndexExcludeDir = [&]() {
+            Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+                DWORD opts = 0;
+                dlg->GetOptions(&opts);
+                dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+                dlg->SetTitle(L"选择要排除索引的文件夹");
+                if (SUCCEEDED(dlg->Show(settingsWin.Handle()))) {
+                    Microsoft::WRL::ComPtr<IShellItem> item;
+                    if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                        PWSTR pathPtr = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                            std::string utf8 = dg::AppLauncher::WideToUtf8(pathPtr);
+                            CoTaskMemFree(pathPtr);
+                            while (utf8.size() > 3 && (utf8.back() == '\\' || utf8.back() == '/')) utf8.pop_back();
+                            if (!utf8.empty() &&
+                                std::find(cfg.settings.indexExcludedDirs.begin(), cfg.settings.indexExcludedDirs.end(), utf8) == cfg.settings.indexExcludedDirs.end()) {
+                                cfg.settings.indexExcludedDirs.push_back(std::move(utf8));
+                                dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+                                dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
+                                dg::FileIndex::Instance().RebuildNow();
+                                settingsWin.UpdateSettingsSnapshot(cfg.settings);
+                            }
+                        }
+                    }
+                }
+                if (settingsWin.Handle() && settingsWin.IsVisible()) {
+                    SetForegroundWindow(settingsWin.Handle());
+                }
+            }
+        };
+        sc.onRemoveIndexExcludeDir = [&](int idx) {
+            if (idx >= 0 && static_cast<size_t>(idx) < cfg.settings.indexExcludedDirs.size()) {
+                cfg.settings.indexExcludedDirs.erase(cfg.settings.indexExcludedDirs.begin() + idx);
+                dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+                dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
+                dg::FileIndex::Instance().RebuildNow();
+                settingsWin.UpdateSettingsSnapshot(cfg.settings);
+            }
+        };
         sc.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
         sc.getPrivateMemMB = []() {
             PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -771,6 +827,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
     widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
     applyGlobalHotkeys();
+    dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
     dg::FileIndex::Instance().StartBackgroundScan();
 
     auto openSpotlight = [&]() {
