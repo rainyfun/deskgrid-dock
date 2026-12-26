@@ -392,6 +392,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (vk == VK_BACK || vk == VK_DELETE) {
                     if (recordingHotkey_ == HitKind::HotkeySettings) settings_.settingsShortcut.clear();
                     else if (recordingHotkey_ == HitKind::HotkeyDockReveal) settings_.dockRevealShortcut.clear();
+                    else if (recordingHotkey_ == HitKind::HotkeySpotlight) settings_.spotlightShortcut.clear();
                     recordingHotkey_ = HitKind::None;
                     EmitSettingsApplied();
                     Render(true);
@@ -407,6 +408,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (!formatted.empty()) {
                     if (recordingHotkey_ == HitKind::HotkeySettings) settings_.settingsShortcut = formatted;
                     else if (recordingHotkey_ == HitKind::HotkeyDockReveal) settings_.dockRevealShortcut = formatted;
+                    else if (recordingHotkey_ == HitKind::HotkeySpotlight) settings_.spotlightShortcut = formatted;
                     recordingHotkey_ = HitKind::None;
                     EmitSettingsApplied();
                     Render(true);
@@ -592,6 +594,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         return 0;
                     case HitKind::HotkeySettings:
                     case HitKind::HotkeyDockReveal:
+                    case HitKind::HotkeySpotlight:
                         recordingHotkey_ = (recordingHotkey_ == it->kind) ? HitKind::None : it->kind;
                         Render(true);
                         return 0;
@@ -599,6 +602,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         recordingHotkey_ = HitKind::None;
                         settings_.settingsShortcut = "Alt+,";
                         settings_.dockRevealShortcut = "Alt+D";
+                        settings_.spotlightShortcut = "Alt+Space";
                         settings_.newWindowTrigger = "middle-or-shift";
                         settings_.hoverSwitcherEnabled = true;
                         settings_.dragReorderEnabled = true;
@@ -1188,8 +1192,8 @@ void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
     rt->DrawTextW(resetTxt, static_cast<UINT32>(wcslen(resetTxt)), fontBadge_.Get(), resetRc, brush_.Get());
     hits_.push_back({HitKind::BtnResetShortcuts, resetRc, 0});
 
-    // Card 1: Global Hotkeys (2 rows * 54 DIP = 108 DIP)
-    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 28.0f, body.right, body.top + 28.0f + 108.0f);
+    // Card 1: Global Hotkeys (3 rows * 48 DIP = 144 DIP)
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 28.0f, body.right, body.top + 28.0f + 144.0f);
     DrawInsetCard(rt, c1);
 
     auto drawHotkeyRow = [&](float y0, bool sep, const wchar_t* title, const wchar_t* sub,
@@ -1200,14 +1204,14 @@ void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
         }
         brush_->SetColor(fg);
         rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
-                      D2D1::RectF(c1.left + 14.0f, y0 + 8.0f, c1.right - 180.0f, y0 + 28.0f), brush_.Get());
+                      D2D1::RectF(c1.left + 14.0f, y0 + 6.0f, c1.right - 180.0f, y0 + 25.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
-                      D2D1::RectF(c1.left + 14.0f, y0 + 28.0f, c1.right - 180.0f, y0 + 46.0f), brush_.Get());
+                      D2D1::RectF(c1.left + 14.0f, y0 + 25.0f, c1.right - 180.0f, y0 + 42.0f), brush_.Get());
 
         const bool recording = (recordingHotkey_ == hk);
         const bool hov = (hoverKind_ == hk);
-        const D2D1_RECT_F pill = D2D1::RectF(c1.right - 166.0f, y0 + 13.0f, c1.right - 14.0f, y0 + 41.0f);
+        const D2D1_RECT_F pill = D2D1::RectF(c1.right - 166.0f, y0 + 10.0f, c1.right - 14.0f, y0 + 38.0f);
         if (recording) {
             brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.24f : 0.13f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get());
@@ -1229,20 +1233,22 @@ void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
         hits_.push_back({hk, pill, 0});
     };
 
-    drawHotkeyRow(c1.top, false, L"打开设置面板", L"随时呼出 DeskGrid 设置窗口",
+    drawHotkeyRow(c1.top, false, L"呼出快速启动搜索框", L"全局呼出 Spotlight 搜索、计算与文件夹预览",
+                  settings_.spotlightShortcut, HitKind::HotkeySpotlight);
+    drawHotkeyRow(c1.top + 48.0f, true, L"打开设置面板", L"随时呼出 DeskGrid 设置窗口",
                   settings_.settingsShortcut, HitKind::HotkeySettings);
-    drawHotkeyRow(c1.top + 54.0f, true, L"呼出 / 切换 Dock 栏", L"在全屏或隐藏时快速显示 Dock",
+    drawHotkeyRow(c1.top + 96.0f, true, L"呼出 / 切换 Dock 栏", L"在全屏或隐藏时快速显示 Dock",
                   settings_.dockRevealShortcut, HitKind::HotkeyDockReveal);
 
     // Section 2 Header
-    const float s2y = c1.bottom + 20.0f;
+    const float s2y = c1.bottom + 18.0f;
     const wchar_t* s2Label = L"Dock 鼠标手势";
     brush_->SetColor(muted);
     rt->DrawTextW(s2Label, static_cast<UINT32>(wcslen(s2Label)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    // Card 2: Mouse Gestures (3 rows * 58 DIP = 174 DIP)
-    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 174.0f);
+    // Card 2: Mouse Gestures (3 rows * 54 DIP = 162 DIP)
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 162.0f);
     DrawInsetCard(rt, c2);
 
     // Row 1: New window trigger cycler
@@ -1252,13 +1258,13 @@ void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
         const wchar_t* sub1 = L"点击右侧按钮切换已运行应用的新开窗口手势";
         brush_->SetColor(fg);
         rt->DrawTextW(t1, static_cast<UINT32>(wcslen(t1)), fontRowTitle_.Get(),
-                      D2D1::RectF(c2.left + 14.0f, y0 + 10.0f, c2.right - 180.0f, y0 + 30.0f), brush_.Get());
+                      D2D1::RectF(c2.left + 14.0f, y0 + 8.0f, c2.right - 180.0f, y0 + 27.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(sub1, static_cast<UINT32>(wcslen(sub1)), fontRowSub_.Get(),
-                      D2D1::RectF(c2.left + 14.0f, y0 + 30.0f, c2.right - 180.0f, y0 + 48.0f), brush_.Get());
+                      D2D1::RectF(c2.left + 14.0f, y0 + 27.0f, c2.right - 180.0f, y0 + 45.0f), brush_.Get());
 
         const bool hov = (hoverKind_ == HitKind::CycleNewWindowTrigger);
-        const D2D1_RECT_F pill = D2D1::RectF(c2.right - 166.0f, y0 + 15.0f, c2.right - 14.0f, y0 + 43.0f);
+        const D2D1_RECT_F pill = D2D1::RectF(c2.right - 166.0f, y0 + 13.0f, c2.right - 14.0f, y0 + 41.0f);
         brush_->SetColor(hov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f) : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 8.0f, 8.0f), brush_.Get());
         brush_->SetColor(hov ? Rgba(0, 122, 255, 0.80f) : (isDark_ ? Rgba(255, 255, 255, 0.15f) : Rgba(15, 23, 42, 0.12f)));
@@ -1274,19 +1280,19 @@ void SettingsWindow::DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F
         rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, y0 + 0.5f), D2D1::Point2F(c2.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
         brush_->SetColor(fg);
         rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
-                      D2D1::RectF(c2.left + 14.0f, y0 + 10.0f, c2.right - 80.0f, y0 + 30.0f), brush_.Get());
+                      D2D1::RectF(c2.left + 14.0f, y0 + 8.0f, c2.right - 80.0f, y0 + 27.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
-                      D2D1::RectF(c2.left + 14.0f, y0 + 30.0f, c2.right - 80.0f, y0 + 48.0f), brush_.Get());
-        const float cy = y0 + 29.0f;
+                      D2D1::RectF(c2.left + 14.0f, y0 + 27.0f, c2.right - 80.0f, y0 + 45.0f), brush_.Get());
+        const float cy = y0 + 27.0f;
         const D2D1_RECT_F swRc = D2D1::RectF(c2.right - 52.0f, cy - 11.0f, c2.right - 14.0f, cy + 11.0f);
         DrawSwitch(rt, swRc, onVal);
         hits_.push_back({swKind, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
     };
 
-    drawSwitchRow(c2.top + 58.0f, L"多窗口悬停预览浮卡", L"悬停已运行图标时展开窗口与双开账号列表",
+    drawSwitchRow(c2.top + 54.0f, L"多窗口悬停预览浮卡", L"悬停已运行图标时展开窗口与双开账号列表",
                   settings_.hoverSwitcherEnabled, HitKind::SwitchHoverSwitcher);
-    drawSwitchRow(c2.top + 116.0f, L"Dock 图标拖拽排序", L"按住 Dock 应用图标左右拖动调整顺序",
+    drawSwitchRow(c2.top + 108.0f, L"Dock 图标拖拽排序", L"按住 Dock 应用图标左右拖动调整顺序",
                   settings_.dragReorderEnabled, HitKind::SwitchDragReorder);
 }
 

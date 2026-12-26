@@ -175,7 +175,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
-                "dockRevealShortcut", "settingsShortcut", "newWindowTrigger",
+                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "newWindowTrigger",
                 "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
@@ -199,6 +199,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "dockRevealMode", cfg.settings.dockRevealMode);
             ReadField(s, "dockRevealShortcut", cfg.settings.dockRevealShortcut);
             ReadField(s, "settingsShortcut", cfg.settings.settingsShortcut);
+            ReadField(s, "spotlightShortcut", cfg.settings.spotlightShortcut);
             ReadField(s, "newWindowTrigger", cfg.settings.newWindowTrigger);
             ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
             ReadField(s, "dragReorderEnabled", cfg.settings.dragReorderEnabled);
@@ -279,6 +280,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"dockRevealMode", config.settings.dockRevealMode},
         {"dockRevealShortcut", config.settings.dockRevealShortcut},
         {"settingsShortcut", config.settings.settingsShortcut},
+        {"spotlightShortcut", config.settings.spotlightShortcut},
         {"newWindowTrigger", config.settings.newWindowTrigger},
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
         {"dragReorderEnabled", config.settings.dragReorderEnabled},

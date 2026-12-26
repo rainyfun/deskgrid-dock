@@ -27,6 +27,7 @@
 #include "ui/menubar_window.h"
 #include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
+#include "ui/spotlight_window.h"
 
 namespace {
 
@@ -218,6 +219,7 @@ void ApplyLaunchAtLogin(bool enable) {
 
 constexpr int kHotkeyOpenSettings = 1;
 constexpr int kHotkeyDockReveal = 2;
+constexpr int kHotkeySpotlight = 3;
 
 bool ParseHotkeyString(const std::string& spec, UINT& outMods, UINT& outVk) {
     outMods = 0;
@@ -291,6 +293,15 @@ int RunRenderWidgetsPreview(HINSTANCE hInstance, const std::wstring& outPath, bo
     return ok ? 0 : 5;
 }
 
+int RunRenderSpotlightPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark, bool previewFolderSplit) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::SpotlightWindow sw(ctx);
+    const bool ok = sw.RenderPreview(hInstance, forceDark, previewFolderSplit, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderSettingsPreview(
     HINSTANCE hInstance,
     const std::wstring& outPath,
@@ -346,6 +357,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
     bool renderWidgetsPreview = false;
+    bool renderSpotlightPreview = false;
+    bool previewFolderSplit = false;
     bool restoreDesktopAndExit = false;
     bool quitRunning = false;
     bool restoreTaskbarAndExit = false;
@@ -380,6 +393,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             } else if (arg == L"--render-widgets-preview" && i + 1 < argc) {
                 renderWidgetsPreview = true;
                 previewPath = argv[++i];
+            } else if (arg == L"--render-spotlight-preview" && i + 1 < argc) {
+                renderSpotlightPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--folder") {
+                previewFolderSplit = true;
             } else if (arg == L"--restore-desktop") {
                 restoreDesktopAndExit = true;
             } else if (arg == L"--quit") {
@@ -480,6 +498,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (renderSpotlightPreview) {
+        const int rc = RunRenderSpotlightPreview(hInstance, previewPath, forceDark, previewFolderSplit);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
     if (renderSettingsPreview) {
         const int rc = RunRenderSettingsPreview(hInstance, previewPath, forceDark, tabName);
         if (comOwned) OleUninitialize();
@@ -523,17 +547,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::MenuBarWindow menubar(ctx);
     dg::SettingsWindow settingsWin(ctx);
     dg::DesktopWidgetsManager widgets(ctx);
+    dg::SpotlightWindow spotlightWin(ctx);
 
     dg::MenuBarCallbacks menuCbs;
     auto applyGlobalHotkeys = [&]() {
         UnregisterHotKey(nullptr, kHotkeyOpenSettings);
         UnregisterHotKey(nullptr, kHotkeyDockReveal);
+        UnregisterHotKey(nullptr, kHotkeySpotlight);
         UINT mods = 0, vk = 0;
         if (ParseHotkeyString(cfg.settings.settingsShortcut, mods, vk)) {
             RegisterHotKey(nullptr, kHotkeyOpenSettings, mods | MOD_NOREPEAT, vk);
         }
         if (ParseHotkeyString(cfg.settings.dockRevealShortcut, mods, vk)) {
             RegisterHotKey(nullptr, kHotkeyDockReveal, mods | MOD_NOREPEAT, vk);
+        }
+        if (ParseHotkeyString(cfg.settings.spotlightShortcut, mods, vk)) {
+            RegisterHotKey(nullptr, kHotkeySpotlight, mods | MOD_NOREPEAT, vk);
         }
     };
     auto reloadAll = [&]() {
@@ -550,6 +579,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             widgets.RefreshWeather();
             settingsWin.UpdateTheme(dock.IsDarkTheme());
             settingsWin.UpdateSettingsSnapshot(cfg.settings);
+            spotlightWin.UpdateTheme(dock.IsDarkTheme());
         }
     };
 
@@ -645,6 +675,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         menubar.SetDarkTheme(isDark, true);
         widgets.SetDarkTheme(isDark, true);
         settingsWin.UpdateTheme(isDark);
+        spotlightWin.UpdateTheme(isDark);
     });
     dock.SetFullscreenChangedCallback([&](bool hideMenuBar) {
         menubar.SetVisibleForFullscreen(hideMenuBar);
@@ -669,6 +700,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         dock.SetDarkTheme(isDark);
         widgets.SetDarkTheme(isDark, true);
         settingsWin.UpdateTheme(isDark);
+        spotlightWin.UpdateTheme(isDark);
     };
     menuCbs.onHideTaskbarChanged = [&](bool hide) {
         cfg.settings.hideTaskbar = hide;
@@ -706,6 +738,35 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
     applyGlobalHotkeys();
 
+    auto openSpotlight = [&]() {
+        dg::SpotlightCallbacks spCbs;
+        spCbs.onOpenSettings = openSettings;
+        spCbs.onToggleTheme = [&]() {
+            const bool nextDark = !dock.IsDarkTheme();
+            cfg.settings.theme = nextDark ? "dark" : "light";
+            dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+            dock.SetDarkTheme(nextDark);
+            menubar.SetDarkTheme(nextDark, true);
+            widgets.SetDarkTheme(nextDark, true);
+            settingsWin.UpdateTheme(nextDark);
+            settingsWin.UpdateSettingsSnapshot(cfg.settings);
+            spotlightWin.UpdateTheme(nextDark);
+        };
+        spCbs.onResetWidgets = [&]() {
+            widgets.ResetDefaultPositions();
+        };
+        spCbs.onOpenOrganizer = [&]() {
+            dock.ToggleOrganizerPopup();
+        };
+        spCbs.onEmptyTrash = []() {
+            SHEmptyRecycleBinW(nullptr, nullptr, 0);
+        };
+        spCbs.getDockItems = [&]() {
+            return cfg.items;
+        };
+        spotlightWin.ShowOrToggle(hInstance, dock.IsDarkTheme(), cfg.settings.spotlightShortcut, std::move(spCbs));
+    };
+
     HANDLE waitTimer = CreateWaitableTimerExW(
         nullptr,
         nullptr,
@@ -737,6 +798,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (msg.message == WM_HOTKEY) {
                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
                 else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
+                else if (msg.wParam == kHotkeySpotlight) openSpotlight();
                 lastTick = std::chrono::steady_clock::now();
                 continue;
             }
@@ -754,6 +816,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (msg.message == WM_HOTKEY) {
                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
                 else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
+                else if (msg.wParam == kHotkeySpotlight) openSpotlight();
                 continue;
             }
             TranslateMessage(&msg);
@@ -786,6 +849,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                             if (msg.message == WM_HOTKEY) {
                                 if (msg.wParam == kHotkeyOpenSettings) openSettings();
                                 else if (msg.wParam == kHotkeyDockReveal) dock.ToggleRevealByHotkey();
+                                else if (msg.wParam == kHotkeySpotlight) openSpotlight();
                                 continue;
                             }
                             TranslateMessage(&msg);
@@ -809,7 +873,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     UnregisterHotKey(nullptr, kHotkeyOpenSettings);
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
-    // Strict shutdown order: destroy Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    UnregisterHotKey(nullptr, kHotkeySpotlight);
+    // Strict shutdown order: destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    spotlightWin.Destroy();
     settingsWin.Destroy();
     widgets.Destroy();
     menubar.Destroy();

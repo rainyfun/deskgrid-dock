@@ -86,6 +86,7 @@ private:
         BtnResetOrganizeDir,
         HotkeySettings,
         HotkeyDockReveal,
+        HotkeySpotlight,
         BtnResetShortcuts,
         CycleNewWindowTrigger,
         SwitchHoverSwitcher,

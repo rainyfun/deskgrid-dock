@@ -35,6 +35,7 @@ add_library(deskgrid_core STATIC
     src/ui/menubar_window.cpp
     src/ui/settings_window.cpp
     src/ui/desktop_widgets.cpp
+    src/ui/spotlight_window.cpp
 )
 
 target_include_directories(deskgrid_core PUBLIC
