@@ -137,6 +137,7 @@ private:
     bool rendering_ = false;
     bool preloadingIcons_ = false;
     bool suppressDeactivate_ = false;
+    bool syncingIme_ = false;
 
     std::wstring query_;
     std::wstring calcExpr_;

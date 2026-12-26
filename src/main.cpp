@@ -340,10 +340,16 @@ int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath,
     return ok ? 0 : 5;
 }
 
+LONG WINAPI CrashRestoreTaskbarFilter(EXCEPTION_POINTERS*) {
+    dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetUnhandledExceptionFilter(&CrashRestoreTaskbarFilter);
     const HRESULT comHr = OleInitialize(nullptr);
     const bool comOwned = SUCCEEDED(comHr);
 

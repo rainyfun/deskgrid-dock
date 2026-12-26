@@ -455,10 +455,16 @@ struct TodoInputState {
         return 0.0f;
     }
 
+    mutable bool syncingIme = false;
+
     void SyncImePos(HWND hwnd) const {
-        if (!hwnd) return;
+        if (!hwnd || syncingIme) return;
+        syncingIme = true;
         HIMC himc = ImmGetContext(hwnd);
-        if (!himc) return;
+        if (!himc) {
+            syncingIme = false;
+            return;
+        }
         const float scale = surface.Scale() > 0.0f ? surface.Scale() : 1.0f;
         const float textW = MeasureTextWidth();
         const float maxW = (std::max)(10.0f, inputRc.right - inputRc.left - 22.0f);
@@ -478,6 +484,7 @@ struct TodoInputState {
         cand.rcArea = RECT{pxX, pxTop, pxX + 2, pxBot};
         ImmSetCandidateWindow(himc, &cand);
         ImmReleaseContext(hwnd, himc);
+        syncingIme = false;
     }
 };
 

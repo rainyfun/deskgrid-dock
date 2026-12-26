@@ -150,6 +150,7 @@ void TaskbarShield::RecoverOrphanBackupOnBoot() {
 }
 
 void TaskbarShield::ForceRestoreIfCloaked() {
+    const bool hadBackup = std::filesystem::exists(std::filesystem::path(BackupFilePath()));
     RecoverOrphanBackupOnBoot();
 
     bool anyCloaked = false;
@@ -165,12 +166,13 @@ void TaskbarShield::ForceRestoreIfCloaked() {
             UncloakHwnd(tb);
         }
     }
-    if (primary && anyCloaked) {
+    if (primary && (anyCloaked || hadBackup)) {
         const UINT curState = GetTaskbarAbmState(primary);
         if ((curState & static_cast<UINT>(kAbsAutoHide)) != 0) {
             SetTaskbarAbmState(primary, curState & ~static_cast<UINT>(kAbsAutoHide));
         }
         ShowWindow(primary, SW_SHOW);
+        UpdateWindow(primary);
     }
 }
 
@@ -234,6 +236,11 @@ bool TaskbarShield::Hide() {
     if (!hidden_) {
         origAbmState_ = GetTaskbarAbmState(primary);
         origPrimaryExStyle_ = GetWindowLongW(primary, GWL_EXSTYLE);
+        const bool alreadyCloaked = ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) || !IsWindowVisible(primary);
+        if (alreadyCloaked) {
+            // Never let a prior abnormal exit poison the saved taskbar state with ABS_AUTOHIDE.
+            origAbmState_ &= ~static_cast<UINT>(kAbsAutoHide);
+        }
         if ((origPrimaryExStyle_ & WS_EX_TRANSPARENT) != 0) {
             origPrimaryExStyle_ &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
         }
@@ -286,6 +293,10 @@ bool TaskbarShield::Restore() {
 
     if (origWorkArea_.right > origWorkArea_.left && origWorkArea_.bottom > origWorkArea_.top) {
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &origWorkArea_, SPIF_SENDCHANGE);
+    }
+    if (primary && IsWindow(primary)) {
+        ShowWindow(primary, SW_SHOW);
+        UpdateWindow(primary);
     }
 
     origExStyles_.clear();

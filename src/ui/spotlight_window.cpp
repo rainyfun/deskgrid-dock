@@ -784,9 +784,13 @@ float SpotlightWindow::MeasureQueryWidthDip() const {
 }
 
 void SpotlightWindow::SyncImePos(HWND hwnd) {
-    if (!hwnd) return;
+    if (!hwnd || syncingIme_) return;
+    syncingIme_ = true;
     HIMC himc = ImmGetContext(hwnd);
-    if (!himc) return;
+    if (!himc) {
+        syncingIme_ = false;
+        return;
+    }
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const float qW = MeasureQueryWidthDip();
     const float caretX = kPad + 50.0f + qW;
@@ -807,6 +811,7 @@ void SpotlightWindow::SyncImePos(HWND hwnd) {
     ImmSetCandidateWindow(himc, &cdf);
 
     ImmReleaseContext(hwnd, himc);
+    syncingIme_ = false;
 }
 
 void SpotlightWindow::CopyCalcResultToClipboard() {
@@ -898,8 +903,12 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         case WM_IME_STARTCOMPOSITION:
         case WM_IME_COMPOSITION:
-        case WM_IME_NOTIFY:
             SyncImePos(hwnd);
+            break;
+        case WM_IME_NOTIFY:
+            if (wParam == IMN_OPENCANDIDATE || wParam == IMN_CHANGECANDIDATE) {
+                SyncImePos(hwnd);
+            }
             break;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
