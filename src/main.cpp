@@ -306,6 +306,7 @@ int RunRenderSettingsPreview(
     dg::SettingsTab tab = dg::SettingsTab::Dock;
     if (tabName == L"appearance") tab = dg::SettingsTab::Appearance;
     else if (tabName == L"bars") tab = dg::SettingsTab::Bars;
+    else if (tabName == L"widgets") tab = dg::SettingsTab::Widgets;
     else if (tabName == L"system") tab = dg::SettingsTab::System;
     else if (tabName == L"shortcuts") tab = dg::SettingsTab::Shortcuts;
     else if (tabName == L"about") tab = dg::SettingsTab::About;
@@ -621,6 +622,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             dock.ReloadConfig(cfg);
             settingsWin.UpdateSettingsSnapshot(cfg.settings);
         };
+        sc.getWidgetCardEnabled = [&](int kindIdx) {
+            return widgets.IsCardEnabled(static_cast<dg::WidgetKind>(kindIdx));
+        };
+        sc.onWidgetCardToggled = [&](int kindIdx, bool enabled) {
+            widgets.SetCardEnabled(static_cast<dg::WidgetKind>(kindIdx), enabled);
+        };
+        sc.onResetWidgetsLayout = [&]() {
+            widgets.ResetDefaultPositions();
+        };
         sc.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
         sc.getPrivateMemMB = []() {
             PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -683,6 +693,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (menubar.Handle()) {
             menubar.OpenWeatherLocationPicker();
         }
+    };
+    widgetCbs.onCardVisibilityChanged = [&]() {
+        settingsWin.RefreshIfVisible();
     };
     widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
     applyGlobalHotkeys();

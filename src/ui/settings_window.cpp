@@ -46,6 +46,7 @@ const wchar_t* TabLabel(SettingsTab t) {
         case SettingsTab::Appearance: return L"外观";
         case SettingsTab::Dock:       return L"Dock 栏";
         case SettingsTab::Bars:       return L"顶栏与任务栏";
+        case SettingsTab::Widgets:    return L"卡片组件";
         case SettingsTab::System:     return L"系统与启动";
         case SettingsTab::Shortcuts:  return L"快捷操作";
         case SettingsTab::About:      return L"关于";
@@ -327,6 +328,12 @@ void SettingsWindow::ReleaseResources() {
     fontClose_.Reset();
 }
 
+void SettingsWindow::RefreshIfVisible() {
+    if (created_ && visible_) {
+        Render(true);
+    }
+}
+
 void SettingsWindow::EmitSettingsApplied() {
     if (callbacks_.onSettingsApplied) {
         callbacks_.onSettingsApplied(settings_);
@@ -496,6 +503,23 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         EmitSettingsApplied();
                         Render(true);
                         return 0;
+                    case HitKind::SwitchWidgetCard: {
+                        const bool curOn = callbacks_.getWidgetCardEnabled ? callbacks_.getWidgetCardEnabled(it->index) : true;
+                        if (!settings_.desktopWidgetsEnabled) {
+                            settings_.desktopWidgetsEnabled = true;
+                            EmitSettingsApplied();
+                            if (callbacks_.onWidgetCardToggled) {
+                                callbacks_.onWidgetCardToggled(it->index, true);
+                            }
+                        } else if (callbacks_.onWidgetCardToggled) {
+                            callbacks_.onWidgetCardToggled(it->index, !curOn);
+                        }
+                        Render(true);
+                        return 0;
+                    }
+                    case HitKind::BtnResetWidgetsLayout:
+                        if (callbacks_.onResetWidgetsLayout) callbacks_.onResetWidgetsLayout();
+                        return 0;
                     case HitKind::SliderIconSize:
                     case HitKind::SliderMagnify:
                     case HitKind::SliderBottomOffset:
@@ -625,6 +649,7 @@ void SettingsWindow::DrawTabIcon(ID2D1DCRenderTarget* rt, SettingsTab tab, const
         case SettingsTab::Appearance: c0 = Rgba(168, 85, 247); c1 = Rgba(236, 72, 153); break;
         case SettingsTab::Dock:       c0 = Rgba(14, 165, 233); c1 = Rgba(37, 99, 235);  break;
         case SettingsTab::Bars:       c0 = Rgba(16, 185, 129); c1 = Rgba(5, 150, 105);  break;
+        case SettingsTab::Widgets:    c0 = Rgba(99, 102, 241); c1 = Rgba(139, 92, 246); break;
         case SettingsTab::System:     c0 = Rgba(245, 158, 11); c1 = Rgba(234, 88, 12);  break;
         case SettingsTab::Shortcuts:  c0 = Rgba(6, 182, 212);  c1 = Rgba(59, 130, 246); break;
         case SettingsTab::About:      c0 = Rgba(100, 116, 139); c1 = Rgba(51, 65, 85);  break;
@@ -652,6 +677,12 @@ void SettingsWindow::DrawTabIcon(ID2D1DCRenderTarget* rt, SettingsTab tab, const
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.2f, cx + 6.0f, cy + 5.2f), 2.0f, 2.0f), brush_.Get(), 1.4f);
             rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy - 2.0f), D2D1::Point2F(cx + 5.5f, cy - 2.0f), brush_.Get(), 1.2f);
             rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy + 2.6f), D2D1::Point2F(cx + 5.5f, cy + 2.6f), brush_.Get(), 1.2f);
+            break;
+        case SettingsTab::Widgets:
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 5.5f, cx - 1.0f, cy - 1.0f), 1.3f, 1.3f), brush_.Get(), 1.3f);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 1.0f, cy - 5.5f, cx + 5.5f, cy - 1.0f), 1.3f, 1.3f), brush_.Get(), 1.3f);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy + 1.0f, cx - 1.0f, cy + 5.5f), 1.3f, 1.3f), brush_.Get(), 1.3f);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 1.0f, cy + 1.0f, cx + 5.5f, cy + 5.5f), 1.3f, 1.3f), brush_.Get(), 1.3f);
             break;
         case SettingsTab::System:
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 4.6f, 4.6f), brush_.Get(), 1.5f);
@@ -727,11 +758,11 @@ void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_
     rt->DrawTextW(L"显示", 2, fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 62.0f);
     DrawInsetCard(rt, card2);
 
     // Refresh rate readout
-    const D2D1_RECT_F r2 = D2D1::RectF(card2.left, card2.top, card2.right, card2.top + 62.0f);
+    const D2D1_RECT_F r2 = D2D1::RectF(card2.left, card2.top, card2.right, card2.bottom);
     brush_->SetColor(fg);
     rt->DrawTextW(L"刷新率策略", 5, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
     brush_->SetColor(muted);
@@ -743,20 +774,93 @@ void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_
     brush_->SetColor(blue);
     rt->DrawTextW(hzBuf, static_cast<UINT32>(wcslen(hzBuf)), fontValueRight_.Get(),
                   D2D1::RectF(r2.right - 96.0f, r2.top, r2.right - 16.0f, r2.bottom), brush_.Get());
+}
 
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
-    rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, r2.bottom + 0.5f), D2D1::Point2F(card2.right - 14.0f, r2.bottom + 0.5f), brush_.Get(), 1.0f);
+void SettingsWindow::DrawTabWidgets(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
 
-    // Desktop widgets toggle
-    const D2D1_RECT_F r3 = D2D1::RectF(card2.left, r2.bottom, card2.right, card2.bottom);
-    brush_->SetColor(fg);
-    rt->DrawTextW(L"桌面小组件", 5, fontRowTitle_.Get(), D2D1::RectF(r3.left + 14.0f, r3.top + 11.0f, r3.left + 210.0f, r3.top + 31.0f), brush_.Get());
+    // Section 1: Master switch + Reset positions
+    const wchar_t* s1 = L"总开关与布局";
     brush_->SetColor(muted);
-    const wchar_t* wgSub = L"贴合壁纸层的时钟、天气、监控与待办卡片（无阴影、防重叠）";
-    rt->DrawTextW(wgSub, static_cast<UINT32>(wcslen(wgSub)), fontRowSub_.Get(), D2D1::RectF(r3.left + 14.0f, r3.top + 31.0f, r3.right - 74.0f, r3.top + 51.0f), brush_.Get());
-    const D2D1_RECT_F swWg = D2D1::RectF(r3.right - 56.0f, r3.top + 19.0f, r3.right - 16.0f, r3.top + 43.0f);
-    DrawSwitch(rt, swWg, settings_.desktopWidgetsEnabled);
-    hits_.push_back({HitKind::SwitchDesktopWidgets, D2D1::RectF(swWg.left - 8.0f, swWg.top - 8.0f, swWg.right + 8.0f, swWg.bottom + 8.0f), 0});
+    rt->DrawTextW(s1, static_cast<UINT32>(wcslen(s1)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F card1 = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 60.0f);
+    DrawInsetCard(rt, card1);
+
+    brush_->SetColor(fg);
+    const wchar_t* mTitle = L"启用桌面小组件";
+    rt->DrawTextW(mTitle, static_cast<UINT32>(wcslen(mTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(card1.left + 14.0f, card1.top + 10.0f, card1.right - 156.0f, card1.top + 30.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* mSub = L"贴合壁纸层显示的桌面卡片（无阴影、防重叠）";
+    rt->DrawTextW(mSub, static_cast<UINT32>(wcslen(mSub)), fontRowSub_.Get(),
+                  D2D1::RectF(card1.left + 14.0f, card1.top + 31.0f, card1.right - 156.0f, card1.top + 50.0f), brush_.Get());
+
+    const D2D1_RECT_F resetBtn = D2D1::RectF(card1.right - 144.0f, card1.top + 16.0f, card1.right - 68.0f, card1.top + 44.0f);
+    const bool hovReset = (hoverKind_ == HitKind::BtnResetWidgetsLayout);
+    brush_->SetColor(hovReset
+        ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f)
+        : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(resetBtn, 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(hovReset
+        ? Rgba(0, 122, 255, 0.85f)
+        : (isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.12f)));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(resetBtn, 8.0f, 8.0f), brush_.Get(), 1.0f);
+    brush_->SetColor(hovReset ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+    const wchar_t* resetLbl = L"重置位置";
+    rt->DrawTextW(resetLbl, static_cast<UINT32>(wcslen(resetLbl)), fontCenterBold_.Get(), resetBtn, brush_.Get());
+    hits_.push_back({HitKind::BtnResetWidgetsLayout, resetBtn, 0});
+
+    const D2D1_RECT_F swMaster = D2D1::RectF(card1.right - 56.0f, card1.top + 18.0f, card1.right - 16.0f, card1.top + 42.0f);
+    DrawSwitch(rt, swMaster, settings_.desktopWidgetsEnabled);
+    hits_.push_back({HitKind::SwitchDesktopWidgets, D2D1::RectF(swMaster.left - 8.0f, swMaster.top - 8.0f, swMaster.right + 8.0f, swMaster.bottom + 8.0f), 0});
+
+    // Section 2: Per-card switches
+    const float s2y = body.top + 102.0f;
+    const wchar_t* s2 = L"卡片组件开关";
+    brush_->SetColor(muted);
+    rt->DrawTextW(s2, static_cast<UINT32>(wcslen(s2)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, body.top + 126.0f, body.right, body.top + 126.0f + 240.0f);
+    DrawInsetCard(rt, card2);
+
+    struct CardSpec {
+        const wchar_t* title;
+        const wchar_t* sub;
+    };
+    const CardSpec specs[4] = {
+        {L"时钟与日历", L"实时数字时钟、农历日期及大卡片节假日月历"},
+        {L"实时天气",   L"同步顶栏地区授权的当前天气与未来预报"},
+        {L"系统监控",   L"CPU、内存、磁盘、电量与实时网速"},
+        {L"待办清单",   L"快捷勾选、中文输入法添加与 0.8 秒悬停预览"},
+    };
+    for (int i = 0; i < 4; ++i) {
+        const float y0 = card2.top + i * 60.0f;
+        const D2D1_RECT_F rowRc = D2D1::RectF(card2.left, y0, card2.right, y0 + 60.0f);
+        if (i > 0) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, y0 + 0.5f), D2D1::Point2F(card2.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(fg);
+        rt->DrawTextW(specs[i].title, static_cast<UINT32>(wcslen(specs[i].title)), fontRowTitle_.Get(),
+                      D2D1::RectF(rowRc.left + 14.0f, rowRc.top + 10.0f, rowRc.right - 74.0f, rowRc.top + 30.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(specs[i].sub, static_cast<UINT32>(wcslen(specs[i].sub)), fontRowSub_.Get(),
+                      D2D1::RectF(rowRc.left + 14.0f, rowRc.top + 31.0f, rowRc.right - 74.0f, rowRc.top + 50.0f), brush_.Get());
+
+        const bool cardOn = callbacks_.getWidgetCardEnabled ? callbacks_.getWidgetCardEnabled(i) : true;
+        const D2D1_RECT_F swRc = D2D1::RectF(rowRc.right - 56.0f, rowRc.top + 18.0f, rowRc.right - 16.0f, rowRc.top + 42.0f);
+        DrawSwitch(rt, swRc, settings_.desktopWidgetsEnabled && cardOn);
+        hits_.push_back({HitKind::SwitchWidgetCard, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), i});
+    }
+
+    const wchar_t* hint = L"提示：桌面右键任意卡片可切换小 / 中 / 大尺寸或临时隐藏，随时可在此重新开启。";
+    brush_->SetColor(muted);
+    rt->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), fontRowSub_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top + 374.0f, body.right - 4.0f, body.top + 394.0f), brush_.Get());
 }
 
 void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
@@ -1283,16 +1387,17 @@ void SettingsWindow::Render(bool updateWindow) {
         brush_->SetColor(muted);
         rt->DrawTextW(L"Native v2.0", 11, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
 
-        // Sidebar 6 category tabs
-        const SettingsTab tabs[6] = {
+        // Sidebar 7 category tabs
+        const SettingsTab tabs[7] = {
             SettingsTab::Appearance,
             SettingsTab::Dock,
             SettingsTab::Bars,
+            SettingsTab::Widgets,
             SettingsTab::System,
             SettingsTab::Shortcuts,
             SettingsTab::About,
         };
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const float ty = sb.top + 66.0f + i * 40.0f;
             const D2D1_RECT_F itemRc = D2D1::RectF(sb.left + 10.0f, ty, sb.right - 10.0f, ty + 35.0f);
             const bool active = (tabs[i] == activeTab_);
@@ -1357,6 +1462,7 @@ void SettingsWindow::Render(bool updateWindow) {
             case SettingsTab::Appearance: DrawTabAppearance(rt, body); break;
             case SettingsTab::Dock:       DrawTabDock(rt, body);       break;
             case SettingsTab::Bars:       DrawTabBars(rt, body);       break;
+            case SettingsTab::Widgets:    DrawTabWidgets(rt, body);    break;
             case SettingsTab::System:     DrawTabSystem(rt, body);     break;
             case SettingsTab::Shortcuts:  DrawTabShortcuts(rt, body);  break;
             case SettingsTab::About:      DrawTabAbout(rt, body);      break;

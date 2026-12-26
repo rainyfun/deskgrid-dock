@@ -854,8 +854,74 @@ void DesktopWidgetsManager::ResetDefaultPositions() {
             RenderCard(c, true);
         }
     }
+    EnsureTickTimer();
     EnforceDesktopIconExclusion(true);
     SaveState();
+    if (callbacks_.onCardVisibilityChanged) {
+        callbacks_.onCardVisibilityChanged();
+    }
+}
+
+bool DesktopWidgetsManager::IsCardEnabled(WidgetKind kind) const {
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx >= 4) return false;
+    return cards_[idx].enabled;
+}
+
+void DesktopWidgetsManager::SetCardEnabled(WidgetKind kind, bool enabled) {
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx >= 4) return;
+    WidgetCard& c = cards_[idx];
+    if (c.enabled == enabled && (!enabled_ || (enabled == c.created))) return;
+    c.enabled = enabled;
+    if (enabled_) {
+        if (c.enabled) {
+            if (c.kind == WidgetKind::Weather) RefreshWeatherState(false);
+            if (c.kind == WidgetKind::Monitor) SampleMonitorMetrics();
+            CreateOrUpdateCardWindow(c);
+            ResolveOverlap(c);
+            RenderCard(c, true);
+            EnforceDesktopIconExclusion(true);
+        } else {
+            DestroyCardWindow(c);
+        }
+        EnsureTickTimer();
+    }
+    SaveState();
+    if (callbacks_.onCardVisibilityChanged) {
+        callbacks_.onCardVisibilityChanged();
+    }
+}
+
+void DesktopWidgetsManager::EnsureTickTimer() {
+    if (!enabled_) {
+        if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
+            KillTimer(tickHostHwnd_, kTimerTick);
+        }
+        tickHostHwnd_ = nullptr;
+        return;
+    }
+    HWND target = nullptr;
+    for (auto& c : cards_) {
+        if (c.enabled && c.created && c.surface.Handle()) {
+            target = c.surface.Handle();
+            break;
+        }
+    }
+    if (!target) {
+        if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
+            KillTimer(tickHostHwnd_, kTimerTick);
+        }
+        tickHostHwnd_ = nullptr;
+        return;
+    }
+    if (tickHostHwnd_ != target) {
+        if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
+            KillTimer(tickHostHwnd_, kTimerTick);
+        }
+        tickHostHwnd_ = target;
+        SetTimer(tickHostHwnd_, kTimerTick, 1000, nullptr);
+    }
 }
 
 bool DesktopWidgetsManager::Initialize(
@@ -891,17 +957,16 @@ bool DesktopWidgetsManager::Initialize(
         EnforceDesktopIconExclusion(true);
         SaveState();
     }
-    if (cards_[0].surface.Handle()) {
-        SetTimer(cards_[0].surface.Handle(), kTimerTick, 1000, nullptr);
-    }
+    EnsureTickTimer();
     return true;
 }
 
 void DesktopWidgetsManager::Destroy() {
     if (!initialized_) return;
-    if (cards_[0].surface.Handle()) {
-        KillTimer(cards_[0].surface.Handle(), kTimerTick);
+    if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
+        KillTimer(tickHostHwnd_, kTimerTick);
     }
+    tickHostHwnd_ = nullptr;
     HideTodoTooltip();
     for (auto& c : cards_) {
         DestroyCardWindow(c);
@@ -922,14 +987,13 @@ void DesktopWidgetsManager::SetEnabled(bool enabled) {
                 RenderCard(c, true);
             }
         }
-        if (cards_[0].surface.Handle()) {
-            SetTimer(cards_[0].surface.Handle(), kTimerTick, 1000, nullptr);
-        }
+        EnsureTickTimer();
         EnforceDesktopIconExclusion(true);
     } else {
-        if (cards_[0].surface.Handle()) {
-            KillTimer(cards_[0].surface.Handle(), kTimerTick);
+        if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
+            KillTimer(tickHostHwnd_, kTimerTick);
         }
+        tickHostHwnd_ = nullptr;
         for (auto& c : cards_) {
             DestroyCardWindow(c);
         }
@@ -1251,6 +1315,10 @@ void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
 }
 
 void DesktopWidgetsManager::DestroyCardWindow(WidgetCard& card) {
+    if (card.surface.Handle() && card.surface.Handle() == tickHostHwnd_) {
+        KillTimer(tickHostHwnd_, kTimerTick);
+        tickHostHwnd_ = nullptr;
+    }
     if (card.kind == WidgetKind::Todo && card.surface.Handle()) {
         KillTimer(card.surface.Handle(), kTimerTodoTip);
         hoverTodoIdx_ = -1;
@@ -1398,7 +1466,7 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_TIMER:
-            if (wParam == kTimerTick && card.kind == WidgetKind::Clock) {
+            if (wParam == kTimerTick && hwnd == tickHostHwnd_) {
                 ++tickCounter_;
                 SampleMonitorMetrics();
                 if (tickCounter_ % 600 == 0) {
@@ -1466,7 +1534,7 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     hoverTodoTruncated_ = hitTrunc;
                     hoverTodoRect_ = hitRc;
                     if (hoverTodoIdx_ >= 0 && hoverTodoTruncated_) {
-                        SetTimer(hwnd, kTimerTodoTip, 1200, nullptr);
+                        SetTimer(hwnd, kTimerTodoTip, 800, nullptr);
                     }
                 }
             }
@@ -1605,9 +1673,7 @@ void DesktopWidgetsManager::ShowCardContextMenu(WidgetCard& card, POINT screenPt
     } else if (cmd == 30) {
         ResetDefaultPositions();
     } else if (cmd == 31) {
-        card.enabled = false;
-        DestroyCardWindow(card);
-        SaveState();
+        SetCardEnabled(card.kind, false);
     }
 }
 

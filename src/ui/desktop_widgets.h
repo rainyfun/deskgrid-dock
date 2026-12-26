@@ -36,6 +36,7 @@ struct WidgetTodoItem {
 struct DesktopWidgetsCallbacks {
     std::function<void()> onOpenWeatherLocation;
     std::function<void(bool enabled)> onEnabledChanged;
+    std::function<void()> onCardVisibilityChanged;
 };
 
 class DesktopWidgetsManager {
@@ -58,6 +59,8 @@ public:
     void SetDarkTheme(bool isDark, bool redraw = true);
     void RefreshWeather();
     void ResetDefaultPositions();
+    bool IsCardEnabled(WidgetKind kind) const;
+    void SetCardEnabled(WidgetKind kind, bool enabled);
 
     static std::wstring StateFilePath();
     static D2D1_SIZE_F SizeDipFor(WidgetSize sz);
@@ -120,6 +123,7 @@ private:
     void ShowCardContextMenu(WidgetCard& card, POINT screenPt);
     void ShowTodoTooltip(const WidgetCard& card, const std::wstring& fullText, const D2D1_RECT_F& rowRectDip);
     void HideTodoTooltip();
+    void EnsureTickTimer();
     void EnsureFonts();
     void ReleaseFonts();
 
@@ -175,12 +179,14 @@ private:
     WidgetCard cards_[4];
     std::vector<WidgetTodoItem> todos_;
 
-    // 1.2s dwell full-text preview tooltip for truncated Todo items
+    // 0.8s dwell full-text preview tooltip for truncated Todo items
     LayeredSurface todoTipSurface_;
     bool todoTipVisible_ = false;
     int hoverTodoIdx_ = -1;
     bool hoverTodoTruncated_ = false;
     D2D1_RECT_F hoverTodoRect_{};
+
+    HWND tickHostHwnd_ = nullptr;
 
     WeatherSnapshot weather_{};
     MonitorSnapshot mon_{};

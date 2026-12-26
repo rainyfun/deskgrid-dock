@@ -17,6 +17,7 @@ enum class SettingsTab {
     Appearance,
     Dock,
     Bars,
+    Widgets,
     System,
     Shortcuts,
     About,
@@ -28,6 +29,9 @@ struct SettingsCallbacks {
     std::function<void()> onOpenConfigDir;
     std::function<void()> onBrowseOrganizeDir;
     std::function<void()> onResetOrganizeDir;
+    std::function<bool(int kindIdx)> getWidgetCardEnabled;
+    std::function<void(int kindIdx, bool enabled)> onWidgetCardToggled;
+    std::function<void()> onResetWidgetsLayout;
     std::function<double()> getDisplayHz;
     std::function<double()> getPrivateMemMB;
 };
@@ -48,6 +52,7 @@ public:
 
     void UpdateTheme(bool isDark);
     void UpdateSettingsSnapshot(const AppSettings& settings);
+    void RefreshIfVisible();
     void Hide();
     void Destroy();
     bool IsVisible() const { return visible_; }
@@ -86,6 +91,8 @@ private:
         SwitchHoverSwitcher,
         SwitchDragReorder,
         SwitchDesktopWidgets,
+        SwitchWidgetCard,
+        BtnResetWidgetsLayout,
     };
 
     struct HitRect {
@@ -110,6 +117,7 @@ private:
     void DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabBars(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
+    void DrawTabWidgets(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
