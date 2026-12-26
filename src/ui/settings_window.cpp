@@ -181,6 +181,10 @@ void SettingsWindow::ShowOrFocus(
         }
     }
 
+    if (!visible_) {
+        activeTab_ = SettingsTab::Appearance;
+        recordingHotkey_ = HitKind::None;
+    }
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
     Render(true);
     surface_.Show(SW_SHOW);

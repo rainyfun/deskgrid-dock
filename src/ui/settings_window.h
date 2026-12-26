@@ -127,7 +127,7 @@ private:
     HINSTANCE hInstance_ = nullptr;
     AppSettings settings_;
     SettingsCallbacks callbacks_;
-    SettingsTab activeTab_ = SettingsTab::Dock;
+    SettingsTab activeTab_ = SettingsTab::Appearance;
 
     bool created_ = false;
     bool visible_ = false;
