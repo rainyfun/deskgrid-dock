@@ -57,6 +57,7 @@ public:
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
     void SetOpenSettingsCallback(std::function<void()> cb) { onOpenSettings_ = std::move(cb); }
+    void SetAdjustingSettingsCallback(std::function<bool()> cb) { isAdjustingSettings_ = std::move(cb); }
     void SetOpenSpotlightCallback(std::function<void()> cb) { onOpenSpotlight_ = std::move(cb); }
     void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
     void SetDisplayEnvironmentChangedCallback(std::function<void()> cb) { onDisplayEnvironmentChanged_ = std::move(cb); }
@@ -240,6 +241,7 @@ private:
     std::function<void(bool isDark)> onThemeChanged_;
     std::function<void()> onReloadCallback_;
     std::function<void()> onOpenSettings_;
+    std::function<bool()> isAdjustingSettings_;
     std::function<void()> onOpenSpotlight_;
     std::function<void(bool hideMenuBar)> onFullscreenChanged_;
     std::function<void()> onDisplayEnvironmentChanged_;

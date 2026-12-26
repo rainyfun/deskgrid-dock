@@ -56,6 +56,7 @@ public:
     void Hide();
     void Destroy();
     bool IsVisible() const { return visible_; }
+    bool IsDraggingSlider() const { return draggingSlider_ != HitKind::None; }
 
     bool RenderPreview(
         HINSTANCE hInstance,

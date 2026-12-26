@@ -2231,6 +2231,15 @@ void DockWindow::UploadIcons() {
 }
 
 void DockWindow::ReloadConfig(const AppConfig& config) {
+    const bool prevAutoHide = config_.settings.autoHide;
+    const bool visualChanged =
+        (config.settings.iconSize != config_.settings.iconSize ||
+         std::abs(config.settings.magnifyScale - config_.settings.magnifyScale) > 0.001 ||
+         config.settings.dockBottomOffset != config_.settings.dockBottomOffset ||
+         std::abs(config.settings.dockGlassOpacity - config_.settings.dockGlassOpacity) > 0.004 ||
+         std::abs(config.settings.dockMaxSpanRatio - config_.settings.dockMaxSpanRatio) > 0.004 ||
+         config.settings.theme != config_.settings.theme);
+
     bool itemsChanged = (config.items.size() != config_.items.size()) ||
                         (config.settings.leftToolOrder != config_.settings.leftToolOrder);
     if (!itemsChanged) {
@@ -2284,6 +2293,12 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
         slots_[i].targetSize = restSizes[i];
     }
     if (!config_.settings.autoHide) {
+        autoHideRevealed_ = false;
+        autoHideHoldUntil_ = 0;
+    } else if (prevAutoHide && visualChanged) {
+        autoHideRevealed_ = true;
+        autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, GetTickCount64() + 1800ULL);
+    } else if (!prevAutoHide && config_.settings.autoHide) {
         autoHideRevealed_ = false;
         autoHideHoldUntil_ = 0;
     }
@@ -3087,9 +3102,11 @@ void DockWindow::OnForegroundCheckTick() {
             (organizerPopup_ && organizerPopup_->IsVisible()) ||
             trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || dockZoneDragHover_;
 
-        if (inBottomEdge) {
+        const bool adjustingSettings = (isAdjustingSettings_ && isAdjustingSettings_());
+
+        if (inBottomEdge || adjustingSettings) {
             autoHideRevealed_ = true;
-            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 700);
+            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + (adjustingSettings ? 1500ULL : 700ULL));
         } else if (autoHideRevealed_ && (onDockArea || busyUi)) {
             autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 450);
         } else if (autoHideRevealed_ && now >= autoHideHoldUntil_) {

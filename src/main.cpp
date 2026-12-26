@@ -721,6 +721,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     });
     dock.SetReloadCallback(reloadAll);
     dock.SetOpenSettingsCallback(openSettings);
+    dock.SetAdjustingSettingsCallback([&]() { return settingsWin.IsDraggingSlider(); });
 
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {
         dg::Logger::Instance().Error("Failed to initialize DockWindow");
