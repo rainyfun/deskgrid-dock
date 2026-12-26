@@ -77,6 +77,20 @@ POINT ScreenToDesktopIconClient(HWND lv, POINT screenPt) {
     return clientPt;
 }
 
+POINT DesktopIconClientToScreen(HWND lv, POINT clientPt) {
+    POINT screenPt = clientPt;
+    if (lv && IsWindow(lv)) {
+        const UINT dpi = GetDpiForWindow(lv);
+        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+        const int halfW = static_cast<int>(std::round(38.0f * scale));
+        const int halfH = static_cast<int>(std::round(38.0f * scale));
+        screenPt.x += halfW;
+        screenPt.y += halfH;
+        ClientToScreen(lv, &screenPt);
+    }
+    return screenPt;
+}
+
 bool GetDesktopShellView(ComPtr<IShellView>& outView) {
     ComPtr<IShellWindows> sw;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw))) || !sw) {
@@ -106,6 +120,12 @@ bool GetDesktopFolderView(ComPtr<IFolderView>& outFv, ComPtr<IShellFolder>& outS
     return true;
 }
 
+bool GetDesktopDropTarget(ComPtr<IDropTarget>& outDropTarget) {
+    ComPtr<IShellView> view;
+    if (!GetDesktopShellView(view)) return false;
+    return SUCCEEDED(view.As(&outDropTarget)) && outDropTarget != nullptr;
+}
+
 bool CreateDataObjectForFile(const std::wstring& filePath, ComPtr<IDataObject>& outDataObj) {
     PIDLIST_ABSOLUTE absPidl = nullptr;
     if (FAILED(SHParseDisplayName(filePath.c_str(), nullptr, &absPidl, 0, nullptr)) || !absPidl) {
@@ -123,6 +143,85 @@ bool CreateDataObjectForFile(const std::wstring& filePath, ComPtr<IDataObject>& 
     }
     CoTaskMemFree(absPidl);
     return ok;
+}
+
+std::wstring LowerNameKey(const std::wstring& s);
+
+bool DropFileOntoDesktopAt(
+    const std::wstring& srcPath,
+    const std::wstring& uniqueDst,
+    POINT dropScreenPt,
+    std::wstring& outDesktopPath) {
+    std::error_code ec;
+    if (srcPath.empty() || uniqueDst.empty() || !std::filesystem::exists(srcPath, ec)) {
+        return false;
+    }
+
+    const std::filesystem::path srcFs(srcPath);
+    const std::filesystem::path dstFs(uniqueDst);
+    std::filesystem::path actualSrc = srcFs;
+    bool renamedTemp = false;
+    if (LowerNameKey(dstFs.filename().wstring()) != LowerNameKey(srcFs.filename().wstring())) {
+        const std::filesystem::path tempSrc = srcFs.parent_path() / dstFs.filename();
+        if (!std::filesystem::exists(tempSrc, ec) &&
+            MoveFileExW(srcFs.wstring().c_str(), tempSrc.wstring().c_str(), MOVEFILE_WRITE_THROUGH)) {
+            actualSrc = tempSrc;
+            renamedTemp = true;
+        } else {
+            return false;
+        }
+    }
+
+    auto revertTempName = [&]() {
+        if (renamedTemp && std::filesystem::exists(actualSrc, ec)) {
+            MoveFileExW(actualSrc.wstring().c_str(), srcFs.wstring().c_str(), MOVEFILE_WRITE_THROUGH);
+        }
+    };
+
+    ComPtr<IDropTarget> dropTarget;
+    ComPtr<IDataObject> dataObj;
+    if (!GetDesktopDropTarget(dropTarget) || !CreateDataObjectForFile(actualSrc.wstring(), dataObj)) {
+        revertTempName();
+        return false;
+    }
+
+    const POINTL pt{dropScreenPt.x, dropScreenPt.y};
+    DWORD effect = DROPEFFECT_MOVE;
+    HRESULT hr = dropTarget->DragEnter(dataObj.Get(), MK_LBUTTON | MK_SHIFT, pt, &effect);
+    if (SUCCEEDED(hr) && effect != DROPEFFECT_NONE) {
+        effect = DROPEFFECT_MOVE;
+        dropTarget->DragOver(MK_LBUTTON | MK_SHIFT, pt, &effect);
+        effect = DROPEFFECT_MOVE;
+        hr = dropTarget->Drop(dataObj.Get(), MK_SHIFT, pt, &effect);
+    } else {
+        dropTarget->DragLeave();
+        revertTempName();
+        return false;
+    }
+
+    if (FAILED(hr)) {
+        revertTempName();
+        return false;
+    }
+
+    bool landed = false;
+    for (int i = 0; i < 30; ++i) {
+        if (std::filesystem::exists(dstFs, ec)) {
+            landed = true;
+            break;
+        }
+        Sleep(20);
+    }
+    if (!landed) {
+        revertTempName();
+        return false;
+    }
+
+    if (std::filesystem::exists(actualSrc, ec)) {
+        std::filesystem::remove_all(actualSrc, ec);
+    }
+    outDesktopPath = dstFs.wstring();
+    return true;
 }
 
 std::wstring ShellItemFullPath(IShellFolder* sf, PCUITEMID_CHILD pidl) {
@@ -916,6 +1015,23 @@ bool DesktopOrganizer::RestoreEntryById(
     const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
 
     HWND lv = FindDesktopSysListView();
+    std::optional<POINT> targetScreenPt;
+    if (dropScreenPt.has_value()) {
+        targetScreenPt = *dropScreenPt;
+    } else if (copy.hasDesktopPos) {
+        targetScreenPt = DesktopIconClientToScreen(lv, POINT{copy.desktopX, copy.desktopY});
+    }
+    if (targetScreenPt.has_value()) {
+        const std::wstring dropDst = MakeUniqueDestination(UserDesktopDir(), fileName);
+        std::wstring landedPath;
+        if (DropFileOntoDesktopAt(copy.archivedPath, dropDst, *targetScreenPt, landedPath)) {
+            entries_.erase(it);
+            SaveManifest();
+            if (outRestoredPath) *outRestoredPath = landedPath;
+            return true;
+        }
+    }
+
     DesktopRedrawGuard redrawGuard(lv);
 
     std::error_code ec;
@@ -1075,7 +1191,7 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
 int DesktopOrganizer::RestoreAllToDesktop() {
     if (entries_.empty()) return 0;
     HWND lv = FindDesktopSysListView();
-    DesktopRedrawGuard redrawGuard(lv);
+    const auto userDesk = UserDesktopDir();
 
     std::vector<std::pair<std::wstring, POINT>> posTargets;
     std::vector<OrganizedEntry> remaining;
@@ -1084,66 +1200,87 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         std::wstring to;
         OrganizedEntry entry;
     };
+    std::vector<PendingRestore> pendingFallback;
     std::vector<PendingRestore> pendingElevated;
     int restored = 0;
 
     for (const auto& e : entries_) {
         std::filesystem::path dstParent = std::filesystem::path(e.originalPath).parent_path();
-        if (dstParent.empty()) dstParent = UserDesktopDir();
+        if (dstParent.empty()) dstParent = userDesk;
         const std::wstring fileName = std::filesystem::path(e.originalPath).filename().wstring();
         const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
-        if (MoveFileCrossVolumeSafe(e.archivedPath, dstPath)) {
-            ++restored;
-            if (e.hasDesktopPos) {
-                posTargets.emplace_back(dstPath, POINT{e.desktopX, e.desktopY});
+
+        if (e.hasDesktopPos) {
+            const std::wstring dropDst = MakeUniqueDestination(userDesk, fileName);
+            const POINT screenPt = DesktopIconClientToScreen(lv, POINT{e.desktopX, e.desktopY});
+            std::wstring landedPath;
+            if (DropFileOntoDesktopAt(e.archivedPath, dropDst, screenPt, landedPath)) {
+                ++restored;
+                continue;
             }
-        } else {
-            pendingElevated.push_back({e.archivedPath, dstPath, e});
         }
+        pendingFallback.push_back({e.archivedPath, dstPath, e});
     }
 
-    if (!pendingElevated.empty()) {
-        std::vector<std::pair<std::wstring, std::wstring>> batch;
-        batch.reserve(pendingElevated.size());
-        for (const auto& item : pendingElevated) {
-            batch.emplace_back(item.from, item.to);
-        }
-        RunElevatedMoveBatch(batch);
-        std::error_code ec;
-        for (auto& item : pendingElevated) {
-            if (std::filesystem::exists(item.to, ec)) {
+    if (!pendingFallback.empty() || !pendingElevated.empty()) {
+        DesktopRedrawGuard redrawGuard(lv);
+        for (auto& item : pendingFallback) {
+            if (MoveFileCrossVolumeSafe(item.from, item.to)) {
                 ++restored;
                 if (item.entry.hasDesktopPos) {
                     posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
                 }
             } else {
-                remaining.push_back(std::move(item.entry));
+                pendingElevated.push_back(std::move(item));
             }
         }
-    }
 
-    entries_ = std::move(remaining);
-    SaveManifest();
-    NotifyAllDesktopsUpdated();
-
-    if (!posTargets.empty()) {
-        // Poll while redraw is frozen until ALL restored items are indexed by IFolderView (up to 2500ms).
-        for (int attempt = 0; attempt < 72; ++attempt) {
-            const auto snap = SnapshotDesktopIconPositions();
-            size_t found = 0;
-            for (const auto& [fullP, pt] : posTargets) {
-                (void)pt;
-                if (snap.find(LowerNameKey(fullP)) != snap.end() ||
-                    snap.find(LowerNameKey(std::filesystem::path(fullP).filename().wstring())) != snap.end()) {
-                    ++found;
+        if (!pendingElevated.empty()) {
+            std::vector<std::pair<std::wstring, std::wstring>> batch;
+            batch.reserve(pendingElevated.size());
+            for (const auto& item : pendingElevated) {
+                batch.emplace_back(item.from, item.to);
+            }
+            RunElevatedMoveBatch(batch);
+            std::error_code ec;
+            for (auto& item : pendingElevated) {
+                if (std::filesystem::exists(item.to, ec)) {
+                    ++restored;
+                    if (item.entry.hasDesktopPos) {
+                        posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
+                    }
+                } else {
+                    remaining.push_back(std::move(item.entry));
                 }
             }
-            if (found >= posTargets.size()) break;
-            Sleep(35);
         }
-        RestoreDesktopIconPositions(posTargets, /*alreadyClientCoords=*/true);
+
+        entries_ = std::move(remaining);
+        SaveManifest();
+        NotifyAllDesktopsUpdated();
+
+        if (!posTargets.empty()) {
+            // Poll while redraw is frozen until ALL restored items are indexed by IFolderView (up to 2500ms).
+            for (int attempt = 0; attempt < 72; ++attempt) {
+                const auto snap = SnapshotDesktopIconPositions();
+                size_t found = 0;
+                for (const auto& [fullP, pt] : posTargets) {
+                    (void)pt;
+                    if (snap.find(LowerNameKey(fullP)) != snap.end() ||
+                        snap.find(LowerNameKey(std::filesystem::path(fullP).filename().wstring())) != snap.end()) {
+                        ++found;
+                    }
+                }
+                if (found >= posTargets.size()) break;
+                Sleep(35);
+            }
+            RestoreDesktopIconPositions(posTargets, /*alreadyClientCoords=*/true);
+        }
+        redrawGuard.Release();
+    } else {
+        entries_.clear();
+        SaveManifest();
     }
-    redrawGuard.Release();
     return restored;
 }
 
