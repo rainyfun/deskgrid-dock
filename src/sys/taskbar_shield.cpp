@@ -149,6 +149,31 @@ void TaskbarShield::RecoverOrphanBackupOnBoot() {
     }
 }
 
+void TaskbarShield::ForceRestoreIfCloaked() {
+    RecoverOrphanBackupOnBoot();
+
+    bool anyCloaked = false;
+    HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+    for (HWND tb : CollectTaskbarWindows()) {
+        RECT box{};
+        const bool rgnNull = (GetWindowRgnBox(tb, &box) == NULLREGION);
+        const LONG ex = GetWindowLongW(tb, GWL_EXSTYLE);
+        const bool transparent = (ex & WS_EX_TRANSPARENT) != 0;
+        const bool hiddenWin = !IsWindowVisible(tb);
+        if (rgnNull || transparent || hiddenWin) {
+            anyCloaked = true;
+            UncloakHwnd(tb);
+        }
+    }
+    if (primary && anyCloaked) {
+        const UINT curState = GetTaskbarAbmState(primary);
+        if ((curState & static_cast<UINT>(kAbsAutoHide)) != 0) {
+            SetTaskbarAbmState(primary, curState & ~static_cast<UINT>(kAbsAutoHide));
+        }
+        ShowWindow(primary, SW_SHOW);
+    }
+}
+
 void TaskbarShield::CloakHwnd(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
@@ -198,7 +223,7 @@ void TaskbarShield::UncloakHwnd(HWND hwnd) {
     }
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     ShowWindow(hwnd, SW_SHOW);
 }
 
@@ -251,12 +276,12 @@ bool TaskbarShield::Restore() {
     }
 
     HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
-    for (HWND tb : CollectTaskbarWindows()) {
-        UncloakHwnd(tb);
-    }
-
     if (primary) {
         SetTaskbarAbmState(primary, origAbmState_);
+    }
+
+    for (HWND tb : CollectTaskbarWindows()) {
+        UncloakHwnd(tb);
     }
 
     if (origWorkArea_.right > origWorkArea_.left && origWorkArea_.bottom > origWorkArea_.top) {

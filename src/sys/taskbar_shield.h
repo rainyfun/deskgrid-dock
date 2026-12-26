@@ -12,6 +12,7 @@ public:
     static TaskbarShield& Instance();
 
     void RecoverOrphanBackupOnBoot();
+    void ForceRestoreIfCloaked();
     bool Hide();
     bool Restore();
     bool SetHidden(bool hidden);

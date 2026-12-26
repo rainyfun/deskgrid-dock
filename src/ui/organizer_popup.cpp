@@ -56,6 +56,10 @@ constexpr UINT kCmdGroupMoveBase = 100;
 constexpr UINT kCmdGroupRename = 1;
 constexpr UINT kCmdGroupDelete = 2;
 
+constexpr UINT kCmdActionOrganize = 120;
+constexpr UINT kCmdActionNewGroup = 121;
+constexpr UINT kCmdActionRestoreAll = 122;
+
 struct OrgMenuEntry {
     UINT id = 0;
     std::wstring label;
@@ -310,11 +314,11 @@ struct OrgInputModalState {
     D2DContext* ctx = nullptr;
     LayeredSurface surface;
     std::wstring title;
-    std::wstring placeholder;
     std::wstring text;
     bool isDark = false;
     bool done = false;
     bool accepted = false;
+    bool caretVisible = true;
     int hoveredBtn = 0; // 1 = OK, 2 = Cancel
     D2D1_RECT_F okRect{};
     D2D1_RECT_F cancelRect{};
@@ -328,6 +332,20 @@ struct OrgInputModalState {
     static constexpr float kPad = 16.0f;
     static constexpr float kWinW = 340.0f;
     static constexpr float kWinH = 166.0f;
+    static constexpr UINT_PTR kTimerCaret = 2;
+
+    float MeasureTextWidth() const {
+        if (text.empty() || !fontBody || !ctx) return 0.0f;
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()),
+                fontBody.Get(), 600.0f, 36.0f, &layout)) && layout) {
+            DWRITE_TEXT_METRICS tm{};
+            layout->GetMetrics(&tm);
+            return tm.widthIncludingTrailingWhitespace;
+        }
+        return 0.0f;
+    }
 
     void SyncImePos() {
         HWND hwnd = surface.Handle();
@@ -335,17 +353,7 @@ struct OrgInputModalState {
         HIMC himc = ImmGetContext(hwnd);
         if (!himc) return;
         const float scale = surface.Scale() > 0.0f ? surface.Scale() : 1.0f;
-        float textW = 0.0f;
-        if (!text.empty() && fontBody && ctx) {
-            ComPtr<IDWriteTextLayout> layout;
-            if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
-                    text.c_str(), static_cast<UINT32>(text.size()),
-                    fontBody.Get(), 400.0f, 36.0f, &layout)) && layout) {
-                DWRITE_TEXT_METRICS tm{};
-                layout->GetMetrics(&tm);
-                textW = tm.widthIncludingTrailingWhitespace;
-            }
-        }
+        const float textW = MeasureTextWidth();
         const int pxX = static_cast<int>(std::round((inputRect.left + 12.0f + (std::min)(textW, inputRect.right - inputRect.left - 24.0f)) * scale));
         const int pxTop = static_cast<int>(std::round((inputRect.top + 8.0f) * scale));
         const int pxBot = static_cast<int>(std::round((inputRect.bottom + 4.0f) * scale));
@@ -415,11 +423,20 @@ struct OrgInputModalState {
         brush->SetColor(Rgba(0, 122, 255, 0.85f));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRect, 9.0f, 9.0f), brush.Get(), 1.3f);
 
-        const std::wstring& shown = text.empty() ? placeholder : text;
-        brush->SetColor(text.empty() ? Rgba(148, 163, 184) : (isDark ? Rgba(248, 250, 252) : Rgba(15, 23, 42)));
-        rt->DrawTextW(shown.c_str(), static_cast<UINT32>(shown.size()), fontBody.Get(),
-                      D2D1::RectF(inputRect.left + 12.0f, inputRect.top, inputRect.right - 12.0f, inputRect.bottom),
-                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (!text.empty()) {
+            brush->SetColor(isDark ? Rgba(248, 250, 252) : Rgba(15, 23, 42));
+            rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fontBody.Get(),
+                          D2D1::RectF(inputRect.left + 12.0f, inputRect.top, inputRect.right - 12.0f, inputRect.bottom),
+                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        if (caretVisible) {
+            const float maxTextW = (std::max)(0.0f, inputRect.right - inputRect.left - 24.0f);
+            const float caretX = inputRect.left + 12.0f + (std::min)(MeasureTextWidth(), maxTextW);
+            brush->SetColor(Rgba(0, 122, 255, 1.0f));
+            rt->DrawLine(D2D1::Point2F(caretX, inputRect.top + 8.0f),
+                         D2D1::Point2F(caretX, inputRect.bottom - 8.0f),
+                         brush.Get(), 1.8f);
+        }
 
         okRect = D2D1::RectF(card.right - 100.0f, card.bottom - 52.0f, card.right - 20.0f, card.bottom - 18.0f);
         cancelRect = D2D1::RectF(okRect.left - 88.0f, card.bottom - 52.0f, okRect.left - 10.0f, card.bottom - 18.0f);
@@ -453,7 +470,26 @@ LRESULT CALLBACK OrgInputModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
 
     switch (msg) {
+        case WM_TIMER:
+            if (wParam == OrgInputModalState::kTimerCaret) {
+                st->caretVisible = !st->caretVisible;
+                st->Render();
+            }
+            return 0;
+        case WM_SETCURSOR: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const float dx = static_cast<float>(pt.x) / scale;
+            const float dy = static_cast<float>(pt.y) / scale;
+            if (PtInRectF(st->inputRect, dx, dy)) {
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return TRUE;
+            }
+            break;
+        }
         case WM_IME_STARTCOMPOSITION:
+            st->caretVisible = true;
             st->SyncImePos();
             break;
         case WM_CHAR: {
@@ -461,11 +497,14 @@ LRESULT CALLBACK OrgInputModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (ch == L'\r') { st->accepted = true; st->done = true; return 0; }
             if (ch == 27) { st->done = true; return 0; }
             if (ch == L'\b') {
-                if (!st->text.empty()) { st->text.pop_back(); st->Render(); }
+                if (!st->text.empty()) st->text.pop_back();
+                st->caretVisible = true;
+                st->Render();
                 return 0;
             }
             if (ch >= 32 && st->text.size() < 24) {
                 st->text.push_back(ch);
+                st->caretVisible = true;
                 st->Render();
             }
             return 0;
@@ -474,6 +513,15 @@ LRESULT CALLBACK OrgInputModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wParam == VK_ESCAPE) { st->done = true; return 0; }
             if (wParam == VK_RETURN) { st->accepted = true; st->done = true; return 0; }
             break;
+        case WM_LBUTTONDOWN: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (PtInRectF(st->inputRect, dx, dy)) {
+                st->caretVisible = true;
+                st->Render();
+            }
+            return 0;
+        }
         case WM_MOUSEMOVE: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
@@ -502,15 +550,14 @@ bool ShowOrganizerInputModal(
     bool isDark,
     float dpi,
     const std::wstring& title,
-    const std::wstring& placeholder,
     const std::wstring& initial,
     std::wstring& outText) {
     OrgInputModalState st;
     st.ctx = &ctx;
     st.isDark = isDark;
     st.title = title;
-    st.placeholder = placeholder;
     st.text = initial;
+    st.caretVisible = true;
 
     const float scale = dpi > 0.0f ? dpi / 96.0f : 1.0f;
     const int pxW = static_cast<int>(std::ceil((OrgInputModalState::kWinW + OrgInputModalState::kPad * 2.0f) * scale));
@@ -541,12 +588,14 @@ bool ShowOrganizerInputModal(
     st.surface.Show(SW_SHOW);
     SetForegroundWindow(st.surface.Handle());
     SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), OrgInputModalState::kTimerCaret, 530, nullptr);
 
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    KillTimer(st.surface.Handle(), OrgInputModalState::kTimerCaret);
     const bool ok = st.accepted;
     outText = st.text;
     st.brush.Reset();
@@ -793,14 +842,7 @@ float OrganizerPopup::MaxScrollDip() const {
 void OrganizerPopup::RebuildFilteredList() {
     filtered_.clear();
     for (const auto& e : allEntries_) {
-        if (!activeCustomGroup_.empty()) {
-            if (e.customGroup == activeCustomGroup_) filtered_.push_back(e);
-            continue;
-        }
-        if (activeFilter_ == Filter::All ||
-            (activeFilter_ == Filter::App && e.category == OrganizeCategory::App) ||
-            (activeFilter_ == Filter::Folder && e.category == OrganizeCategory::Folder) ||
-            (activeFilter_ == Filter::Document && e.category == OrganizeCategory::Document)) {
+        if (activeCustomGroup_.empty() || e.customGroup == activeCustomGroup_) {
             filtered_.push_back(e);
         }
     }
@@ -829,6 +871,43 @@ ID2D1Bitmap* OrganizerPopup::GetOrLoadIcon(const OrganizedEntry& e) {
     return nullptr;
 }
 
+void OrganizerPopup::ShowActionsMenu(POINT screenPt) {
+    KillTimer(surface_.Handle(), kTimerOutside);
+    const UINT cmd = RunOrgGlassMenu(ctx_, hInstance_, isDark_, surface_.Dpi(), screenPt, {
+        {kCmdActionOrganize, L"一键收纳桌面"},
+        {kCmdActionNewGroup, L"新建自定义分组…"},
+        {0, L"", true},
+        {kCmdActionRestoreAll, L"全部还原到桌面"},
+    });
+    if (visible_ && surface_.Handle()) {
+        SetForegroundWindow(surface_.Handle());
+        SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+    }
+
+    if (cmd == kCmdActionOrganize) {
+        if (callbacks_.onOrganizeAll) callbacks_.onOrganizeAll();
+        RefreshEntries(true);
+    } else if (cmd == kCmdActionNewGroup) {
+        KillTimer(surface_.Handle(), kTimerOutside);
+        std::wstring newGroup;
+        if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
+                                    L"新建自定义分组", L"", newGroup)) {
+            const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(newGroup));
+            if (!trimmed.empty() && DesktopOrganizer::Instance().AddCustomGroup(trimmed)) {
+                activeCustomGroup_ = trimmed;
+                RefreshEntries(true);
+            }
+        }
+        if (visible_ && surface_.Handle()) {
+            SetForegroundWindow(surface_.Handle());
+            SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+        }
+    } else if (cmd == kCmdActionRestoreAll) {
+        if (callbacks_.onRestoreAll) callbacks_.onRestoreAll();
+        RefreshEntries(true);
+    }
+}
+
 void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT screenPt) {
     KillTimer(surface_.Handle(), kTimerOutside);
     const UINT cmd = RunOrgGlassMenu(ctx_, hInstance_, isDark_, surface_.Dpi(), screenPt, {
@@ -845,7 +924,7 @@ void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT sc
         KillTimer(surface_.Handle(), kTimerOutside);
         std::wstring nextName;
         if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
-                                    L"重命名分组", L"输入新的分组名称",
+                                    L"重命名分组",
                                     AppLauncher::Utf8ToWide(groupName), nextName)) {
             const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(nextName));
             if (!trimmed.empty() && DesktopOrganizer::Instance().RenameCustomGroup(groupName, trimmed)) {
@@ -907,7 +986,7 @@ void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT scre
         KillTimer(surface_.Handle(), kTimerOutside);
         std::wstring newGroup;
         if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
-                                    L"新建分组", L"例如：看盘 / 开发工具 / 常用文档", L"", newGroup)) {
+                                    L"新建分组", L"", newGroup)) {
             const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(newGroup));
             if (!trimmed.empty()) {
                 DesktopOrganizer::Instance().SetEntryCustomGroup(entry.id, trimmed);
@@ -1000,19 +1079,18 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     Hide();
                     return 0;
                 }
-                if (it->kind == HitKind::BtnOrganize) {
-                    if (callbacks_.onOrganizeAll) callbacks_.onOrganizeAll();
-                    RefreshEntries(true);
+                if (it->kind == HitKind::BtnActionsMenu) {
+                    POINT pt{
+                        static_cast<LONG>(std::lround(it->rect.left * scale)),
+                        static_cast<LONG>(std::lround((it->rect.bottom + 4.0f) * scale))
+                    };
+                    ClientToScreen(hwnd, &pt);
+                    ShowActionsMenu(pt);
                     return 0;
                 }
-                if (it->kind == HitKind::BtnRestoreAll) {
-                    if (callbacks_.onRestoreAll) callbacks_.onRestoreAll();
-                    RefreshEntries(true);
-                    return 0;
-                }
-                if (it->kind == HitKind::FilterTab) {
+                if (it->kind == HitKind::AllTab) {
                     activeCustomGroup_.clear();
-                    activeFilter_ = static_cast<Filter>(it->index);
+                    activeFilter_ = Filter::All;
                     scrollY_ = 0.0f;
                     RebuildFilteredList();
                     Render(true);
@@ -1025,23 +1103,6 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         scrollY_ = 0.0f;
                         RebuildFilteredList();
                         Render(true);
-                    }
-                    return 0;
-                }
-                if (it->kind == HitKind::BtnAddGroup) {
-                    KillTimer(surface_.Handle(), kTimerOutside);
-                    std::wstring newGroup;
-                    if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
-                                                L"新建自定义分组", L"例如：看盘 / 开发工具 / 常用文档", L"", newGroup)) {
-                        const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(newGroup));
-                        if (!trimmed.empty() && DesktopOrganizer::Instance().AddCustomGroup(trimmed)) {
-                            activeCustomGroup_ = trimmed;
-                            RefreshEntries(true);
-                        }
-                    }
-                    if (visible_ && surface_.Handle()) {
-                        SetForegroundWindow(surface_.Handle());
-                        SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
                     }
                     return 0;
                 }
@@ -1163,53 +1224,11 @@ void OrganizerPopup::Render(bool updateWindow) {
         brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
         rt->DrawLine(D2D1::Point2F(head.left + 20.0f, head.bottom), D2D1::Point2F(head.right - 20.0f, head.bottom), brush_.Get(), 1.0f);
 
+        // Unified single-row header: Title + count + 全部 + user custom groups + "+ 新建分组"
         const wchar_t* title = L"桌面收纳箱";
         brush_->SetColor(fg);
         rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontTitle_.Get(),
-                      D2D1::RectF(head.left + 24.0f, head.top, head.left + 130.0f, head.bottom), brush_.Get());
-
-        wchar_t cntBuf[16]{};
-        swprintf_s(cntBuf, L"%zu", allEntries_.size());
-        const D2D1_RECT_F cntPill = D2D1::RectF(head.left + 120.0f, head.top + 17.0f, head.left + 152.0f, head.top + 39.0f);
-        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(cntPill, 11.0f, 11.0f), brush_.Get());
-        brush_->SetColor(muted);
-        rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontPill_.Get(), cntPill, brush_.Get());
-
-        // Built-in category filter pills
-        size_t cApp = 0, cFolder = 0, cDoc = 0;
-        for (const auto& e : allEntries_) {
-            if (e.category == OrganizeCategory::App) ++cApp;
-            else if (e.category == OrganizeCategory::Folder) ++cFolder;
-            else ++cDoc;
-        }
-        wchar_t labels[4][24]{};
-        swprintf_s(labels[0], L"全部 %zu", allEntries_.size());
-        swprintf_s(labels[1], L"应用 %zu", cApp);
-        swprintf_s(labels[2], L"文件夹 %zu", cFolder);
-        swprintf_s(labels[3], L"文档 %zu", cDoc);
-
-        float fx = head.left + 174.0f;
-        const float fy = head.top + 14.0f;
-        const float fw[4] = {74.0f, 74.0f, 88.0f, 74.0f};
-        for (int i = 0; i < 4; ++i) {
-            const D2D1_RECT_F pill = D2D1::RectF(fx, fy, fx + fw[i], fy + 28.0f);
-            const bool active = (activeCustomGroup_.empty() && static_cast<int>(activeFilter_) == i);
-            const bool hov = (hoverKind_ == HitKind::FilterTab && hoverIndex_ == i);
-            if (active) {
-                brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.28f : 0.14f));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 14.0f, 14.0f), brush_.Get());
-                brush_->SetColor(isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220));
-            } else {
-                brush_->SetColor(hov ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.06f))
-                                     : (isDark_ ? Rgba(255, 255, 255, 0.05f) : Rgba(15, 23, 42, 0.035f)));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 14.0f, 14.0f), brush_.Get());
-                brush_->SetColor(muted);
-            }
-            rt->DrawTextW(labels[i], static_cast<UINT32>(wcslen(labels[i])), fontPill_.Get(), pill, brush_.Get());
-            hits_.push_back({HitKind::FilterTab, pill, i});
-            fx += fw[i] + 8.0f;
-        }
+                      D2D1::RectF(head.left + 24.0f, head.top, head.left + 126.0f, head.bottom), brush_.Get());
 
         // Right-side actions
         const D2D1_RECT_F closeRc = D2D1::RectF(head.right - 44.0f, head.top + 15.0f, head.right - 18.0f, head.top + 41.0f);
@@ -1223,34 +1242,39 @@ void OrganizerPopup::Render(bool updateWindow) {
         rt->DrawTextW(L"×", 1, fontClose_.Get(), closeRc, brush_.Get());
         hits_.push_back({HitKind::BtnClose, closeRc, 0});
 
-        const D2D1_RECT_F btnRestore = D2D1::RectF(closeRc.left - 84.0f, head.top + 13.0f, closeRc.left - 10.0f, head.top + 43.0f);
-        const bool rHov = (hoverKind_ == HitKind::BtnRestoreAll);
-        brush_->SetColor(rHov ? (isDark_ ? Rgba(255, 255, 255, 0.18f) : Rgba(15, 23, 42, 0.11f))
-                              : (isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.06f)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(btnRestore, 8.0f, 8.0f), brush_.Get());
-        brush_->SetColor(fg);
-        const wchar_t* rTxt = L"全部还原";
-        rt->DrawTextW(rTxt, static_cast<UINT32>(wcslen(rTxt)), fontBtn_.Get(), btnRestore, brush_.Get());
-        hits_.push_back({HitKind::BtnRestoreAll, btnRestore, 0});
-
-        const D2D1_RECT_F btnOrg = D2D1::RectF(btnRestore.left - 86.0f, head.top + 13.0f, btnRestore.left - 10.0f, head.top + 43.0f);
-        const bool oHov = (hoverKind_ == HitKind::BtnOrganize);
-        brush_->SetColor(oHov ? Rgba(0, 110, 235) : Rgba(0, 122, 255));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(btnOrg, 8.0f, 8.0f), brush_.Get());
+        const D2D1_RECT_F btnMenu = D2D1::RectF(closeRc.left - 84.0f, head.top + 13.0f, closeRc.left - 10.0f, head.top + 43.0f);
+        const bool mHov = (hoverKind_ == HitKind::BtnActionsMenu);
+        brush_->SetColor(mHov ? Rgba(0, 110, 235) : Rgba(0, 122, 255));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(btnMenu, 8.0f, 8.0f), brush_.Get());
         brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
-        const wchar_t* oTxt = L"一键收纳";
-        rt->DrawTextW(oTxt, static_cast<UINT32>(wcslen(oTxt)), fontBtn_.Get(), btnOrg, brush_.Get());
-        hits_.push_back({HitKind::BtnOrganize, btnOrg, 0});
+        const wchar_t* mTxt = L"管理 ▾";
+        rt->DrawTextW(mTxt, static_cast<UINT32>(wcslen(mTxt)), fontBtn_.Get(), btnMenu, brush_.Get());
+        hits_.push_back({HitKind::BtnActionsMenu, btnMenu, 0});
 
-        // Custom Group Bar (40 DIP)
-        const float gy = head.bottom + 8.0f;
-        const wchar_t* gLbl = L"自定义分组";
-        brush_->SetColor(muted);
-        rt->DrawTextW(gLbl, static_cast<UINT32>(wcslen(gLbl)), fontLabel_.Get(),
-                      D2D1::RectF(win.left + 24.0f, gy, win.left + 92.0f, gy + 26.0f), brush_.Get());
+        // Single-row user-defined group pills right beside title
+        float gx = head.left + 126.0f;
+        const float gy = head.top + 14.0f;
+        const float maxGx = btnMenu.left - 14.0f;
 
-        float gx = win.left + 94.0f;
-        const float maxGx = win.right - 118.0f;
+        wchar_t allLbl[24]{};
+        swprintf_s(allLbl, L"全部 %zu", allEntries_.size());
+        const D2D1_RECT_F allPill = D2D1::RectF(gx, gy, gx + 72.0f, gy + 28.0f);
+        const bool allActive = activeCustomGroup_.empty();
+        const bool allHov = (hoverKind_ == HitKind::AllTab);
+        if (allActive) {
+            brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.28f : 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(allPill, 14.0f, 14.0f), brush_.Get());
+            brush_->SetColor(isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220));
+        } else {
+            brush_->SetColor(allHov ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.06f))
+                                    : (isDark_ ? Rgba(255, 255, 255, 0.05f) : Rgba(15, 23, 42, 0.035f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(allPill, 14.0f, 14.0f), brush_.Get());
+            brush_->SetColor(muted);
+        }
+        rt->DrawTextW(allLbl, static_cast<UINT32>(wcslen(allLbl)), fontPill_.Get(), allPill, brush_.Get());
+        hits_.push_back({HitKind::AllTab, allPill, 0});
+        gx += 80.0f;
+
         for (size_t gi = 0; gi < customGroups_.size(); ++gi) {
             const std::string& gName = customGroups_[gi];
             size_t cnt = 0;
@@ -1261,23 +1285,23 @@ void OrganizerPopup::Render(bool updateWindow) {
             float pillW = 68.0f;
             ComPtr<IDWriteTextLayout> layout;
             if (SUCCEEDED(ctx_.DWriteFactory()->CreateTextLayout(
-                    wName.c_str(), static_cast<UINT32>(wName.size()), fontPill_.Get(), 200.0f, 26.0f, &layout)) && layout) {
+                    wName.c_str(), static_cast<UINT32>(wName.size()), fontPill_.Get(), 180.0f, 28.0f, &layout)) && layout) {
                 DWRITE_TEXT_METRICS tm{};
                 layout->GetMetrics(&tm);
                 pillW = (std::max)(56.0f, tm.widthIncludingTrailingWhitespace + 22.0f);
             }
             if (gx + pillW > maxGx) break;
-            const D2D1_RECT_F gPill = D2D1::RectF(gx, gy, gx + pillW, gy + 26.0f);
+            const D2D1_RECT_F gPill = D2D1::RectF(gx, gy, gx + pillW, gy + 28.0f);
             const bool active = (activeCustomGroup_ == gName);
             const bool hov = (hoverKind_ == HitKind::CustomGroupTab && hoverIndex_ == static_cast<int>(gi));
             if (active) {
                 brush_->SetColor(Rgba(99, 102, 241, isDark_ ? 0.34f : 0.16f));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 13.0f, 13.0f), brush_.Get());
+                rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
                 brush_->SetColor(isDark_ ? Rgba(165, 180, 252) : Rgba(79, 70, 229));
             } else {
                 brush_->SetColor(hov ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.07f))
                                      : (isDark_ ? Rgba(255, 255, 255, 0.055f) : Rgba(15, 23, 42, 0.04f)));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 13.0f, 13.0f), brush_.Get());
+                rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
                 brush_->SetColor(fg);
             }
             rt->DrawTextW(wName.c_str(), static_cast<UINT32>(wName.size()), fontPill_.Get(), gPill, brush_.Get());
@@ -1285,27 +1309,11 @@ void OrganizerPopup::Render(bool updateWindow) {
             gx += pillW + 8.0f;
         }
 
-        // "+ 新建分组" button
-        const D2D1_RECT_F addGrpRc = D2D1::RectF(gx, gy, gx + 90.0f, gy + 26.0f);
-        const bool addHov = (hoverKind_ == HitKind::BtnAddGroup);
-        brush_->SetColor(addHov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f)
-                                : (isDark_ ? Rgba(255, 255, 255, 0.04f) : Rgba(15, 23, 42, 0.03f)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(addGrpRc, 13.0f, 13.0f), brush_.Get());
-        brush_->SetColor(addHov ? Rgba(0, 122, 255, 0.78f) : (isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.14f)));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(addGrpRc, 13.0f, 13.0f), brush_.Get(), 1.0f);
-        brush_->SetColor(addHov ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : muted);
-        const wchar_t* addTxt = L"+ 新建分组";
-        rt->DrawTextW(addTxt, static_cast<UINT32>(wcslen(addTxt)), fontPill_.Get(), addGrpRc, brush_.Get());
-        hits_.push_back({HitKind::BtnAddGroup, addGrpRc, 0});
-
-        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.055f) : Rgba(15, 23, 42, 0.05f));
-        rt->DrawLine(D2D1::Point2F(win.left + 20.0f, gy + 34.0f), D2D1::Point2F(win.right - 20.0f, gy + 34.0f), brush_.Get(), 1.0f);
-
         // Spacious 6-column Launchpad grid viewport
-        const D2D1_RECT_F gridClip = D2D1::RectF(win.left + 20.0f, gy + 44.0f, win.right - 20.0f, win.bottom - 38.0f);
+        const D2D1_RECT_F gridClip = D2D1::RectF(win.left + 20.0f, head.bottom + 14.0f, win.right - 20.0f, win.bottom - 38.0f);
         if (filtered_.empty()) {
             const wchar_t* emptyTxt = activeCustomGroup_.empty()
-                ? L"当前分类为空 · 点击右上角「一键收纳」整理桌面（含公共桌面），或将图标拖入收纳箱"
+                ? L"收纳箱为空 · 点击右上角「管理 ▾」一键收纳桌面，或将图标拖入收纳箱"
                 : L"此分组暂无内容 · 右键任意收纳项即可「移至」此分组";
             brush_->SetColor(muted);
             rt->DrawTextW(emptyTxt, static_cast<UINT32>(wcslen(emptyTxt)), fontHint_.Get(), gridClip, brush_.Get());

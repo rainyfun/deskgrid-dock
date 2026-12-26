@@ -56,12 +56,10 @@ private:
 
     enum class HitKind {
         None,
-        BtnOrganize,
-        BtnRestoreAll,
+        BtnActionsMenu,
         BtnClose,
-        FilterTab,
+        AllTab,
         CustomGroupTab,
-        BtnAddGroup,
         Tile,
     };
 
@@ -80,6 +78,7 @@ private:
     float MaxScrollDip() const;
     ID2D1Bitmap* GetOrLoadIcon(const OrganizedEntry& e);
     void Render(bool updateWindow = true);
+    void ShowActionsMenu(POINT screenPt);
     void ShowTileContextMenu(const OrganizedEntry& entry, POINT screenPt);
     void ShowGroupContextMenu(const std::string& groupName, POINT screenPt);
 
@@ -129,7 +128,7 @@ private:
     static constexpr int kCols = 6;
     static constexpr float kColW = 126.0f;
     static constexpr float kRowH = 112.0f;
-    static constexpr float kViewportH = 406.0f;
+    static constexpr float kViewportH = 446.0f;
     static constexpr UINT_PTR kTimerOutside = 1;
 };
 

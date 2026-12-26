@@ -758,8 +758,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
             if ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
 
             const OrganizeCategory cat = ClassifyPath(p.wstring());
-            const auto dstDir = storageDir / CategorySubdirName(cat);
-            const std::wstring dstPath = MakeUniqueDestination(dstDir, name);
+            const std::wstring dstPath = MakeUniqueDestination(storageDir, name);
 
             OrganizedEntry e;
             e.id = GenerateEntryId(dstPath);
@@ -850,8 +849,7 @@ bool DesktopOrganizer::ArchiveSinglePath(
     }
 
     const OrganizeCategory cat = ClassifyPath(srcPath);
-    const auto dstDir = storageDir / CategorySubdirName(cat);
-    const std::wstring dstPath = MakeUniqueDestination(dstDir, name);
+    const std::wstring dstPath = MakeUniqueDestination(storageDir, name);
 
     bool moved = MoveFileCrossVolumeSafe(p, dstPath);
     if (!moved) {

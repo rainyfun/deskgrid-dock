@@ -335,6 +335,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
     bool restoreDesktopAndExit = false;
+    bool quitRunning = false;
+    bool restoreTaskbarAndExit = false;
     std::wstring elevatedBatchPath;
     bool forceDark = false;
     bool showError = false;
@@ -365,6 +367,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--restore-desktop") {
                 restoreDesktopAndExit = true;
+            } else if (arg == L"--quit") {
+                quitRunning = true;
+            } else if (arg == L"--restore-taskbar") {
+                restoreTaskbarAndExit = true;
             } else if (arg == L"--elevated-move-batch" && i + 1 < argc) {
                 elevatedBatchPath = argv[++i];
             } else if (arg == L"--tab" && i + 1 < argc) {
@@ -410,6 +416,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         const int rc = dg::DesktopOrganizer::ExecuteElevatedMoveBatchFile(elevatedBatchPath);
         if (comOwned) OleUninitialize();
         return rc;
+    }
+
+    if (quitRunning) {
+        HWND dockHwnd = FindWindowW(L"DeskGridNativeV2_DockWindow", nullptr);
+        bool closed = true;
+        if (dockHwnd) {
+            PostMessageW(dockHwnd, WM_CLOSE, 0, 0);
+            closed = false;
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            while (GetTickCount64() < deadline) {
+                if (!IsWindow(dockHwnd)) {
+                    closed = true;
+                    break;
+                }
+                Sleep(50);
+            }
+        }
+        WriteStdoutLine(nlohmann::json{{"ok", closed}, {"found", dockHwnd != nullptr}}.dump() + "\n");
+        if (comOwned) OleUninitialize();
+        return closed ? 0 : 1;
+    }
+
+    if (restoreTaskbarAndExit) {
+        dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
+        WriteStdoutLine(nlohmann::json{{"ok", true}}.dump() + "\n");
+        if (comOwned) OleUninitialize();
+        return 0;
     }
 
     if (restoreDesktopAndExit) {

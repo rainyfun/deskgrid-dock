@@ -4053,6 +4053,9 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 else ShowAndRaise();
             }
             return 0;
+        case WM_CLOSE:
+            PostQuitMessage(0);
+            return 0;
         case WM_ENDSESSION:
             if (wParam) {
                 TaskbarShield::Instance().Restore();
