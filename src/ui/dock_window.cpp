@@ -29,12 +29,13 @@ constexpr double kMinWindowWidthDip = 420.0;
 
 std::wstring ResolveFolderTargetPath(const std::wstring& rawPath) {
     if (rawPath.empty()) return {};
-    const DWORD attrs = GetFileAttributesW(rawPath.c_str());
+    const std::wstring p = IconLoader::ResolveExistingOrFallbackPath(rawPath);
+    const DWORD attrs = GetFileAttributesW(p.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return rawPath;
+        return p;
     }
-    if (rawPath.size() >= 4 && _wcsicmp(rawPath.c_str() + rawPath.size() - 4, L".lnk") == 0) {
-        const std::wstring target = IconLoader::ResolveShortcutTarget(rawPath);
+    if (p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".lnk") == 0) {
+        const std::wstring target = IconLoader::ResolveShortcutTarget(p);
         if (!target.empty()) {
             const DWORD tAttrs = GetFileAttributesW(target.c_str());
             if (tAttrs != INVALID_FILE_ATTRIBUTES && (tAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
