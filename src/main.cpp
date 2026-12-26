@@ -20,6 +20,7 @@
 #include "app/single_instance.h"
 #include "gfx/d2d_context.h"
 #include "sys/desktop_organizer.h"
+#include "sys/file_index.h"
 #include "sys/system_status.h"
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
@@ -293,11 +294,11 @@ int RunRenderWidgetsPreview(HINSTANCE hInstance, const std::wstring& outPath, bo
     return ok ? 0 : 5;
 }
 
-int RunRenderSpotlightPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark, bool previewFolderSplit) {
+int RunRenderSpotlightPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark, bool previewFolderSplit, bool previewEmptyBar) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
     dg::SpotlightWindow sw(ctx);
-    const bool ok = sw.RenderPreview(hInstance, forceDark, previewFolderSplit, outPath);
+    const bool ok = sw.RenderPreview(hInstance, forceDark, previewFolderSplit, outPath, previewEmptyBar);
     WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
     return ok ? 0 : 5;
 }
@@ -365,6 +366,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderWidgetsPreview = false;
     bool renderSpotlightPreview = false;
     bool previewFolderSplit = false;
+    bool previewEmptyBar = false;
     bool restoreDesktopAndExit = false;
     bool quitRunning = false;
     bool restoreTaskbarAndExit = false;
@@ -404,6 +406,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--folder") {
                 previewFolderSplit = true;
+            } else if (arg == L"--empty") {
+                previewEmptyBar = true;
             } else if (arg == L"--restore-desktop") {
                 restoreDesktopAndExit = true;
             } else if (arg == L"--quit") {
@@ -505,7 +509,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     if (renderSpotlightPreview) {
-        const int rc = RunRenderSpotlightPreview(hInstance, previewPath, forceDark, previewFolderSplit);
+        const int rc = RunRenderSpotlightPreview(hInstance, previewPath, forceDark, previewFolderSplit, previewEmptyBar);
         if (comOwned) OleUninitialize();
         return rc;
     }
@@ -743,6 +747,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
     widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
     applyGlobalHotkeys();
+    dg::FileIndex::Instance().StartBackgroundScan();
 
     auto openSpotlight = [&]() {
         dg::SpotlightCallbacks spCbs;
@@ -880,7 +885,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     UnregisterHotKey(nullptr, kHotkeyOpenSettings);
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
     UnregisterHotKey(nullptr, kHotkeySpotlight);
-    // Strict shutdown order: destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    // Strict shutdown order: stop background file indexer -> destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    dg::FileIndex::Instance().Stop();
     spotlightWin.Destroy();
     settingsWin.Destroy();
     widgets.Destroy();

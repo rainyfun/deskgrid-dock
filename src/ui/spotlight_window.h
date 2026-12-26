@@ -46,7 +46,8 @@ public:
         HINSTANCE hInstance,
         bool isDark,
         bool previewFolderSplit,
-        const std::wstring& pngPath);
+        const std::wstring& pngPath,
+        bool previewEmptyBar = false);
 
     HWND Handle() const { return surface_.Handle(); }
 
@@ -145,7 +146,13 @@ private:
     bool hasCalc_ = false;
 
     std::vector<CatalogItem> catalog_;
-    std::vector<int> filteredIndices_;
+    std::vector<CatalogItem> dynamicItems_;
+    std::vector<int> filteredIndices_; // >= 0 indexes catalog_; < 0 indexes dynamicItems_ as (-idx - 1)
+    const CatalogItem& ItemAtFiltered(int fi) const {
+        const int enc = filteredIndices_[static_cast<size_t>(fi)];
+        return (enc >= 0) ? catalog_[static_cast<size_t>(enc)]
+                          : dynamicItems_[static_cast<size_t>(-enc - 1)];
+    }
     int activeIdx_ = 0;
     float scrollLeft_ = 0.0f;
 

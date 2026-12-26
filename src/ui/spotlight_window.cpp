@@ -13,6 +13,7 @@
 
 #include "sys/app_launcher.h"
 #include "sys/desktop_organizer.h"
+#include "sys/file_index.h"
 #include "sys/icon_loader.h"
 
 using Microsoft::WRL::ComPtr;
@@ -289,7 +290,7 @@ void SpotlightWindow::PreloadVisibleIcons() {
     suppressDeactivate_ = true;
     const size_t limit = (std::min)(filteredIndices_.size(), size_t{12});
     for (size_t i = 0; i < limit; ++i) {
-        const auto& it = catalog_[static_cast<size_t>(filteredIndices_[i])];
+        const auto& it = ItemAtFiltered(static_cast<int>(i));
         if (it.kind == ItemKind::Action || it.kind == ItemKind::OrganizerGroup || it.path.empty()) continue;
         if (iconCache_.find(it.path) != iconCache_.end()) continue;
         try {
@@ -493,6 +494,7 @@ void SpotlightWindow::RebuildCatalog() {
 void SpotlightWindow::RefreshFiltered() {
     hasCalc_ = TryEvalMath(query_, calcExpr_, calcValue_);
     filteredIndices_.clear();
+    dynamicItems_.clear();
     const std::wstring q = ToLowerW(query_);
     size_t qStart = 0, qEnd = q.size();
     while (qStart < qEnd && q[qStart] == L' ') ++qStart;
@@ -500,47 +502,68 @@ void SpotlightWindow::RefreshFiltered() {
     const std::wstring qt = q.substr(qStart, qEnd - qStart);
 
     if (qt.empty()) {
-        // Default curated quick view: 2 apps + 2 folders + 2 actions = 6 items (374 DIP <= 384 DIP, zero clipping!)
-        int apps = 0, folders = 0, acts = 0;
-        for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
-            const auto& it = catalog_[static_cast<size_t>(i)];
-            if (it.kind == ItemKind::App && apps < 2) {
-                filteredIndices_.push_back(i);
-                ++apps;
-            } else if ((it.kind == ItemKind::Folder || it.kind == ItemKind::OrganizerGroup) && folders < 2) {
-                filteredIndices_.push_back(i);
-                ++folders;
-            } else if (it.kind == ItemKind::Action && acts < 2) {
-                filteredIndices_.push_back(i);
-                ++acts;
-            }
-            if (filteredIndices_.size() >= 6) break;
+        // Pure search-bar-only default state: zero clutter!
+        hasCalc_ = false;
+        splitActive_ = false;
+        focusRightPane_ = false;
+        activeIdx_ = 0;
+        scrollLeft_ = 0.0f;
+        UpdateFolderChildrenForActive();
+        return;
+    }
+
+    struct Scored { int enc; int score; std::wstring dedupKey; };
+    std::vector<Scored> matches;
+    std::unordered_set<std::wstring> seen;
+
+    // 1. Fast in-memory catalog (Dock items, Start Menu, Organizer groups, Quick Actions)
+    for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
+        const auto& it = catalog_[static_cast<size_t>(i)];
+        const std::wstring titleLo = ToLowerW(it.title);
+        int score = 0;
+        if (titleLo == qt) score = 108;
+        else if (titleLo.rfind(qt, 0) == 0) score = 92;
+        else if (titleLo.find(qt) != std::wstring::npos) score = 74;
+        else if (it.searchKeysLower.find(qt) != std::wstring::npos) score = 40;
+        else continue;
+        if (it.sectionLabel == "常用应用") score += 10;
+        else if (it.kind == ItemKind::Folder || it.kind == ItemKind::OrganizerGroup) score += 6;
+        else if (it.kind == ItemKind::Action) score += 2;
+        const std::wstring key = !it.path.empty() ? ToLowerW(it.path) : (L"__act__" + titleLo);
+        if (seen.insert(key).second) {
+            matches.push_back({i, score, key});
         }
-    } else {
-        struct Scored { int idx; int score; };
-        std::vector<Scored> matches;
-        for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
-            const auto& it = catalog_[static_cast<size_t>(i)];
-            const std::wstring titleLo = ToLowerW(it.title);
-            int score = 0;
-            if (titleLo == qt) score = 100;
-            else if (titleLo.rfind(qt, 0) == 0) score = 80;
-            else if (titleLo.find(qt) != std::wstring::npos) score = 60;
-            else if (it.searchKeysLower.find(qt) != std::wstring::npos) score = 30;
-            else continue;
-            if (it.sectionLabel == "常用应用") score += 8;
-            else if (it.kind == ItemKind::Folder || it.kind == ItemKind::OrganizerGroup) score += 5;
-            else if (it.kind == ItemKind::Action) score += 3;
-            matches.push_back({i, score});
+    }
+
+    // 2. Everything-style background disk index search (files & folders across all fixed drives!)
+    const auto fileHits = FileIndex::Instance().Search(qt, 36);
+    for (const auto& fh : fileHits) {
+        const std::wstring key = ToLowerW(fh.fullPath);
+        if (!seen.insert(key).second) continue;
+        CatalogItem ci;
+        ci.kind = fh.isDir ? ItemKind::Folder : ItemKind::Document;
+        const std::wstring ext = fh.isDir ? L"" : ToLowerW(std::filesystem::path(fh.fullPath).extension().wstring());
+        if (!fh.isDir && (ext == L".exe" || ext == L".lnk" || ext == L".url")) {
+            ci.kind = ItemKind::App;
+            ci.sectionLabel = "应用程序";
+        } else {
+            ci.sectionLabel = fh.isDir ? "文件夹" : "文件";
         }
-        std::sort(matches.begin(), matches.end(), [](const Scored& a, const Scored& b) {
-            if (a.score != b.score) return a.score > b.score;
-            return a.idx < b.idx;
-        });
-        for (const auto& m : matches) {
-            filteredIndices_.push_back(m.idx);
-            if (filteredIndices_.size() >= 24) break;
-        }
+        ci.title = fh.name;
+        ci.path = fh.fullPath;
+        ci.subtitle = fh.fullPath;
+        const int enc = -static_cast<int>(dynamicItems_.size()) - 1;
+        dynamicItems_.push_back(std::move(ci));
+        matches.push_back({enc, fh.score, key});
+    }
+
+    std::sort(matches.begin(), matches.end(), [](const Scored& a, const Scored& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.enc > b.enc;
+    });
+    for (const auto& m : matches) {
+        filteredIndices_.push_back(m.enc);
+        if (filteredIndices_.size() >= 30) break;
     }
 
     activeIdx_ = 0;
@@ -561,7 +584,7 @@ void SpotlightWindow::UpdateFolderChildrenForActive() {
         focusRightPane_ = false;
         return;
     }
-    const auto& it = catalog_[static_cast<size_t>(filteredIndices_[static_cast<size_t>(activeIdx_)])];
+    const auto& it = ItemAtFiltered(activeIdx_);
     if (it.kind != ItemKind::Folder && it.kind != ItemKind::OrganizerGroup) {
         splitActive_ = false;
         focusRightPane_ = false;
@@ -646,13 +669,18 @@ void SpotlightWindow::UpdateFolderChildrenForActive() {
 
 void SpotlightWindow::ResizeForCurrentMode(bool centerOnShow) {
     const float panelW = kPanelWidthDip;
+    const bool emptyBarOnly = (!previewMode_ && query_.find_first_not_of(L" \t") == std::wstring::npos);
     float bodyH = 0.0f;
-    if (filteredIndices_.empty() && !hasCalc_) {
-        bodyH = 112.0f;
-    } else if (!filteredIndices_.empty()) {
-        bodyH = kBodyMaxHeightDip;
+    float footerH = 0.0f;
+    if (!emptyBarOnly) {
+        footerH = kFooterHeightDip;
+        if (filteredIndices_.empty() && !hasCalc_) {
+            bodyH = 112.0f;
+        } else if (!filteredIndices_.empty()) {
+            bodyH = kBodyMaxHeightDip;
+        }
     }
-    const float panelH = kSearchHeightDip + (hasCalc_ ? kCalcHeightDip : 0.0f) + bodyH + kFooterHeightDip;
+    const float panelH = kSearchHeightDip + (hasCalc_ ? kCalcHeightDip : 0.0f) + bodyH + footerH;
 
     POINT pt{};
     if (surface_.Handle() && !centerOnShow) {
@@ -854,7 +882,7 @@ void SpotlightWindow::ExecuteActive(bool openLocation) {
         return;
     }
     if (activeIdx_ < 0 || activeIdx_ >= static_cast<int>(filteredIndices_.size())) return;
-    const CatalogItem item = catalog_[static_cast<size_t>(filteredIndices_[static_cast<size_t>(activeIdx_)])];
+    const CatalogItem item = ItemAtFiltered(activeIdx_);
     Hide();
 
     if (item.kind == ItemKind::Action) {
@@ -1178,10 +1206,15 @@ void SpotlightWindow::Render(bool updateWindow) {
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
     const float panelW = kPanelWidthDip;
+    const bool emptyBarOnly = (!previewMode_ && query_.find_first_not_of(L" \t") == std::wstring::npos);
     float bodyH = 0.0f;
-    if (filteredIndices_.empty() && !hasCalc_) bodyH = 112.0f;
-    else if (!filteredIndices_.empty()) bodyH = kBodyMaxHeightDip;
-    const float panelH = kSearchHeightDip + (hasCalc_ ? kCalcHeightDip : 0.0f) + bodyH + kFooterHeightDip;
+    float footerH = 0.0f;
+    if (!emptyBarOnly) {
+        footerH = kFooterHeightDip;
+        if (filteredIndices_.empty() && !hasCalc_) bodyH = 112.0f;
+        else if (!filteredIndices_.empty()) bodyH = kBodyMaxHeightDip;
+    }
+    const float panelH = kSearchHeightDip + (hasCalc_ ? kCalcHeightDip : 0.0f) + bodyH + footerH;
 
     const D2D1_RECT_F win = D2D1::RectF(kPad, kPad - 4.0f, kPad + panelW, kPad - 4.0f + panelH);
     const D2D1_COLOR_F accent = Rgba(99, 102, 241, 1.0f); // #6366F1 (locked user token)
@@ -1256,7 +1289,7 @@ void SpotlightWindow::Render(bool updateWindow) {
 
         const D2D1_RECT_F qRc = D2D1::RectF(sRow.left + 50.0f, sRow.top, textRight, sRow.bottom);
         if (query_.empty()) {
-            const wchar_t* ph = L"搜索应用、文件夹、收纳箱或输入算式…";
+            const wchar_t* ph = L"搜索文件、文件夹、应用或输入算式…";
             brush_->SetColor(soft);
             rt->DrawTextW(ph, static_cast<UINT32>(wcslen(ph)), fontSearch_.Get(), qRc, brush_.Get());
         } else {
@@ -1271,8 +1304,10 @@ void SpotlightWindow::Render(bool updateWindow) {
             }
         }
 
-        brush_->SetColor(divider);
-        rt->DrawLine(D2D1::Point2F(win.left, sRow.bottom - 0.5f), D2D1::Point2F(win.right, sRow.bottom - 0.5f), brush_.Get(), 1.0f);
+        if (!emptyBarOnly) {
+            brush_->SetColor(divider);
+            rt->DrawLine(D2D1::Point2F(win.left, sRow.bottom - 0.5f), D2D1::Point2F(win.right, sRow.bottom - 0.5f), brush_.Get(), 1.0f);
+        }
 
         float curY = sRow.bottom;
 
@@ -1309,8 +1344,8 @@ void SpotlightWindow::Render(bool updateWindow) {
         }
 
         // Body Area
-        const float bodyBottom = win.bottom - kFooterHeightDip;
-        if (filteredIndices_.empty() && !hasCalc_) {
+        const float bodyBottom = win.bottom - footerH;
+        if (!emptyBarOnly && filteredIndices_.empty() && !hasCalc_) {
             brush_->SetColor(fg);
             const wchar_t* t = L"未找到匹配结果";
             rt->DrawTextW(t, static_cast<UINT32>(wcslen(t)), fontEmptyTitle_.Get(),
@@ -1319,7 +1354,7 @@ void SpotlightWindow::Render(bool updateWindow) {
             const wchar_t* sub = L"试试输入应用名、文件夹名，或直接输入算式如 128*4+56";
             rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontBadgeCenter_.Get(),
                           D2D1::RectF(win.left + 20.0f, curY + 54.0f, win.right - 20.0f, curY + 78.0f), brush_.Get());
-        } else if (!filteredIndices_.empty()) {
+        } else if (!emptyBarOnly && !filteredIndices_.empty()) {
             const float listRight = splitActive_ ? (win.left + kSplitLeftDip) : win.right;
             const D2D1_RECT_F listClip = D2D1::RectF(win.left, curY, listRight, bodyBottom);
             rt->PushAxisAlignedClip(listClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1327,7 +1362,7 @@ void SpotlightWindow::Render(bool updateWindow) {
             float y = curY + 8.0f - scrollLeft_;
             std::string lastSec;
             for (int i = 0; i < static_cast<int>(filteredIndices_.size()); ++i) {
-                const auto& it = catalog_[static_cast<size_t>(filteredIndices_[static_cast<size_t>(i)])];
+                const auto& it = ItemAtFiltered(i);
                 if (it.sectionLabel != lastSec) {
                     lastSec = it.sectionLabel;
                     const std::wstring secW = AppLauncher::Utf8ToWide(lastSec);
@@ -1460,22 +1495,34 @@ void SpotlightWindow::Render(bool updateWindow) {
             }
         }
 
-        // Footer Hints Bar (showFooterHints = true)
-        const D2D1_RECT_F ftRc = D2D1::RectF(win.left, bodyBottom, win.right, win.bottom);
-        brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.20f) : Rgba(15, 23, 42, 0.032f));
-        rt->FillRectangle(ftRc, brush_.Get());
-        brush_->SetColor(divider);
-        rt->DrawLine(D2D1::Point2F(win.left, ftRc.top + 0.5f), D2D1::Point2F(win.right, ftRc.top + 0.5f), brush_.Get(), 1.0f);
+        // Footer Hints Bar (hidden in pure empty search bar mode)
+        if (!emptyBarOnly) {
+            const D2D1_RECT_F ftRc = D2D1::RectF(win.left, bodyBottom, win.right, win.bottom);
+            brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.20f) : Rgba(15, 23, 42, 0.032f));
+            rt->FillRectangle(ftRc, brush_.Get());
+            brush_->SetColor(divider);
+            rt->DrawLine(D2D1::Point2F(win.left, ftRc.top + 0.5f), D2D1::Point2F(win.right, ftRc.top + 0.5f), brush_.Get(), 1.0f);
 
-        const wchar_t* leftHint = splitActive_
-            ? L"↑↓ 选择 · → 浏览文件夹文档 · ← 返回 · ↵ 打开 · Ctrl+↵ 打开位置"
-            : L"↑↓ 选择 · ↵ 打开 · Ctrl+↵ 打开所在位置";
-        brush_->SetColor(muted);
-        rt->DrawTextW(leftHint, static_cast<UINT32>(wcslen(leftHint)), fontFooter_.Get(),
-                      D2D1::RectF(ftRc.left + 18.0f, ftRc.top, ftRc.right - 90.0f, ftRc.bottom), brush_.Get());
-        const wchar_t* rightHint = L"Esc 关闭";
-        rt->DrawTextW(rightHint, static_cast<UINT32>(wcslen(rightHint)), fontFooter_.Get(),
-                      D2D1::RectF(ftRc.right - 76.0f, ftRc.top, ftRc.right - 16.0f, ftRc.bottom), brush_.Get());
+            const wchar_t* leftHint = splitActive_
+                ? L"↑↓ 选择 · → 浏览文件夹文档 · ← 返回 · ↵ 打开 · Ctrl+↵ 打开位置"
+                : L"↑↓ 选择 · ↵ 打开 · Ctrl+↵ 打开所在位置";
+            brush_->SetColor(muted);
+            rt->DrawTextW(leftHint, static_cast<UINT32>(wcslen(leftHint)), fontFooter_.Get(),
+                          D2D1::RectF(ftRc.left + 18.0f, ftRc.top, ftRc.right - 190.0f, ftRc.bottom), brush_.Get());
+
+            const size_t idxCnt = FileIndex::Instance().IndexedCount();
+            wchar_t idxBuf[64]{};
+            if (FileIndex::Instance().IsScanning()) {
+                swprintf_s(idxBuf, L"索引中 %zu · Esc 关闭", idxCnt);
+            } else {
+                swprintf_s(idxBuf, L"已索引 %zu 项 · Esc 关闭", idxCnt);
+            }
+            const wchar_t* rightHint = previewMode_ ? L"Esc 关闭" : idxBuf;
+            fontFooter_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            rt->DrawTextW(rightHint, static_cast<UINT32>(wcslen(rightHint)), fontFooter_.Get(),
+                          D2D1::RectF(ftRc.right - 220.0f, ftRc.top, ftRc.right - 16.0f, ftRc.bottom), brush_.Get());
+            fontFooter_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
 
         rt->PopLayer();
     }
@@ -1497,27 +1544,38 @@ bool SpotlightWindow::RenderPreview(
     HINSTANCE hInstance,
     bool isDark,
     bool previewFolderSplit,
-    const std::wstring& pngPath) {
+    const std::wstring& pngPath,
+    bool previewEmptyBar) {
     hInstance_ = hInstance;
     isDark_ = isDark;
-    previewMode_ = true;
+    previewMode_ = !previewEmptyBar;
     hotkeyLabel_ = "Alt+Space";
-    catalog_ = {
-        {ItemKind::App, ActionId::None, L"Google Chrome", L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", L"", L"", L"", "常用应用"},
-        {ItemKind::App, ActionId::None, L"微信 WeChat", L"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe", L"", L"", L"", "常用应用"},
-        {ItemKind::App, ActionId::None, L"Visual Studio Code", L"C:\\Users\\admin\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", L"", L"", L"", "常用应用"},
-        {ItemKind::Folder, ActionId::None, L"工作文档", L"桌面文件夹 · C:\\Users\\admin\\Desktop\\工作文档", L"C:\\Users\\admin\\Desktop\\工作文档", L"", L"", "文件夹与文档"},
-        {ItemKind::Action, ActionId::OpenSettings, L"打开 DeskGrid 设置", L"打开 7 分类原生设置中心", L"", L"", L"", "快捷操作"},
-        {ItemKind::Action, ActionId::ToggleTheme, L"切换浅色 / 深色主题", L"同步切换顶栏、Dock 与小组件外观", L"", L"", L"", "快捷操作"},
-    };
-    filteredIndices_ = {0, 1, 2, 3, 4, 5};
-    query_ = previewFolderSplit ? L"工作" : L"";
-    hasCalc_ = false;
-    activeIdx_ = previewFolderSplit ? 3 : 0;
-    UpdateFolderChildrenForActive();
+    dynamicItems_.clear();
+    if (previewEmptyBar) {
+        catalog_.clear();
+        filteredIndices_.clear();
+        query_.clear();
+        hasCalc_ = false;
+        splitActive_ = false;
+        activeIdx_ = 0;
+    } else {
+        catalog_ = {
+            {ItemKind::App, ActionId::None, L"Google Chrome", L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", L"", L"", L"", "常用应用"},
+            {ItemKind::App, ActionId::None, L"微信 WeChat", L"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe", L"", L"", L"", "常用应用"},
+            {ItemKind::App, ActionId::None, L"Visual Studio Code", L"C:\\Users\\admin\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", L"", L"", L"", "常用应用"},
+            {ItemKind::Folder, ActionId::None, L"工作文档", L"桌面文件夹 · C:\\Users\\admin\\Desktop\\工作文档", L"C:\\Users\\admin\\Desktop\\工作文档", L"", L"", "文件夹与文档"},
+            {ItemKind::Action, ActionId::OpenSettings, L"打开 DeskGrid 设置", L"打开 7 分类原生设置中心", L"", L"", L"", "快捷操作"},
+            {ItemKind::Action, ActionId::ToggleTheme, L"切换浅色 / 深色主题", L"同步切换顶栏、Dock 与小组件外观", L"", L"", L"", "快捷操作"},
+        };
+        filteredIndices_ = {0, 1, 2, 3, 4, 5};
+        query_ = previewFolderSplit ? L"工作" : L"Chrome";
+        hasCalc_ = false;
+        activeIdx_ = previewFolderSplit ? 3 : 0;
+        UpdateFolderChildrenForActive();
+    }
 
     const float panelW = kPanelWidthDip;
-    const float panelH = kSearchHeightDip + kBodyMaxHeightDip + kFooterHeightDip;
+    const float panelH = previewEmptyBar ? kSearchHeightDip : (kSearchHeightDip + kBodyMaxHeightDip + kFooterHeightDip);
     const int pxW = static_cast<int>(std::ceil(panelW + kPad * 2.0f));
     const int pxH = static_cast<int>(std::ceil(panelH + kPad * 2.0f));
 

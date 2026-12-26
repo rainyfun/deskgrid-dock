@@ -28,6 +28,7 @@ add_library(deskgrid_core STATIC
     src/sys/system_status.cpp
     src/sys/calendar_weather.cpp
     src/sys/desktop_organizer.cpp
+    src/sys/file_index.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
     src/ui/drag_ghost.cpp
