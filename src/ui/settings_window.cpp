@@ -1,0 +1,1062 @@
+#include "ui/settings_window.h"
+
+#include <Psapi.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "app/config_store.h"
+#include "sys/app_launcher.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace dg {
+
+namespace {
+
+inline D2D1_COLOR_F Rgba(int r, int g, int b, float a = 1.0f) {
+    return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
+}
+
+inline bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+void FillGradRect(
+    ID2D1DCRenderTarget* rt,
+    const D2D1_RECT_F& rc,
+    float radius,
+    D2D1_COLOR_F c0,
+    D2D1_COLOR_F c1,
+    bool diagonal = true) {
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, c0}, {1.0f, c1}};
+    ComPtr<ID2D1GradientStopCollection> sc;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &sc)) || !sc) return;
+    ComPtr<ID2D1LinearGradientBrush> gb;
+    const D2D1_POINT_2F p0 = D2D1::Point2F(rc.left, rc.top);
+    const D2D1_POINT_2F p1 = diagonal ? D2D1::Point2F(rc.right, rc.bottom) : D2D1::Point2F(rc.left, rc.bottom);
+    if (SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(p0, p1), sc.Get(), &gb)) && gb) {
+        if (radius > 0.0f) rt->FillRoundedRectangle(D2D1::RoundedRect(rc, radius, radius), gb.Get());
+        else rt->FillRectangle(rc, gb.Get());
+    }
+}
+
+const wchar_t* TabLabel(SettingsTab t) {
+    switch (t) {
+        case SettingsTab::Appearance: return L"外观";
+        case SettingsTab::Dock:       return L"Dock 栏";
+        case SettingsTab::Bars:       return L"顶栏与任务栏";
+        case SettingsTab::System:     return L"系统与启动";
+        case SettingsTab::About:      return L"关于";
+    }
+    return L"设置";
+}
+
+double QueryOwnPrivateMB() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        return static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+    }
+    return 20.0;
+}
+
+} // namespace
+
+SettingsWindow::SettingsWindow(D2DContext& ctx)
+    : ctx_(ctx) {}
+
+SettingsWindow::~SettingsWindow() {
+    Destroy();
+}
+
+LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    SettingsWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<SettingsWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void SettingsWindow::ShowOrFocus(
+    HINSTANCE hInstance,
+    const AppSettings& settings,
+    bool isDark,
+    SettingsCallbacks callbacks) {
+    hInstance_ = hInstance;
+    settings_ = settings;
+    isDark_ = isDark;
+    callbacks_ = std::move(callbacks);
+
+    POINT cur{};
+    GetCursorPos(&cur);
+    HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        mi.rcWork = mi.rcMonitor;
+    }
+
+    const UINT dpi = GetDpiForSystem();
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * scale));
+    const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * scale));
+    const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pxW) / 2;
+    const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - pxH) / 2;
+
+    if (!created_) {
+        if (FAILED(surface_.Create(
+                ctx_, hInstance_,
+                L"DeskGridNativeV2_SettingsWindow",
+                L"DeskGrid 设置",
+                x, y, pxW, pxH,
+                WS_EX_TOPMOST,
+                &SettingsWindow::WndProc,
+                this))) {
+            return;
+        }
+        created_ = true;
+    } else if (!visible_) {
+        surface_.SetBounds(x, y, pxW, pxH);
+    }
+
+    surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    Render(true);
+    surface_.Show(SW_SHOW);
+    SetForegroundWindow(surface_.Handle());
+    SetFocus(surface_.Handle());
+    visible_ = true;
+}
+
+void SettingsWindow::UpdateTheme(bool isDark) {
+    if (isDark_ == isDark) return;
+    isDark_ = isDark;
+    if (visible_ && created_) Render(true);
+}
+
+void SettingsWindow::UpdateSettingsSnapshot(const AppSettings& settings) {
+    settings_ = settings;
+    if (visible_ && created_) Render(true);
+}
+
+void SettingsWindow::Hide() {
+    if (!created_ || !visible_) return;
+    draggingSlider_ = HitKind::None;
+    if (GetCapture() == surface_.Handle()) ReleaseCapture();
+    ShowWindow(surface_.Handle(), SW_HIDE);
+    visible_ = false;
+}
+
+void SettingsWindow::Destroy() {
+    visible_ = false;
+    draggingSlider_ = HitKind::None;
+    ReleaseResources();
+    if (created_) {
+        surface_.Destroy();
+        created_ = false;
+    }
+}
+
+bool SettingsWindow::RenderPreview(
+    HINSTANCE hInstance,
+    const AppSettings& settings,
+    SettingsTab tab,
+    bool isDark,
+    const std::wstring& pngPath) {
+    hInstance_ = hInstance;
+    settings_ = settings;
+    activeTab_ = tab;
+    isDark_ = isDark;
+
+    const UINT dpi = 96;
+    const int pxW = static_cast<int>(kWinW + kPad * 2.0f);
+    const int pxH = static_cast<int>(kWinH + kPad * 2.0f);
+    if (!created_) {
+        if (FAILED(surface_.Create(
+                ctx_, hInstance_,
+                L"DeskGridNativeV2_SettingsPreview",
+                L"DeskGrid 设置预览",
+                -32000, -32000, pxW, pxH,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                &SettingsWindow::WndProc,
+                this))) {
+            return false;
+        }
+        created_ = true;
+    }
+    surface_.SetDpi(static_cast<float>(dpi));
+    Render(false);
+    const bool ok = SUCCEEDED(surface_.SavePng(pngPath));
+    Destroy();
+    return ok;
+}
+
+void SettingsWindow::EnsureResources() {
+    ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+    IDWriteFactory* dw = ctx_.DWriteFactory();
+    if (!rt || !dw) return;
+    if (!brush_) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush_);
+
+    auto mk = [&](ComPtr<IDWriteTextFormat>& out, const wchar_t* face, float sz,
+                  DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha, bool ellipsis = false) {
+        if (out) return;
+        dw->CreateTextFormat(face, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                             DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+        if (out) {
+            out->SetTextAlignment(ha);
+            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (ellipsis) {
+                DWRITE_TRIMMING trim{};
+                trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                ComPtr<IDWriteInlineObject> ell;
+                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(out.Get(), &ell)) && ell) {
+                    out->SetTrimming(&trim, ell.Get());
+                }
+            }
+        }
+    };
+
+    mk(fontBrand_, L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontBrandSub_, L"Segoe UI", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontNav_, L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontNavBold_, L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontHeading_, L"Segoe UI", 16.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontSection_, L"Segoe UI", 11.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontRowTitle_, L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontRowSub_, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    mk(fontCenter_, L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    mk(fontCenterBold_, L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    mk(fontValueRight_, L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    mk(fontBadge_, L"Segoe UI", 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    mk(fontMono_, L"Consolas", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    mk(fontHeroTitle_, L"Segoe UI", 16.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    mk(fontClose_, L"Segoe UI", 15.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void SettingsWindow::ReleaseResources() {
+    brush_.Reset();
+    fontBrand_.Reset();
+    fontBrandSub_.Reset();
+    fontNav_.Reset();
+    fontNavBold_.Reset();
+    fontHeading_.Reset();
+    fontSection_.Reset();
+    fontRowTitle_.Reset();
+    fontRowSub_.Reset();
+    fontCenter_.Reset();
+    fontCenterBold_.Reset();
+    fontValueRight_.Reset();
+    fontBadge_.Reset();
+    fontMono_.Reset();
+    fontHeroTitle_.Reset();
+    fontClose_.Reset();
+}
+
+void SettingsWindow::EmitSettingsApplied() {
+    if (callbacks_.onSettingsApplied) {
+        callbacks_.onSettingsApplied(settings_);
+    }
+}
+
+void SettingsWindow::ApplySliderAtX(HitKind slider, float dipX) {
+    const D2D1_RECT_F* tr = nullptr;
+    if (slider == HitKind::SliderIconSize) tr = &sliderTrackIcon_;
+    else if (slider == HitKind::SliderMagnify) tr = &sliderTrackMag_;
+    else if (slider == HitKind::SliderBottomOffset) tr = &sliderTrackOffset_;
+    if (!tr || tr->right <= tr->left) return;
+
+    const float t = std::clamp((dipX - tr->left) / (tr->right - tr->left), 0.0f, 1.0f);
+    if (slider == HitKind::SliderIconSize) {
+        const int v = static_cast<int>(std::round(36.0f + t * 36.0f));
+        if (v != settings_.iconSize) {
+            settings_.iconSize = v;
+            EmitSettingsApplied();
+            Render(true);
+        }
+    } else if (slider == HitKind::SliderMagnify) {
+        const double raw = 1.0 + static_cast<double>(t) * 1.2;
+        const double snapped = std::round(raw * 20.0) / 20.0;
+        if (std::abs(snapped - settings_.magnifyScale) > 0.001) {
+            settings_.magnifyScale = snapped;
+            EmitSettingsApplied();
+            Render(true);
+        }
+    } else if (slider == HitKind::SliderBottomOffset) {
+        const int v = static_cast<int>(std::round(4.0f + t * 76.0f));
+        if (v != settings_.dockBottomOffset) {
+            settings_.dockBottomOffset = v;
+            EmitSettingsApplied();
+            Render(true);
+        }
+    }
+}
+
+LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                Hide();
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            Hide();
+            return 0;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (draggingSlider_ != HitKind::None) {
+                ApplySliderAtX(draggingSlider_, dx);
+                return 0;
+            }
+            HitKind hk = HitKind::None;
+            int hi = -1;
+            for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+                if (PtInRectF(it->rect, dx, dy)) {
+                    hk = it->kind;
+                    hi = it->index;
+                    break;
+                }
+            }
+            if (hk != hoverKind_ || hi != hoverIndex_) {
+                hoverKind_ = hk;
+                hoverIndex_ = hi;
+                Render(true);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+                if (!PtInRectF(it->rect, dx, dy)) continue;
+                switch (it->kind) {
+                    case HitKind::Close:
+                        Hide();
+                        return 0;
+                    case HitKind::DragArea:
+                        ReleaseCapture();
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                        return 0;
+                    case HitKind::Tab: {
+                        const auto nextTab = static_cast<SettingsTab>(it->index);
+                        if (nextTab != activeTab_) {
+                            activeTab_ = nextTab;
+                            Render(true);
+                        }
+                        return 0;
+                    }
+                    case HitKind::ThemeCard: {
+                        const char* modes[3] = {"system", "light", "dark"};
+                        if (it->index >= 0 && it->index < 3) {
+                            settings_.theme = modes[it->index];
+                            if (it->index == 1) isDark_ = false;
+                            else if (it->index == 2) isDark_ = true;
+                            EmitSettingsApplied();
+                            Render(true);
+                        }
+                        return 0;
+                    }
+                    case HitKind::ScaleSeg: {
+                        const char* scales[4] = {"auto", "100", "125", "150"};
+                        if (it->index >= 0 && it->index < 4) {
+                            settings_.uiScale = scales[it->index];
+                            EmitSettingsApplied();
+                            Render(true);
+                        }
+                        return 0;
+                    }
+                    case HitKind::SwitchTopMenuBar:
+                        settings_.topMenuBar = !settings_.topMenuBar;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::SwitchHideTaskbar:
+                        settings_.hideTaskbar = !settings_.hideTaskbar;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::SwitchLaunchAtLogin:
+                        settings_.launchAtLogin = !settings_.launchAtLogin;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::SliderIconSize:
+                    case HitKind::SliderMagnify:
+                    case HitKind::SliderBottomOffset:
+                        draggingSlider_ = it->kind;
+                        SetCapture(hwnd);
+                        ApplySliderAtX(draggingSlider_, dx);
+                        return 0;
+                    case HitKind::BtnOpenConfigDir:
+                        if (callbacks_.onOpenConfigDir) callbacks_.onOpenConfigDir();
+                        return 0;
+                    case HitKind::BtnReloadConfig:
+                        if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
+                        return 0;
+                    default:
+                        break;
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (draggingSlider_ != HitKind::None) {
+                draggingSlider_ = HitKind::None;
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            draggingSlider_ = HitKind::None;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void SettingsWindow::DrawInsetCard(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc) {
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, kCardRadius, kCardRadius);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.06f) : Rgba(255, 255, 255, 0.78f));
+    rt->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.07f));
+    rt->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+}
+
+void SettingsWindow::DrawSwitch(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, bool on) {
+    const float h = rc.bottom - rc.top;
+    const float r = h * 0.5f;
+    brush_->SetColor(on ? Rgba(0, 122, 255, 1.0f) : Rgba(100, 116, 139, isDark_ ? 0.36f : 0.28f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rc, r, r), brush_.Get());
+    const float knobR = r - 2.0f;
+    const float kx = on ? (rc.right - 2.0f - knobR) : (rc.left + 2.0f + knobR);
+    const float ky = (rc.top + rc.bottom) * 0.5f;
+    brush_->SetColor(Rgba(0, 0, 0, 0.16f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky + 1.0f), knobR, knobR), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), knobR, knobR), brush_.Get());
+}
+
+void SettingsWindow::DrawSlider(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& tr, float ratio) {
+    const float t = std::clamp(ratio, 0.0f, 1.0f);
+    const float cy = (tr.top + tr.bottom) * 0.5f;
+    const float trackH = 4.0f;
+    const D2D1_RECT_F bg = D2D1::RectF(tr.left, cy - trackH * 0.5f, tr.right, cy + trackH * 0.5f);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.12f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(bg, 2.0f, 2.0f), brush_.Get());
+
+    const float kx = tr.left + (tr.right - tr.left) * t;
+    const D2D1_RECT_F fill = D2D1::RectF(tr.left, cy - trackH * 0.5f, kx, cy + trackH * 0.5f);
+    brush_->SetColor(Rgba(0, 122, 255, 1.0f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(fill, 2.0f, 2.0f), brush_.Get());
+
+    brush_->SetColor(Rgba(0, 0, 0, 0.20f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy + 1.0f), 8.2f, 8.2f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(Rgba(0, 122, 255, 0.25f));
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 8.0f, 8.0f), brush_.Get(), 0.9f);
+}
+
+void SettingsWindow::DrawTabIcon(ID2D1DCRenderTarget* rt, SettingsTab tab, const D2D1_RECT_F& rc) {
+    D2D1_COLOR_F c0 = Rgba(0, 122, 255), c1 = Rgba(88, 86, 214);
+    switch (tab) {
+        case SettingsTab::Appearance: c0 = Rgba(168, 85, 247); c1 = Rgba(236, 72, 153); break;
+        case SettingsTab::Dock:       c0 = Rgba(14, 165, 233); c1 = Rgba(37, 99, 235);  break;
+        case SettingsTab::Bars:       c0 = Rgba(16, 185, 129); c1 = Rgba(5, 150, 105);  break;
+        case SettingsTab::System:     c0 = Rgba(245, 158, 11); c1 = Rgba(234, 88, 12);  break;
+        case SettingsTab::About:      c0 = Rgba(100, 116, 139); c1 = Rgba(51, 65, 85);  break;
+    }
+    FillGradRect(rt, rc, 6.0f, c0, c1, true);
+    const float cx = (rc.left + rc.right) * 0.5f;
+    const float cy = (rc.top + rc.bottom) * 0.5f;
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+    switch (tab) {
+        case SettingsTab::Appearance:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.6f, 3.6f), brush_.Get(), 1.4f);
+            for (int i = 0; i < 8; ++i) {
+                const float a = static_cast<float>(i) * 0.785398f;
+                rt->DrawLine(D2D1::Point2F(cx + std::cos(a) * 5.2f, cy + std::sin(a) * 5.2f),
+                             D2D1::Point2F(cx + std::cos(a) * 6.8f, cy + std::sin(a) * 6.8f), brush_.Get(), 1.2f);
+            }
+            break;
+        case SettingsTab::Dock:
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 4.5f, cx + 6.0f, cy + 4.5f), 2.0f, 2.0f), brush_.Get(), 1.4f);
+            rt->DrawLine(D2D1::Point2F(cx - 3.6f, cy + 2.0f), D2D1::Point2F(cx - 2.0f, cy + 2.0f), brush_.Get(), 1.5f);
+            rt->DrawLine(D2D1::Point2F(cx - 0.8f, cy + 2.0f), D2D1::Point2F(cx + 0.8f, cy + 2.0f), brush_.Get(), 1.5f);
+            rt->DrawLine(D2D1::Point2F(cx + 2.0f, cy + 2.0f), D2D1::Point2F(cx + 3.6f, cy + 2.0f), brush_.Get(), 1.5f);
+            break;
+        case SettingsTab::Bars:
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.2f, cx + 6.0f, cy + 5.2f), 2.0f, 2.0f), brush_.Get(), 1.4f);
+            rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy - 2.0f), D2D1::Point2F(cx + 5.5f, cy - 2.0f), brush_.Get(), 1.2f);
+            rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy + 2.6f), D2D1::Point2F(cx + 5.5f, cy + 2.6f), brush_.Get(), 1.2f);
+            break;
+        case SettingsTab::System:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 4.6f, 4.6f), brush_.Get(), 1.5f);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.8f, 1.8f), brush_.Get());
+            break;
+        case SettingsTab::About:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.6f, 5.6f), brush_.Get(), 1.4f);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 2.6f), 0.9f, 0.9f), brush_.Get());
+            rt->DrawLine(D2D1::Point2F(cx, cy - 0.5f), D2D1::Point2F(cx, cy + 3.4f), brush_.Get(), 1.5f);
+            break;
+    }
+}
+
+void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+    const D2D1_COLOR_F blue = isDark_ ? Rgba(96, 165, 250, 1.0f) : Rgba(0, 102, 220, 1.0f);
+
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"主题外观", 4, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const float gap = 10.0f;
+    const float cw = (body.right - body.left - gap * 2.0f) / 3.0f;
+    const float cy = body.top + 24.0f;
+    const float ch = 98.0f;
+    const wchar_t* labels[3] = {L"跟随系统", L"浅色模式", L"深色模式"};
+    const char* keys[3] = {"system", "light", "dark"};
+
+    for (int i = 0; i < 3; ++i) {
+        const D2D1_RECT_F card = D2D1::RectF(body.left + i * (cw + gap), cy, body.left + i * (cw + gap) + cw, cy + ch);
+        const bool sel = (settings_.theme == keys[i]);
+        brush_->SetColor(sel
+            ? Rgba(0, 122, 255, isDark_ ? 0.18f : 0.10f)
+            : (isDark_ ? Rgba(255, 255, 255, 0.05f) : Rgba(255, 255, 255, 0.65f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, kCardRadius, kCardRadius), brush_.Get());
+        brush_->SetColor(sel ? Rgba(0, 122, 255, 0.92f) : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, kCardRadius, kCardRadius), brush_.Get(), sel ? 2.0f : 1.0f);
+
+        const D2D1_RECT_F thumb = D2D1::RectF(card.left + 8.0f, card.top + 8.0f, card.right - 8.0f, card.top + 66.0f);
+        if (i == 0) {
+            const float mid = (thumb.left + thumb.right) * 0.5f;
+            FillGradRect(rt, D2D1::RectF(thumb.left, thumb.top, mid, thumb.bottom), 6.0f, Rgba(248, 250, 252), Rgba(219, 234, 254), true);
+            FillGradRect(rt, D2D1::RectF(mid - 2.0f, thumb.top, thumb.right, thumb.bottom), 6.0f, Rgba(15, 23, 42), Rgba(30, 41, 59), true);
+        } else if (i == 1) {
+            FillGradRect(rt, thumb, 8.0f, Rgba(248, 250, 252), Rgba(219, 234, 254), true);
+        } else {
+            FillGradRect(rt, thumb, 8.0f, Rgba(15, 23, 42), Rgba(30, 41, 59), true);
+        }
+        const D2D1_RECT_F miniBar = D2D1::RectF(thumb.left + 22.0f, thumb.bottom - 16.0f, thumb.right - 22.0f, thumb.bottom - 6.0f);
+        brush_->SetColor(i == 2 ? Rgba(71, 85, 105, 0.85f) : Rgba(255, 255, 255, 0.88f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(miniBar, 4.0f, 4.0f), brush_.Get());
+
+        brush_->SetColor(sel ? blue : fg);
+        rt->DrawTextW(labels[i], static_cast<UINT32>(wcslen(labels[i])), fontCenterBold_.Get(),
+                      D2D1::RectF(card.left, card.top + 68.0f, card.right, card.bottom - 4.0f), brush_.Get());
+        hits_.push_back({HitKind::ThemeCard, card, i});
+    }
+
+    const float s2y = cy + ch + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"显示与缩放", 5, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    DrawInsetCard(rt, card2);
+
+    // Row 1: UI Scale segmented control
+    const D2D1_RECT_F r1 = D2D1::RectF(card2.left, card2.top, card2.right, card2.top + 62.0f);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"界面缩放比例", 6, fontRowTitle_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 11.0f, r1.left + 210.0f, r1.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* scaleSub = L"适配高分屏显示器，建议保持自动";
+    rt->DrawTextW(scaleSub, static_cast<UINT32>(wcslen(scaleSub)), fontRowSub_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 31.0f, r1.left + 230.0f, r1.top + 51.0f), brush_.Get());
+
+    const D2D1_RECT_F segBg = D2D1::RectF(r1.right - 224.0f, r1.top + 16.0f, r1.right - 14.0f, r1.top + 46.0f);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.07f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(segBg, 8.0f, 8.0f), brush_.Get());
+    const wchar_t* sLabels[4] = {L"自动", L"100%", L"125%", L"150%"};
+    const char* sKeys[4] = {"auto", "100", "125", "150"};
+    const float sw = (segBg.right - segBg.left - 6.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        const D2D1_RECT_F btn = D2D1::RectF(segBg.left + 3.0f + i * sw, segBg.top + 3.0f, segBg.left + 3.0f + (i + 1) * sw, segBg.bottom - 3.0f);
+        const bool active = (settings_.uiScale == sKeys[i]);
+        if (active) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.18f) : D2D1::ColorF(1, 1, 1, 1));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 6.0f, 6.0f), brush_.Get());
+        }
+        brush_->SetColor(active ? fg : muted);
+        rt->DrawTextW(sLabels[i], static_cast<UINT32>(wcslen(sLabels[i])), fontCenterBold_.Get(), btn, brush_.Get());
+        hits_.push_back({HitKind::ScaleSeg, btn, i});
+    }
+
+    // Divider
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, r1.bottom + 0.5f), D2D1::Point2F(card2.right - 14.0f, r1.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    // Row 2: Refresh rate readout
+    const D2D1_RECT_F r2 = D2D1::RectF(card2.left, r1.bottom, card2.right, card2.bottom);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"刷新率策略", 5, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* rrSub = L"自动跟随当前屏幕（最高 200Hz 丝滑同步）";
+    rt->DrawTextW(rrSub, static_cast<UINT32>(wcslen(rrSub)), fontRowSub_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 31.0f, r2.right - 90.0f, r2.top + 51.0f), brush_.Get());
+    const double hz = callbacks_.getDisplayHz ? callbacks_.getDisplayHz() : 60.0;
+    wchar_t hzBuf[32]{};
+    swprintf_s(hzBuf, L"%.0f Hz", hz);
+    brush_->SetColor(blue);
+    rt->DrawTextW(hzBuf, static_cast<UINT32>(wcslen(hzBuf)), fontValueRight_.Get(),
+                  D2D1::RectF(r2.right - 96.0f, r2.top, r2.right - 16.0f, r2.bottom), brush_.Get());
+}
+
+void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+    const D2D1_COLOR_F blue = isDark_ ? Rgba(96, 165, 250, 1.0f) : Rgba(0, 102, 220, 1.0f);
+
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"尺寸与动效", 5, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F card = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 192.0f);
+    DrawInsetCard(rt, card);
+
+    struct SliderSpec {
+        const wchar_t* title;
+        const wchar_t* sub;
+        float ratio;
+        std::wstring valStr;
+        HitKind kind;
+        D2D1_RECT_F* trackOut;
+    };
+    wchar_t b1[32]{}, b2[32]{}, b3[32]{};
+    swprintf_s(b1, L"%d px", settings_.iconSize);
+    swprintf_s(b2, L"%.2f×", settings_.magnifyScale);
+    swprintf_s(b3, L"%d px", settings_.dockBottomOffset);
+
+    SliderSpec specs[3] = {
+        {L"图标默认大小", L"静止状态下 Dock 图标的逻辑尺寸",
+         std::clamp((settings_.iconSize - 36.0f) / 36.0f, 0.0f, 1.0f), b1, HitKind::SliderIconSize, &sliderTrackIcon_},
+        {L"悬停与拖拽放大倍率", L"鼠标正上方图标及拖拽排序时的最大倍率",
+         std::clamp(static_cast<float>((settings_.magnifyScale - 1.0) / 1.2), 0.0f, 1.0f), b2, HitKind::SliderMagnify, &sliderTrackMag_},
+        {L"距屏幕底部高度偏移", L"微调 Dock 栏悬浮距离，避免贴底",
+         std::clamp((settings_.dockBottomOffset - 4.0f) / 76.0f, 0.0f, 1.0f), b3, HitKind::SliderBottomOffset, &sliderTrackOffset_},
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        const float y0 = card.top + i * 64.0f;
+        const D2D1_RECT_F rr = D2D1::RectF(card.left, y0, card.right, y0 + 64.0f);
+        if (i > 0) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawLine(D2D1::Point2F(card.left + 14.0f, y0 + 0.5f), D2D1::Point2F(card.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(fg);
+        rt->DrawTextW(specs[i].title, static_cast<UINT32>(wcslen(specs[i].title)), fontRowTitle_.Get(),
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 12.0f, rr.left + 250.0f, rr.top + 32.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(specs[i].sub, static_cast<UINT32>(wcslen(specs[i].sub)), fontRowSub_.Get(),
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 33.0f, rr.right - 220.0f, rr.top + 53.0f), brush_.Get());
+
+        const D2D1_RECT_F tr = D2D1::RectF(rr.right - 208.0f, rr.top + 18.0f, rr.right - 72.0f, rr.top + 46.0f);
+        *specs[i].trackOut = tr;
+        DrawSlider(rt, tr, specs[i].ratio);
+        hits_.push_back({specs[i].kind, D2D1::RectF(tr.left - 8.0f, tr.top - 4.0f, tr.right + 8.0f, tr.bottom + 4.0f), i});
+
+        brush_->SetColor(blue);
+        rt->DrawTextW(specs[i].valStr.c_str(), static_cast<UINT32>(specs[i].valStr.size()), fontValueRight_.Get(),
+                      D2D1::RectF(rr.right - 68.0f, rr.top, rr.right - 14.0f, rr.bottom), brush_.Get());
+    }
+
+    // Live Mini-Dock Preview
+    const float py = card.bottom + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"实时预览", 4, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, py, body.right, py + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F stage = D2D1::RectF(body.left, py + 24.0f, body.right, body.bottom);
+    FillGradRect(rt, stage, kCardRadius,
+                 isDark_ ? Rgba(15, 23, 42) : Rgba(219, 234, 254),
+                 isDark_ ? Rgba(30, 41, 59) : Rgba(224, 231, 255), true);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(stage, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
+
+    const D2D1_RECT_F tag = D2D1::RectF(stage.left + 10.0f, stage.top + 8.0f, stage.left + 148.0f, stage.top + 28.0f);
+    brush_->SetColor(isDark_ ? Rgba(15, 23, 42, 0.56f) : Rgba(255, 255, 255, 0.70f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(tag, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(isDark_ ? Rgba(203, 213, 225) : Rgba(51, 65, 85));
+    rt->DrawTextW(L"拖动上方滑块即时生效", 10, fontBadge_.Get(), tag, brush_.Get());
+
+    const float base = std::clamp(static_cast<float>(settings_.iconSize) * 0.56f, 20.0f, 40.0f);
+    const float midSz = std::clamp(base * static_cast<float>(0.72 + 0.28 * settings_.magnifyScale), base, 56.0f);
+    const float dockBottom = stage.bottom - (6.0f + static_cast<float>(settings_.dockBottomOffset) * 0.35f);
+    const float gap = 6.0f;
+    const float divGap = 10.0f;
+    const float shelfW = base * 4.0f + midSz + gap * 4.0f + divGap + 20.0f;
+    const float shelfH = base + 14.0f;
+    const float shelfL = (stage.left + stage.right - shelfW) * 0.5f;
+    const D2D1_RECT_F shelfRc = D2D1::RectF(shelfL, dockBottom - shelfH, shelfL + shelfW, dockBottom);
+
+    brush_->SetColor(isDark_ ? Rgba(30, 41, 59, 0.80f) : Rgba(255, 255, 255, 0.78f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(shelfRc, 14.0f, 14.0f), brush_.Get());
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.18f) : Rgba(255, 255, 255, 0.92f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(shelfRc, 14.0f, 14.0f), brush_.Get(), 1.0f);
+
+    const D2D1_COLOR_F icC0[5] = {Rgba(56, 189, 248), Rgba(52, 211, 153), Rgba(251, 191, 36), Rgba(244, 114, 182), Rgba(203, 213, 225)};
+    const D2D1_COLOR_F icC1[5] = {Rgba(2, 132, 199),  Rgba(5, 150, 105),  Rgba(234, 88, 12),  Rgba(219, 39, 119),  Rgba(100, 116, 139)};
+    float ix = shelfL + 10.0f;
+    const float icBottom = shelfRc.bottom - 7.0f;
+    for (int i = 0; i < 5; ++i) {
+        if (i == 4) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.18f));
+            rt->DrawLine(D2D1::Point2F(ix + 2.0f, shelfRc.top + 8.0f), D2D1::Point2F(ix + 2.0f, shelfRc.bottom - 8.0f), brush_.Get(), 1.0f);
+            ix += divGap;
+        }
+        const float sz = (i == 2) ? midSz : base;
+        FillGradRect(rt, D2D1::RectF(ix, icBottom - sz, ix + sz, icBottom), sz * 0.24f, icC0[i], icC1[i], true);
+        ix += sz + gap;
+    }
+}
+
+void SettingsWindow::DrawTabBars(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"顶部状态栏与原生任务栏", 11, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 186.0f);
+    DrawInsetCard(rt, c1);
+
+    auto drawRow = [&](const D2D1_RECT_F& rr, bool sep, const wchar_t* title, const wchar_t* sub,
+                       bool hasSwitch, bool onVal, HitKind swKind, const wchar_t* statusBadge) {
+        if (sep) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawLine(D2D1::Point2F(rr.left + 14.0f, rr.top + 0.5f), D2D1::Point2F(rr.right - 14.0f, rr.top + 0.5f), brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(fg);
+        rt->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fontRowTitle_.Get(),
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 11.0f, rr.right - 90.0f, rr.top + 31.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontRowSub_.Get(),
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 32.0f, rr.right - 90.0f, rr.top + 52.0f), brush_.Get());
+        if (hasSwitch) {
+            const float cy = (rr.top + rr.bottom) * 0.5f;
+            const D2D1_RECT_F swRc = D2D1::RectF(rr.right - 52.0f, cy - 11.0f, rr.right - 14.0f, cy + 11.0f);
+            DrawSwitch(rt, swRc, onVal);
+            hits_.push_back({swKind, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
+        } else if (statusBadge) {
+            const float cy = (rr.top + rr.bottom) * 0.5f;
+            const D2D1_RECT_F bRc = D2D1::RectF(rr.right - 66.0f, cy - 10.0f, rr.right - 14.0f, cy + 10.0f);
+            brush_->SetColor(Rgba(16, 185, 129, isDark_ ? 0.22f : 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(bRc, 10.0f, 10.0f), brush_.Get());
+            brush_->SetColor(isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87));
+            rt->DrawTextW(statusBadge, static_cast<UINT32>(wcslen(statusBadge)), fontBadge_.Get(), bRc, brush_.Get());
+        }
+    };
+
+    drawRow(D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 62.0f), false,
+            L"显示顶部状态栏", L"统一毛玻璃顶栏，含天气、日历、Wi-Fi、音量与托盘",
+            true, settings_.topMenuBar, HitKind::SwitchTopMenuBar, nullptr);
+    drawRow(D2D1::RectF(c1.left, c1.top + 62.0f, c1.right, c1.top + 124.0f), true,
+            L"运行时隐藏原生任务栏", L"仅在软件运行期间隐藏，退出软件自动完整恢复",
+            true, settings_.hideTaskbar, HitKind::SwitchHideTaskbar, nullptr);
+    drawRow(D2D1::RectF(c1.left, c1.top + 124.0f, c1.right, c1.bottom), true,
+            L"最大化 / 全屏自动隐藏", L"优先按当前前台主窗口判定，切换时弹性弹出",
+            false, false, HitKind::None, L"已启用");
+
+    const float s2y = c1.bottom + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"窗口防重叠策略", 7, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    DrawInsetCard(rt, c2);
+    drawRow(D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 62.0f), false,
+            L"普通窗口自动避让 Dock", L"底部越过 Dock 时自动上移或收高，防止输入框被挡",
+            false, false, HitKind::None, L"已启用");
+    drawRow(D2D1::RectF(c2.left, c2.top + 62.0f, c2.right, c2.bottom), true,
+            L"禁止文件落入 Dock 区域", L"拖入回收站正常吸入；拖至 Dock 其他位置直接禁止",
+            false, false, HitKind::None, L"已启用");
+}
+
+void SettingsWindow::DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"启动与行为", 5, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c1 = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 124.0f);
+    DrawInsetCard(rt, c1);
+
+    // Row 1: Launch at login
+    const D2D1_RECT_F r1 = D2D1::RectF(c1.left, c1.top, c1.right, c1.top + 62.0f);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"开机自动启动", 6, fontRowTitle_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 11.0f, r1.right - 80.0f, r1.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* loginSub = L"仅保留唯一一条纯净注册表启动项，无重复项";
+    rt->DrawTextW(loginSub, static_cast<UINT32>(wcslen(loginSub)), fontRowSub_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 32.0f, r1.right - 80.0f, r1.top + 52.0f), brush_.Get());
+    const float swY = (r1.top + r1.bottom) * 0.5f;
+    const D2D1_RECT_F swRc = D2D1::RectF(r1.right - 52.0f, swY - 11.0f, r1.right - 14.0f, swY + 11.0f);
+    DrawSwitch(rt, swRc, settings_.launchAtLogin);
+    hits_.push_back({HitKind::SwitchLaunchAtLogin, D2D1::RectF(swRc.left - 8.0f, swRc.top - 8.0f, swRc.right + 8.0f, swRc.bottom + 8.0f), 0});
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(c1.left + 14.0f, r1.bottom + 0.5f), D2D1::Point2F(c1.right - 14.0f, r1.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    // Row 2: Organize folder
+    const D2D1_RECT_F r2 = D2D1::RectF(c1.left, r1.bottom, c1.right, c1.bottom);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"桌面收纳目录", 6, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"快捷方式归档默认存放位置", 12, fontRowSub_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 32.0f, r2.left + 210.0f, r2.top + 52.0f), brush_.Get());
+    const D2D1_RECT_F pathRc = D2D1::RectF(r2.right - 208.0f, r2.top + 18.0f, r2.right - 14.0f, r2.top + 44.0f);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.05f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(pathRc, 6.0f, 6.0f), brush_.Get());
+    brush_->SetColor(isDark_ ? Rgba(203, 213, 225) : Rgba(71, 85, 105));
+    const std::wstring dirLabel = settings_.organizeStorageDir.empty()
+        ? L"Documents\\DeskGrid收纳"
+        : AppLauncher::Utf8ToWide(settings_.organizeStorageDir);
+    rt->DrawTextW(dirLabel.c_str(), static_cast<UINT32>(dirLabel.size()), fontMono_.Get(), pathRc, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+    // Config maintenance
+    const float s2y = c1.bottom + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"配置维护", 4, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
+
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    DrawInsetCard(rt, c2);
+
+    auto drawBtn = [&](const D2D1_RECT_F& btn, const wchar_t* label, HitKind hk) {
+        const bool hov = (hoverKind_ == hk);
+        brush_->SetColor(hov ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f) : (isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.92f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(hov ? Rgba(0, 122, 255, 0.85f) : (isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.12f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(btn, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(hov ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+        rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), fontCenterBold_.Get(), btn, brush_.Get());
+        hits_.push_back({hk, btn, 0});
+    };
+
+    const D2D1_RECT_F m1 = D2D1::RectF(c2.left, c2.top, c2.right, c2.top + 62.0f);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"本地配置文件", 6, fontRowTitle_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 11.0f, m1.right - 110.0f, m1.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* cfgPathSub = L"%APPDATA%\\deskgrid-dock-native\\deskgrid-data.json";
+    rt->DrawTextW(cfgPathSub, static_cast<UINT32>(wcslen(cfgPathSub)), fontRowSub_.Get(), D2D1::RectF(m1.left + 14.0f, m1.top + 32.0f, m1.right - 110.0f, m1.top + 52.0f), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    drawBtn(D2D1::RectF(m1.right - 96.0f, m1.top + 16.0f, m1.right - 14.0f, m1.top + 46.0f), L"打开目录", HitKind::BtnOpenConfigDir);
+
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, m1.bottom + 0.5f), D2D1::Point2F(c2.right - 14.0f, m1.bottom + 0.5f), brush_.Get(), 1.0f);
+
+    const D2D1_RECT_F m2 = D2D1::RectF(c2.left, m1.bottom, c2.right, c2.bottom);
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"重新加载配置", 6, fontRowTitle_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 11.0f, m2.right - 110.0f, m2.top + 31.0f), brush_.Get());
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"立即从磁盘同步最新图标与参数设置", 16, fontRowSub_.Get(), D2D1::RectF(m2.left + 14.0f, m2.top + 32.0f, m2.right - 110.0f, m2.top + 52.0f), brush_.Get());
+    drawBtn(D2D1::RectF(m2.right - 96.0f, m2.top + 16.0f, m2.right - 14.0f, m2.top + 46.0f), L"重新加载", HitKind::BtnReloadConfig);
+}
+
+void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+
+    const D2D1_RECT_F hero = D2D1::RectF(body.left, body.top + 4.0f, body.right, body.top + 106.0f);
+    FillGradRect(rt, hero, kCardRadius, Rgba(0, 122, 255, isDark_ ? 0.22f : 0.12f), Rgba(88, 86, 214, isDark_ ? 0.20f : 0.10f), true);
+    brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.30f : 0.18f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(hero, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
+
+    const D2D1_RECT_F hIc = D2D1::RectF(hero.left + 16.0f, hero.top + 24.0f, hero.left + 68.0f, hero.top + 76.0f);
+    FillGradRect(rt, hIc, 14.0f, Rgba(0, 122, 255), Rgba(88, 86, 214), true);
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 13.0f, hIc.top + 16.0f, hIc.right - 13.0f, hIc.bottom - 16.0f), 4.0f, 4.0f), brush_.Get(), 2.0f);
+    rt->DrawLine(D2D1::Point2F(hIc.left + 19.0f, hIc.bottom - 22.0f), D2D1::Point2F(hIc.right - 19.0f, hIc.bottom - 22.0f), brush_.Get(), 2.0f);
+
+    brush_->SetColor(fg);
+    rt->DrawTextW(L"DeskGrid Dock Native", 20, fontHeroTitle_.Get(), D2D1::RectF(hero.left + 84.0f, hero.top + 18.0f, hero.right - 16.0f, hero.top + 42.0f), brush_.Get());
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"版本 v2.0.0-alpha · 纯原生 Win32 + Direct2D", 39, fontRowSub_.Get(), D2D1::RectF(hero.left + 84.0f, hero.top + 42.0f, hero.right - 16.0f, hero.top + 60.0f), brush_.Get());
+
+    const wchar_t* pills[3] = {L"C++20 零 Electron", L"~20 MB 内存", L"200Hz 高刷同步"};
+    const float pw[3] = {112.0f, 84.0f, 96.0f};
+    float px = hero.left + 84.0f;
+    for (int i = 0; i < 3; ++i) {
+        const D2D1_RECT_F pRc = D2D1::RectF(px, hero.top + 66.0f, px + pw[i], hero.top + 88.0f);
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(255, 255, 255, 0.78f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pRc, 11.0f, 11.0f), brush_.Get());
+        brush_->SetColor(isDark_ ? Rgba(226, 232, 240) : Rgba(30, 41, 59));
+        rt->DrawTextW(pills[i], static_cast<UINT32>(wcslen(pills[i])), fontBadge_.Get(), pRc, brush_.Get());
+        px += pw[i] + 6.0f;
+    }
+
+    const float sy = hero.bottom + 18.0f;
+    brush_->SetColor(muted);
+    rt->DrawTextW(L"常用快捷手势", 6, fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, sy, body.right, sy + 18.0f), brush_.Get());
+    const D2D1_RECT_F c2 = D2D1::RectF(body.left, sy + 24.0f, body.right, sy + 24.0f + 162.0f);
+    DrawInsetCard(rt, c2);
+
+    const wchar_t* titles[3] = {L"为已打开应用新开窗口", L"多窗口 / 双开账号切换与备注", L"移入回收站"};
+    const wchar_t* hints[3]  = {L"中键 或 Shift + 左键", L"悬停图标 → 右键行备注", L"拖文件到回收站图标"};
+    for (int i = 0; i < 3; ++i) {
+        const float y0 = c2.top + i * 54.0f;
+        if (i > 0) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawLine(D2D1::Point2F(c2.left + 14.0f, y0 + 0.5f), D2D1::Point2F(c2.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(fg);
+        rt->DrawTextW(titles[i], static_cast<UINT32>(wcslen(titles[i])), fontRowTitle_.Get(),
+                      D2D1::RectF(c2.left + 14.0f, y0, c2.left + 260.0f, y0 + 54.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(hints[i], static_cast<UINT32>(wcslen(hints[i])), fontValueRight_.Get(),
+                      D2D1::RectF(c2.right - 210.0f, y0, c2.right - 14.0f, y0 + 54.0f), brush_.Get());
+    }
+}
+
+void SettingsWindow::Render(bool updateWindow) {
+    if (!surface_.RenderTarget()) return;
+    EnsureResources();
+    ID2D1DCRenderTarget* rt = surface_.BeginDraw();
+    if (!rt) return;
+
+    hits_.clear();
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+    const D2D1_RECT_F win = D2D1::RectF(kPad, kPad - 2.0f, kPad + kWinW, kPad - 2.0f + kWinH);
+
+    // 1. Multi-pass soft ambient shadow
+    struct Sh { float ex; float ey; float oy; float a; };
+    const Sh shs[] = {
+        {14.0f, 12.0f, 9.0f, isDark_ ? 0.14f : 0.045f},
+        {9.0f,  8.0f,  6.5f, isDark_ ? 0.18f : 0.055f},
+        {5.0f,  4.5f,  4.0f, isDark_ ? 0.22f : 0.068f},
+        {2.0f,  2.0f,  2.0f, isDark_ ? 0.26f : 0.075f},
+    };
+    for (const auto& s : shs) {
+        brush_->SetColor(D2D1::ColorF(0.03f, 0.06f, 0.14f, s.a));
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(win.left - s.ex, win.top + s.oy - s.ey * 0.35f,
+                                          win.right + s.ex, win.bottom + s.oy + s.ey * 0.65f),
+                              kWinRadius + s.ex * 0.4f, kWinRadius + s.ey * 0.4f),
+            brush_.Get());
+    }
+
+    // 2. Clip to rounded Sequoia Liquid Glass window
+    ComPtr<ID2D1RoundedRectangleGeometry> winGeo;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(win, kWinRadius, kWinRadius), &winGeo))) {
+        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), winGeo.Get()), nullptr);
+
+        // Right pane backdrop
+        brush_->SetColor(isDark_ ? Rgba(22, 27, 38, kGlassOpacity) : Rgba(246, 248, 252, kGlassOpacity));
+        rt->FillRectangle(win, brush_.Get());
+
+        // Left frosted sidebar
+        const D2D1_RECT_F sb = D2D1::RectF(win.left, win.top, win.left + kSidebarW, win.bottom);
+        brush_->SetColor(isDark_ ? Rgba(12, 16, 24, 0.60f) : Rgba(234, 240, 248, 0.72f));
+        rt->FillRectangle(sb, brush_.Get());
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.07f));
+        rt->DrawLine(D2D1::Point2F(sb.right - 0.5f, win.top), D2D1::Point2F(sb.right - 0.5f, win.bottom), brush_.Get(), 1.0f);
+
+        // Sidebar brand header (draggable!)
+        const D2D1_RECT_F brandDrag = D2D1::RectF(sb.left, sb.top, sb.right, sb.top + 60.0f);
+        hits_.push_back({HitKind::DragArea, brandDrag, 0});
+        const D2D1_RECT_F bIc = D2D1::RectF(sb.left + 16.0f, sb.top + 18.0f, sb.left + 44.0f, sb.top + 46.0f);
+        FillGradRect(rt, bIc, 8.0f, Rgba(0, 122, 255), Rgba(88, 86, 214), true);
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 6.0f, bIc.top + 7.5f, bIc.right - 6.0f, bIc.bottom - 7.5f), 2.8f, 2.8f), brush_.Get(), 1.6f);
+        rt->DrawLine(D2D1::Point2F(bIc.left + 9.5f, bIc.bottom - 11.0f), D2D1::Point2F(bIc.right - 9.5f, bIc.bottom - 11.0f), brush_.Get(), 1.6f);
+
+        const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+        const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.90f) : Rgba(100, 116, 139, 0.90f);
+        brush_->SetColor(fg);
+        rt->DrawTextW(L"DeskGrid 设置", 11, fontBrand_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 17.0f, sb.right - 8.0f, sb.top + 34.0f), brush_.Get());
+        brush_->SetColor(muted);
+        rt->DrawTextW(L"Native v2.0", 11, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
+
+        // Sidebar 5 category tabs
+        const SettingsTab tabs[5] = {SettingsTab::Appearance, SettingsTab::Dock, SettingsTab::Bars, SettingsTab::System, SettingsTab::About};
+        for (int i = 0; i < 5; ++i) {
+            const float ty = sb.top + 66.0f + i * 40.0f;
+            const D2D1_RECT_F itemRc = D2D1::RectF(sb.left + 10.0f, ty, sb.right - 10.0f, ty + 35.0f);
+            const bool active = (tabs[i] == activeTab_);
+            const bool hov = (hoverKind_ == HitKind::Tab && hoverIndex_ == i);
+            if (active) {
+                brush_->SetColor(isDark_ ? Rgba(59, 130, 246, 0.22f) : Rgba(0, 122, 255, 0.13f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(itemRc, 9.0f, 9.0f), brush_.Get());
+            } else if (hov) {
+                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(itemRc, 9.0f, 9.0f), brush_.Get());
+            }
+            const D2D1_RECT_F icRc = D2D1::RectF(itemRc.left + 8.0f, itemRc.top + 6.5f, itemRc.left + 30.0f, itemRc.top + 28.5f);
+            DrawTabIcon(rt, tabs[i], icRc);
+            brush_->SetColor(active ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+            const wchar_t* lbl = TabLabel(tabs[i]);
+            rt->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), active ? fontNavBold_.Get() : fontNav_.Get(),
+                          D2D1::RectF(icRc.right + 9.0f, itemRc.top, itemRc.right - 6.0f, itemRc.bottom), brush_.Get());
+            hits_.push_back({HitKind::Tab, itemRc, i});
+        }
+
+        // Sidebar bottom RAM readout
+        const float footY = win.bottom - 40.0f;
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.07f));
+        rt->DrawLine(D2D1::Point2F(sb.left + 12.0f, footY + 0.5f), D2D1::Point2F(sb.right - 12.0f, footY + 0.5f), brush_.Get(), 1.0f);
+        brush_->SetColor(muted);
+        rt->DrawTextW(L"原生引擎", 4, fontBrandSub_.Get(), D2D1::RectF(sb.left + 16.0f, footY + 8.0f, sb.left + 90.0f, win.bottom - 8.0f), brush_.Get());
+
+        const double mb = callbacks_.getPrivateMemMB ? callbacks_.getPrivateMemMB() : QueryOwnPrivateMB();
+        wchar_t ramBuf[32]{};
+        swprintf_s(ramBuf, L"%.1f MB", mb);
+        const D2D1_RECT_F ramRc = D2D1::RectF(sb.right - 74.0f, footY + 11.0f, sb.right - 14.0f, win.bottom - 11.0f);
+        brush_->SetColor(Rgba(16, 185, 129, isDark_ ? 0.22f : 0.14f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(ramRc, 9.0f, 9.0f), brush_.Get());
+        brush_->SetColor(isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87));
+        rt->DrawTextW(ramBuf, static_cast<UINT32>(wcslen(ramBuf)), fontBadge_.Get(), ramRc, brush_.Get());
+
+        // Right Pane header (draggable!)
+        const D2D1_RECT_F head = D2D1::RectF(sb.right, win.top, win.right, win.top + 52.0f);
+        hits_.push_back({HitKind::DragArea, D2D1::RectF(head.left, head.top, head.right - 50.0f, head.bottom), 0});
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+        rt->DrawLine(D2D1::Point2F(head.left, head.bottom - 0.5f), D2D1::Point2F(head.right, head.bottom - 0.5f), brush_.Get(), 1.0f);
+
+        const wchar_t* heading = TabLabel(activeTab_);
+        brush_->SetColor(fg);
+        rt->DrawTextW(heading, static_cast<UINT32>(wcslen(heading)), fontHeading_.Get(),
+                      D2D1::RectF(head.left + 22.0f, head.top, head.right - 60.0f, head.bottom), brush_.Get());
+
+        const D2D1_RECT_F closeRc = D2D1::RectF(head.right - 40.0f, head.top + 13.0f, head.right - 14.0f, head.top + 39.0f);
+        if (hoverKind_ == HitKind::Close) {
+            brush_->SetColor(Rgba(255, 59, 48, isDark_ ? 0.24f : 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(closeRc, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(Rgba(220, 38, 38));
+        } else {
+            brush_->SetColor(muted);
+        }
+        rt->DrawTextW(L"×", 1, fontClose_.Get(), closeRc, brush_.Get());
+        hits_.push_back({HitKind::Close, closeRc, 0});
+
+        // Right Pane content body (zero scroll!)
+        const D2D1_RECT_F body = D2D1::RectF(sb.right + 22.0f, head.bottom + 14.0f, win.right - 22.0f, win.bottom - 18.0f);
+        switch (activeTab_) {
+            case SettingsTab::Appearance: DrawTabAppearance(rt, body); break;
+            case SettingsTab::Dock:       DrawTabDock(rt, body);       break;
+            case SettingsTab::Bars:       DrawTabBars(rt, body);       break;
+            case SettingsTab::System:     DrawTabSystem(rt, body);     break;
+            case SettingsTab::About:      DrawTabAbout(rt, body);      break;
+        }
+
+        rt->PopLayer();
+    }
+
+    // 3. Outer specular & hairline border
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.88f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(win.left + 0.8f, win.top + 0.8f, win.right - 0.8f, win.bottom - 0.8f), kWinRadius - 0.8f, kWinRadius - 0.8f), brush_.Get(), 1.0f);
+    brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.36f) : Rgba(15, 23, 42, 0.10f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(win, kWinRadius, kWinRadius), brush_.Get(), 0.9f);
+
+    surface_.EndDrawAndPresent(updateWindow);
+}
+
+} // namespace dg

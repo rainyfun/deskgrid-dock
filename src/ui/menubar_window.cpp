@@ -1133,6 +1133,9 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     } else if (hit.id == "cc-desktop") {
         ClosePopup();
         ss.ToggleShowDesktop(GetCurrentProcessId());
+    } else if (hit.id == "cc-settings") {
+        ClosePopup();
+        if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
     } else if (hit.id == "cc-reload") {
         ClosePopup();
         if (callbacks_.onReloadConfig) callbacks_.onReloadConfig();
@@ -2872,17 +2875,22 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         lastSliderRect_ = D2D1::RectF(soundCard.left + 12.0f, soundCard.top + 29.0f, soundCard.right - 12.0f, soundCard.top + 53.0f);
         DrawCapsuleSlider(rt, lastSliderRect_, volume_.volume, volume_.muted);
 
-        // Bottom dual action pills
+        // Bottom triple action pills (设置 | 重载配置 | 退出)
         const float actY = topY + 230.0f;
-        const float halfW = (pr.right - pr.left - pad * 2.0f - 10.0f) * 0.5f;
-        const D2D1_RECT_F reloadBtn = D2D1::RectF(pr.left + pad, actY, pr.left + pad + halfW, actY + 32.0f);
-        const D2D1_RECT_F quitBtn = D2D1::RectF(reloadBtn.right + 10.0f, actY, pr.right - pad, actY + 32.0f);
+        const float btnGap = 8.0f;
+        const float thirdW = (pr.right - pr.left - pad * 2.0f - btnGap * 2.0f) / 3.0f;
+        const D2D1_RECT_F setBtn = D2D1::RectF(pr.left + pad, actY, pr.left + pad + thirdW, actY + 32.0f);
+        const D2D1_RECT_F reloadBtn = D2D1::RectF(setBtn.right + btnGap, actY, setBtn.right + btnGap + thirdW, actY + 32.0f);
+        const D2D1_RECT_F quitBtn = D2D1::RectF(reloadBtn.right + btnGap, actY, pr.right - pad, actY + 32.0f);
+        DrawBentoCard(rt, setBtn, 10.0f, hoveredPopupId_ == "cc-settings");
         DrawBentoCard(rt, reloadBtn, 10.0f, hoveredPopupId_ == "cc-reload");
         DrawBentoCard(rt, quitBtn, 10.0f, hoveredPopupId_ == "cc-quit");
+        popupHits_.push_back({"cc-settings", setBtn, -1});
         popupHits_.push_back({"cc-reload", reloadBtn, -1});
         popupHits_.push_back({"cc-quit", quitBtn, -1});
+        drawText(L"设置", fontSmallCenter_.Get(), setBtn, Rgba(0, 122, 255, 1.0f));
         drawText(L"重载配置", fontSmallCenter_.Get(), reloadBtn, fg);
-        drawText(L"退出 DeskGrid", fontSmallCenter_.Get(), quitBtn, Rgba(255, 59, 48, 0.95f));
+        drawText(L"退出", fontSmallCenter_.Get(), quitBtn, Rgba(255, 59, 48, 0.95f));
         return;
     }
 

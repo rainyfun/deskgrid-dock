@@ -30,6 +30,7 @@ struct MenuBarCallbacks {
     std::function<void(bool isDark)> onThemeChanged;
     std::function<void(bool hideTaskbar)> onHideTaskbarChanged;
     std::function<void()> onReloadConfig;
+    std::function<void()> onOpenSettings;
     std::function<void(POINT anchorPt)> onSelfTrayContextMenu;
     std::function<void()> onQuit;
     std::function<double()> getDisplayHz;

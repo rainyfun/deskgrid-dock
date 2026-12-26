@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -21,6 +22,7 @@
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
 #include "ui/menubar_window.h"
+#include "ui/settings_window.h"
 
 namespace {
 
@@ -185,6 +187,52 @@ int RunRenderMenuBarPreview(
     return saved ? 0 : 5;
 }
 
+void ApplyLaunchAtLogin(bool enable) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        return;
+    }
+    // Always remove stale duplicate entry if present.
+    RegDeleteValueW(hKey, L"DeskGridDock");
+    if (enable) {
+        wchar_t exePath[MAX_PATH * 2]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+        if (len > 0 && len < std::size(exePath)) {
+            const std::wstring quoted = L"\"" + std::wstring(exePath, len) + L"\"";
+            RegSetValueExW(
+                hKey, L"DeskGridDockNative", 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(quoted.c_str()),
+                static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
+        }
+    } else {
+        RegDeleteValueW(hKey, L"DeskGridDockNative");
+    }
+    RegCloseKey(hKey);
+}
+
+int RunRenderSettingsPreview(
+    HINSTANCE hInstance,
+    const std::wstring& outPath,
+    bool forceDark,
+    const std::wstring& tabName) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+
+    dg::AppConfig cfg;
+    dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg);
+
+    dg::SettingsTab tab = dg::SettingsTab::Dock;
+    if (tabName == L"appearance") tab = dg::SettingsTab::Appearance;
+    else if (tabName == L"bars") tab = dg::SettingsTab::Bars;
+    else if (tabName == L"system") tab = dg::SettingsTab::System;
+    else if (tabName == L"about") tab = dg::SettingsTab::About;
+
+    dg::SettingsWindow sw(ctx);
+    const bool ok = sw.RenderPreview(hInstance, cfg.settings, tab, forceDark, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderWifiDialogPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark, bool showError) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
@@ -211,11 +259,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderPreview = false;
     bool renderMenuBarPreview = false;
     bool renderWifiDlgPreview = false;
+    bool renderSettingsPreview = false;
     bool forceDark = false;
     bool showError = false;
     int hoverIndex = 11;
     std::wstring previewPath;
     std::wstring popupName = L"control";
+    std::wstring tabName = L"dock";
 
     if (argv) {
         for (int i = 1; i < argc; ++i) {
@@ -231,6 +281,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             } else if (arg == L"--render-wifi-dialog-preview" && i + 1 < argc) {
                 renderWifiDlgPreview = true;
                 previewPath = argv[++i];
+            } else if (arg == L"--render-settings-preview" && i + 1 < argc) {
+                renderSettingsPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--tab" && i + 1 < argc) {
+                tabName = argv[++i];
             } else if (arg == L"--popup" && i + 1 < argc) {
                 popupName = argv[++i];
             } else if (arg == L"--dark") {
@@ -268,6 +323,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (renderSettingsPreview) {
+        const int rc = RunRenderSettingsPreview(hInstance, previewPath, forceDark, tabName);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
     dg::SingleInstance single;
     if (!single.IsPrimary()) {
         if (comOwned) OleUninitialize();
@@ -299,7 +360,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // 3. Initialize Dock & macOS MenuBar with synchronized theme / reload / quit callbacks.
     dg::DockWindow dock(ctx);
     dg::MenuBarWindow menubar(ctx);
+    dg::SettingsWindow settingsWin(ctx);
 
+    dg::MenuBarCallbacks menuCbs;
     auto reloadAll = [&]() {
         dg::AppConfig next;
         if (dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), next)) {
@@ -308,11 +371,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             dock.ReloadConfig(cfg);
             menubar.SetDarkTheme(dock.IsDarkTheme(), true);
             menubar.RefreshStateAndDraw(true);
+            settingsWin.UpdateTheme(dock.IsDarkTheme());
+            settingsWin.UpdateSettingsSnapshot(cfg.settings);
         }
+    };
+
+    auto openSettings = [&]() {
+        dg::SettingsCallbacks sc;
+        sc.onSettingsApplied = [&](const dg::AppSettings& nextSettings) {
+            const bool prevBar = cfg.settings.topMenuBar;
+            const bool prevLogin = cfg.settings.launchAtLogin;
+            cfg.settings = nextSettings;
+            dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+            dg::TaskbarShield::Instance().SetHidden(cfg.settings.hideTaskbar);
+            if (cfg.settings.launchAtLogin != prevLogin) {
+                ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
+            }
+            dock.ReloadConfig(cfg);
+            menubar.SetDarkTheme(dock.IsDarkTheme(), true);
+            settingsWin.UpdateTheme(dock.IsDarkTheme());
+            if (cfg.settings.topMenuBar != prevBar) {
+                if (cfg.settings.topMenuBar) {
+                    if (!menubar.Handle()) {
+                        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
+                    } else {
+                        menubar.SetVisibleForFullscreen(false);
+                    }
+                } else {
+                    menubar.Destroy();
+                }
+            } else if (menubar.Handle()) {
+                menubar.RefreshStateAndDraw(true);
+            }
+        };
+        sc.onReloadConfig = reloadAll;
+        sc.onOpenConfigDir = []() {
+            const auto dir = dg::ConfigStore::DefaultNativeBackupConfigPath().parent_path();
+            std::filesystem::create_directories(dir);
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", dir.wstring().c_str(), nullptr, SW_SHOWNORMAL);
+        };
+        sc.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
+        sc.getPrivateMemMB = []() {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+            return static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+        };
+        settingsWin.ShowOrFocus(hInstance, cfg.settings, dock.IsDarkTheme(), std::move(sc));
     };
 
     dock.SetThemeChangedCallback([&](bool isDark) {
         menubar.SetDarkTheme(isDark, true);
+        settingsWin.UpdateTheme(isDark);
     });
     dock.SetFullscreenChangedCallback([&](bool hideMenuBar) {
         menubar.SetVisibleForFullscreen(hideMenuBar);
@@ -326,28 +436,30 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 2;
     }
 
-    if (cfg.settings.topMenuBar) {
-        dg::MenuBarCallbacks cbs;
-        cbs.onThemeChanged = [&](bool isDark) {
-            dock.SetDarkTheme(isDark);
-        };
-        cbs.onHideTaskbarChanged = [&](bool hide) {
-            cfg.settings.hideTaskbar = hide;
-            dg::TaskbarShield::Instance().SetHidden(hide);
-        };
-        cbs.onReloadConfig = reloadAll;
-        cbs.onSelfTrayContextMenu = [&](POINT anchorPt) {
-            dock.ShowTrayContextMenu(&anchorPt);
-        };
-        cbs.onQuit = []() {
-            PostQuitMessage(0);
-        };
-        cbs.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
-        cbs.getTargetHz = [&]() { return dock.TargetRefreshHz(); };
-        cbs.getDivisor = [&]() { return dock.EffectiveDivisor(); };
-        cbs.getTaskbarHidden = []() { return dg::TaskbarShield::Instance().IsHidden(); };
+    menuCbs.onThemeChanged = [&](bool isDark) {
+        dock.SetDarkTheme(isDark);
+        settingsWin.UpdateTheme(isDark);
+    };
+    menuCbs.onHideTaskbarChanged = [&](bool hide) {
+        cfg.settings.hideTaskbar = hide;
+        dg::TaskbarShield::Instance().SetHidden(hide);
+        settingsWin.UpdateSettingsSnapshot(cfg.settings);
+    };
+    menuCbs.onReloadConfig = reloadAll;
+    menuCbs.onOpenSettings = openSettings;
+    menuCbs.onSelfTrayContextMenu = [&](POINT anchorPt) {
+        dock.ShowTrayContextMenu(&anchorPt);
+    };
+    menuCbs.onQuit = []() {
+        PostQuitMessage(0);
+    };
+    menuCbs.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
+    menuCbs.getTargetHz = [&]() { return dock.TargetRefreshHz(); };
+    menuCbs.getDivisor = [&]() { return dock.EffectiveDivisor(); };
+    menuCbs.getTaskbarHidden = []() { return dg::TaskbarShield::Instance().IsHidden(); };
 
-        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, cbs);
+    if (cfg.settings.topMenuBar) {
+        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
     }
 
     HANDLE waitTimer = CreateWaitableTimerExW(
@@ -435,7 +547,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CloseHandle(waitTimer);
     }
 
-    // Strict shutdown order: remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    // Strict shutdown order: destroy Settings -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    settingsWin.Destroy();
     menubar.Destroy();
     dg::TaskbarShield::Instance().Restore();
     dock.Destroy();

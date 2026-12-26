@@ -30,6 +30,7 @@ add_library(deskgrid_core STATIC
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
     src/ui/menubar_window.cpp
+    src/ui/settings_window.cpp
 )
 
 target_include_directories(deskgrid_core PUBLIC
