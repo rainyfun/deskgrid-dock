@@ -68,13 +68,6 @@ private:
         OpenOrganizer,
         LockScreen,
         EmptyTrash,
-        SleepSystem,
-        RestartSystem,
-        ShutdownSystem,
-        OpenTaskManager,
-        OpenControlPanel,
-        OpenWinSettings,
-        ToggleMute,
         OpenUrl,
         WebSearch,
     };

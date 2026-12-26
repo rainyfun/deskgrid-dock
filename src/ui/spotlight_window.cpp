@@ -15,7 +15,6 @@
 #include "sys/desktop_organizer.h"
 #include "sys/file_index.h"
 #include "sys/icon_loader.h"
-#include "sys/system_status.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -89,17 +88,6 @@ std::wstring UrlEncodeUtf8W(const std::wstring& text) {
         }
     }
     return out;
-}
-
-void TriggerSystemSleep() {
-    HMODULE hPowr = LoadLibraryW(L"PowrProf.dll");
-    if (!hPowr) return;
-    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
-    auto fn = reinterpret_cast<SetSuspendStateFn>(GetProcAddress(hPowr, "SetSuspendState"));
-    if (fn) {
-        fn(FALSE, FALSE, FALSE);
-    }
-    FreeLibrary(hPowr);
 }
 
 std::wstring ToLowerW(std::wstring s) {
@@ -561,13 +549,6 @@ void SpotlightWindow::RebuildCatalog() {
     addItem({ItemKind::Action, ActionId::OpenOrganizer, L"打开桌面收纳箱", L"浏览与管理已收纳的分组和应用", L"", L"", L"organizer 收纳箱", "快捷操作"});
     addItem({ItemKind::Action, ActionId::LockScreen, L"锁定屏幕", L"立即锁定当前 Windows 会话", L"", L"", L"lock 锁屏 锁定", "快捷操作"});
     addItem({ItemKind::Action, ActionId::EmptyTrash, L"清空回收站", L"弹出确认框后清理回收站", L"", L"", L"trash 回收站 清空", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::SleepSystem, L"睡眠 / 待机", L"让电脑立即进入低功耗睡眠状态", L"", L"", L"sleep suspend 睡眠 待机 休眠", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::RestartSystem, L"重启电脑", L"确认后立即重新启动 Windows", L"", L"", L"restart reboot 重启 重新启动", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::ShutdownSystem, L"关闭电脑 / 关机", L"确认后立即关闭计算机", L"", L"", L"shutdown poweroff 关机 电源", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::OpenTaskManager, L"任务管理器", L"查看进程、CPU 与内存占用", L"", L"", L"taskmgr task manager 任务管理器 进程 cpu 内存", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::OpenControlPanel, L"控制面板", L"打开传统 Windows 控制面板", L"", L"", L"control panel 控制面板", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::OpenWinSettings, L"Windows 系统设置", L"打开系统显示、网络与蓝牙设置", L"", L"", L"win settings ms-settings 系统设置 控制中心", "快捷操作"});
-    addItem({ItemKind::Action, ActionId::ToggleMute, L"静音 / 取消静音", L"一键切换当前系统音频静音状态", L"", L"", L"mute audio volume 静音 声音 音量", "快捷操作"});
 }
 
 void SpotlightWindow::RefreshFiltered() {
@@ -1045,28 +1026,6 @@ void SpotlightWindow::ExecuteActive(bool openLocation) {
             case ActionId::OpenOrganizer: if (callbacks_.onOpenOrganizer) callbacks_.onOpenOrganizer(); break;
             case ActionId::LockScreen:       LockWorkStation(); break;
             case ActionId::EmptyTrash:       if (callbacks_.onEmptyTrash) callbacks_.onEmptyTrash(); break;
-            case ActionId::SleepSystem:      TriggerSystemSleep(); break;
-            case ActionId::RestartSystem:
-                if (MessageBoxW(nullptr, L"确定要立即重启电脑吗？", L"DeskGrid Spotlight",
-                                MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST) == IDOK) {
-                    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
-                }
-                break;
-            case ActionId::ShutdownSystem:
-                if (MessageBoxW(nullptr, L"确定要立即关闭电脑吗？", L"DeskGrid Spotlight",
-                                MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST) == IDOK) {
-                    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
-                }
-                break;
-            case ActionId::OpenTaskManager:  ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
-            case ActionId::OpenControlPanel: ShellExecuteW(nullptr, L"open", L"control.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
-            case ActionId::OpenWinSettings:  ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL); break;
-            case ActionId::ToggleMute: {
-                auto& ss = SystemStatus::Instance();
-                const auto vs = ss.GetVolumeState(true);
-                ss.SetVolumeMuted(!vs.muted);
-                break;
-            }
             case ActionId::OpenUrl:
             case ActionId::WebSearch:
                 if (!item.path.empty()) {
@@ -1318,13 +1277,6 @@ void SpotlightWindow::DrawVectorItemIcon(ID2D1DCRenderTarget* rt, const D2D1_REC
             case ActionId::OpenOrganizer: c0 = Rgba(167, 139, 250); c1 = Rgba(124, 58, 237); break;
             case ActionId::LockScreen:       c0 = Rgba(249, 115, 22);  c1 = Rgba(234, 88, 12); break;
             case ActionId::EmptyTrash:       c0 = Rgba(248, 113, 113); c1 = Rgba(220, 38, 38); break;
-            case ActionId::SleepSystem:      c0 = Rgba(99, 102, 241);  c1 = Rgba(67, 56, 202); break;
-            case ActionId::RestartSystem:    c0 = Rgba(245, 158, 11);  c1 = Rgba(217, 119, 6); break;
-            case ActionId::ShutdownSystem:   c0 = Rgba(239, 68, 68);   c1 = Rgba(185, 28, 28); break;
-            case ActionId::OpenTaskManager:  c0 = Rgba(16, 185, 129);  c1 = Rgba(5, 150, 105); break;
-            case ActionId::OpenControlPanel: c0 = Rgba(59, 130, 246);  c1 = Rgba(37, 99, 235); break;
-            case ActionId::OpenWinSettings:  c0 = Rgba(14, 165, 233);  c1 = Rgba(2, 132, 199); break;
-            case ActionId::ToggleMute:       c0 = Rgba(236, 72, 153);  c1 = Rgba(190, 24, 93); break;
             case ActionId::OpenUrl:          c0 = Rgba(14, 165, 233);  c1 = Rgba(37, 99, 235); break;
             case ActionId::WebSearch:        c0 = Rgba(56, 189, 248);  c1 = Rgba(79, 70, 229); break;
             default: break;
@@ -1362,24 +1314,6 @@ void SpotlightWindow::DrawVectorItemIcon(ID2D1DCRenderTarget* rt, const D2D1_REC
         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.8f, 5.8f), brush_.Get(), 1.4f);
         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 5.8f), brush_.Get(), 1.1f);
         rt->DrawLine(D2D1::Point2F(cx - 5.5f, cy), D2D1::Point2F(cx + 5.5f, cy), brush_.Get(), 1.1f);
-    } else if (item.action == ActionId::ShutdownSystem || item.action == ActionId::RestartSystem) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 0.5f), 5.0f, 5.0f), brush_.Get(), 1.5f);
-        rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 0.5f), brush_.Get(), 1.6f);
-    } else if (item.action == ActionId::SleepSystem) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.0f, 5.0f), brush_.Get(), 1.5f);
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.0f, cy - 1.2f), 3.0f, 3.0f), brush_.Get());
-    } else if (item.action == ActionId::OpenTaskManager) {
-        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 1.5f), D2D1::Point2F(cx - 3.0f, cy + 1.5f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 3.0f, cy + 1.5f), D2D1::Point2F(cx - 1.0f, cy - 4.5f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 1.0f, cy - 4.5f), D2D1::Point2F(cx + 1.8f, cy + 4.5f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx + 1.8f, cy + 4.5f), D2D1::Point2F(cx + 3.6f, cy + 1.0f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx + 3.6f, cy + 1.0f), D2D1::Point2F(cx + 6.0f, cy + 1.0f), brush_.Get(), 1.4f);
-    } else if (item.action == ActionId::ToggleMute) {
-        rt->DrawRectangle(D2D1::RectF(cx - 5.2f, cy - 2.2f, cx - 2.2f, cy + 2.2f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy - 2.2f), D2D1::Point2F(cx + 1.8f, cy - 5.0f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy + 2.2f), D2D1::Point2F(cx + 1.8f, cy + 5.0f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx + 1.8f, cy - 5.0f), D2D1::Point2F(cx + 1.8f, cy + 5.0f), brush_.Get(), 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 5.2f, cy - 5.2f), D2D1::Point2F(cx + 5.5f, cy + 5.2f), brush_.Get(), 1.5f);
     } else {
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 5.5f, cx + 5.5f, cy + 5.5f), 2.5f, 2.5f), brush_.Get(), 1.4f);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.8f, 1.8f), brush_.Get());
