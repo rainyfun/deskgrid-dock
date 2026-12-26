@@ -27,6 +27,24 @@ constexpr float kShadowSide = 28.0f;
 constexpr float kTooltipReserve = 58.0f;
 constexpr double kMinWindowWidthDip = 420.0;
 
+std::wstring ResolveFolderTargetPath(const std::wstring& rawPath) {
+    if (rawPath.empty()) return {};
+    const DWORD attrs = GetFileAttributesW(rawPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return rawPath;
+    }
+    if (rawPath.size() >= 4 && _wcsicmp(rawPath.c_str() + rawPath.size() - 4, L".lnk") == 0) {
+        const std::wstring target = IconLoader::ResolveShortcutTarget(rawPath);
+        if (!target.empty()) {
+            const DWORD tAttrs = GetFileAttributesW(target.c_str());
+            if (tAttrs != INVALID_FILE_ATTRIBUTES && (tAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return target;
+            }
+        }
+    }
+    return {};
+}
+
 bool ReadSystemPrefersDark() {
     DWORD value = 1; // default light
     DWORD size = sizeof(value);
@@ -2111,10 +2129,7 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
     auto isFolderItem = [](const DockItem& it) -> bool {
         if (it.id == "explorer") return false;
         if (it.type == "folder") return true;
-        const std::wstring wp = AppLauncher::Utf8ToWide(it.path);
-        if (wp.empty()) return false;
-        const DWORD attrs = GetFileAttributesW(wp.c_str());
-        return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        return !ResolveFolderTargetPath(AppLauncher::Utf8ToWide(it.path)).empty();
     };
     std::stable_partition(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
         return !isFolderItem(it);
@@ -2131,7 +2146,10 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         slot.isFolderStack = isFolder;
         slot.target.id = it.id;
         slot.target.launchPath = AppLauncher::Utf8ToWide(it.path);
-        if (!isFolder && it.id != "explorer") {
+        if (isFolder) {
+            const std::wstring resolvedDir = ResolveFolderTargetPath(slot.target.launchPath);
+            slot.target.resolvedExePath = !resolvedDir.empty() ? resolvedDir : slot.target.launchPath;
+        } else if (it.id != "explorer") {
             slot.target.launchPath = IconLoader::ResolveExistingOrFallbackPath(slot.target.launchPath);
             const std::wstring resolved = IconLoader::ResolveShortcutTarget(slot.target.launchPath);
             if (!resolved.empty()) {
@@ -2503,8 +2521,8 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         } else if (DesktopOrganizer::Instance().FindByArchivedPath(p)) {
             DesktopOrganizer::Instance().SetPinnedStateForPath(p, true);
         }
-        const DWORD attrs = GetFileAttributesW(finalPath.c_str());
-        const bool isDir = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        const std::wstring resolvedDir = ResolveFolderTargetPath(finalPath);
+        const bool isDir = !resolvedDir.empty();
         if (displayName.empty()) {
             std::filesystem::path fp(finalPath);
             displayName = isDir ? fp.filename().wstring() : fp.stem().wstring();
@@ -3919,7 +3937,8 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(idx)] * scale)), 0};
         ClientToScreen(surface_.Handle(), &anchor);
         anchor.y = shelf.top;
-        folderStackPopup_->ToggleOrShow(hInstance_, slot.target.launchPath, slot.displayName, anchor, isDark_);
+        const std::wstring dirPath = !slot.target.resolvedExePath.empty() ? slot.target.resolvedExePath : slot.target.launchPath;
+        folderStackPopup_->ToggleOrShow(hInstance_, dirPath, slot.displayName, anchor, isDark_);
         RenderFrame(true);
         return;
     }
@@ -5104,8 +5123,9 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.30f) : ColorFromRgba(70, 78, 92, 0.40f));
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get(), 0.9f);
         } else if (s.isFolderStack) {
+            const std::wstring dirPath = !s.target.resolvedExePath.empty() ? s.target.resolvedExePath : s.target.launchPath;
             const bool isOpen = (folderStackPopup_ && folderStackPopup_->IsVisible() &&
-                                 _wcsicmp(folderStackPopup_->ActiveRootPath().c_str(), s.target.launchPath.c_str()) == 0);
+                                 _wcsicmp(folderStackPopup_->ActiveRootPath().c_str(), dirPath.c_str()) == 0);
             DrawFolderStackVector(rt, iconRect, s.displayName, isOpen);
             if (isOpen && !isDraggedTop) {
                 const float dotY = shelfBottom - 6.0f;
