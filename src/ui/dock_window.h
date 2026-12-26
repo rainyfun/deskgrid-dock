@@ -45,6 +45,7 @@ public:
     void SetDarkTheme(bool isDark);
     void SetThemeChangedCallback(std::function<void(bool isDark)> cb) { onThemeChanged_ = std::move(cb); }
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
+    void SetOpenSettingsCallback(std::function<void()> cb) { onOpenSettings_ = std::move(cb); }
     void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
     void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
 
@@ -194,6 +195,7 @@ private:
     size_t loadedIconCount_ = 0;
     std::function<void(bool isDark)> onThemeChanged_;
     std::function<void()> onReloadCallback_;
+    std::function<void()> onOpenSettings_;
     std::function<void(bool hideMenuBar)> onFullscreenChanged_;
 
     // Cached DirectWrite format & brushes for zero-allocation steady-state drawing.
@@ -228,6 +230,7 @@ private:
     static constexpr UINT kCmdShowRaise = 2010;
     static constexpr UINT kCmdToggleTheme = 2011;
     static constexpr UINT kCmdReloadConfig = 2012;
+    static constexpr UINT kCmdOpenSettings = 2013;
     static constexpr UINT kCmdQuit = 2099;
 };
 

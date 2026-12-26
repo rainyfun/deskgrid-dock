@@ -129,6 +129,9 @@ void SettingsWindow::ShowOrFocus(
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
     Render(true);
     surface_.Show(SW_SHOW);
+    SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(surface_.Handle());
     SetForegroundWindow(surface_.Handle());
     SetFocus(surface_.Handle());
     visible_ = true;

@@ -428,6 +428,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         menubar.SetVisibleForFullscreen(hideMenuBar);
     });
     dock.SetReloadCallback(reloadAll);
+    dock.SetOpenSettingsCallback(openSettings);
 
     if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {
         dg::Logger::Instance().Error("Failed to initialize DockWindow");

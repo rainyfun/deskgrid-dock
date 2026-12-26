@@ -3525,6 +3525,8 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
     if (!menu) return;
 
     trayMenuOpen_ = true;
+    AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置…");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
 
     POINT pt{};
@@ -3548,7 +3550,9 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
     DestroyMenu(menu);
     trayMenuOpen_ = false;
 
-    if (cmd == kCmdQuit) {
+    if (cmd == kCmdOpenSettings) {
+        if (onOpenSettings_) onOpenSettings_();
+    } else if (cmd == kCmdQuit) {
         PostQuitMessage(0);
     }
 }
