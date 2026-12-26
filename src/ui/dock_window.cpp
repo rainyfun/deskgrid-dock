@@ -1912,7 +1912,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
         }
         surface_.Show(SW_SHOWNOACTIVATE);
         SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
-        SetTimer(surface_.Handle(), kTimerFgCheck, 150, nullptr);
+        SetTimer(surface_.Handle(), kTimerFgCheck, 100, nullptr);
     }
 
     return true;
@@ -1999,16 +1999,20 @@ void DockWindow::EnsureShelfGradients() {
     if (!rt) return;
 
     if (!shelfStopsLight_) {
+        const float topA = std::clamp(shelfGlassOpacity_ + 0.02f, 0.55f, 0.98f);
+        const float botA = std::clamp(shelfGlassOpacity_ - 0.06f, 0.48f, 0.96f);
         D2D1_GRADIENT_STOP stops[2] = {
-            {0.0f, ColorFromRgba(255, 255, 255, 0.88f)},
-            {1.0f, ColorFromRgba(238, 243, 252, 0.80f)},
+            {0.0f, ColorFromRgba(255, 255, 255, topA)},
+            {1.0f, ColorFromRgba(238, 243, 252, botA)},
         };
         rt->CreateGradientStopCollection(stops, 2, &shelfStopsLight_);
     }
     if (!shelfStopsDark_) {
+        const float topA = std::clamp(shelfGlassOpacity_, 0.55f, 0.98f);
+        const float botA = std::clamp(shelfGlassOpacity_ - 0.04f, 0.50f, 0.96f);
         D2D1_GRADIENT_STOP stops[2] = {
-            {0.0f, ColorFromRgba(52, 56, 66, 0.86f)},
-            {1.0f, ColorFromRgba(34, 37, 45, 0.82f)},
+            {0.0f, ColorFromRgba(52, 56, 66, topA)},
+            {1.0f, ColorFromRgba(34, 37, 45, botA)},
         };
         rt->CreateGradientStopCollection(stops, 2, &shelfStopsDark_);
     }
@@ -2050,6 +2054,13 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
 
     preferredIconSize_ = std::clamp(static_cast<double>(config.settings.iconSize), magnify::MIN_ICON_SIZE, 96.0);
     preferredMaxScale_ = std::clamp(config.settings.magnifyScale, 1.0, 2.2);
+    maxSpanRatio_ = std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.85);
+    const float nextOp = static_cast<float>(std::clamp(config.settings.dockGlassOpacity, 0.55, 0.98));
+    if (std::abs(nextOp - shelfGlassOpacity_) > 0.004f) {
+        shelfGlassOpacity_ = nextOp;
+        shelfStopsLight_.Reset();
+        shelfStopsDark_.Reset();
+    }
     dockBottomOffset_ = std::clamp(static_cast<double>(config.settings.dockBottomOffset), 0.0, 96.0);
 
     // Zone 1 (Left customizable utility zone): user-orderable [搜索 · 收纳箱 · 设置]
@@ -2150,7 +2161,7 @@ void DockWindow::RecomputeWindowBounds() {
 
     const double monDipW = static_cast<double>(mi.rcMonitor.right - mi.rcMonitor.left) / scale;
     const double monDipH = static_cast<double>(mi.rcMonitor.bottom - mi.rcMonitor.top) / scale;
-    maxOuterSpan_ = monDipW * magnify::DOCK_MAX_SPAN_RATIO;
+    maxOuterSpan_ = monDipW * maxSpanRatio_;
 
     const auto divs = DividerIndices();
 
@@ -2244,6 +2255,11 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
         slots_[i].currentSize = restSizes[i];
         slots_[i].targetSize = restSizes[i];
     }
+    if (!config_.settings.autoHide) {
+        autoHideRevealed_ = false;
+        autoHideHoldUntil_ = 0;
+    }
+    OnForegroundCheckTick();
     RenderFrame(true);
 }
 
@@ -3001,16 +3017,63 @@ RECT DockWindow::ComputeDockShelfScreenRect() const {
 void DockWindow::OnForegroundCheckTick() {
     if (!surface_.Handle() || draggingSlot_) return;
     const ForegroundHideMode mode = AppLauncher::QueryForegroundHideMode(surface_.Handle());
-    if (mode == ForegroundHideMode::SelfWindow) {
+    if (!config_.settings.autoHide && mode == ForegroundHideMode::SelfWindow) {
         return; // Keep current state when DeskGrid's own popups/modals are active.
     }
 
-    bool shouldHideDock =
-        (mode == ForegroundHideMode::Maximized || mode == ForegroundHideMode::TrueFullscreen);
-    const bool shouldHideMenuBar = (mode == ForegroundHideMode::TrueFullscreen);
+    const ULONGLONG now = GetTickCount64();
+    bool shouldHideDock = false;
+    bool shouldHideMenuBar = menuBarHiddenByFs_;
+    if (mode != ForegroundHideMode::SelfWindow) {
+        shouldHideMenuBar = (mode == ForegroundHideMode::TrueFullscreen);
+    }
+
+    if (config_.settings.autoHide) {
+        HMONITOR mon = MonitorFromWindow(surface_.Handle(), MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) {
+            mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        }
+        const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
+        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+        POINT curPt{};
+        GetCursorPos(&curPt);
+        const int edgeBandPx = static_cast<int>(std::ceil(6.0f * scale));
+        const bool inBottomEdge =
+            (curPt.x >= mi.rcMonitor.left && curPt.x <= mi.rcMonitor.right &&
+             curPt.y >= mi.rcMonitor.bottom - edgeBandPx);
+
+        double dx = 0.0, dy = 0.0;
+        const RECT shelfRc = ComputeDockShelfScreenRect();
+        const int padX = static_cast<int>(std::ceil(16.0f * scale));
+        const int padTop = static_cast<int>(std::ceil(12.0f * scale));
+        const bool inShelfCorridor =
+            (curPt.x >= shelfRc.left - padX && curPt.x <= shelfRc.right + padX &&
+             curPt.y >= shelfRc.top - padTop && curPt.y <= mi.rcMonitor.bottom);
+        const bool onDockArea =
+            !hiddenByFullscreen_ && (IsCursorInActiveDockRect(dx, dy) || inShelfCorridor);
+        const bool busyUi =
+            (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt)) ||
+            (organizerPopup_ && organizerPopup_->IsVisible()) ||
+            trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || dockZoneDragHover_;
+
+        if (inBottomEdge) {
+            autoHideRevealed_ = true;
+            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 700);
+        } else if (autoHideRevealed_ && (onDockArea || busyUi)) {
+            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 450);
+        } else if (autoHideRevealed_ && now >= autoHideHoldUntil_) {
+            autoHideRevealed_ = false;
+        }
+        shouldHideDock = !autoHideRevealed_;
+    } else {
+        shouldHideDock =
+            (mode == ForegroundHideMode::Maximized || mode == ForegroundHideMode::TrueFullscreen);
+    }
 
     if (manualRevealActive_) {
-        const ULONGLONG now = GetTickCount64();
         double dx = 0.0, dy = 0.0;
         POINT curPt{};
         GetCursorPos(&curPt);
@@ -3057,7 +3120,7 @@ void DockWindow::OnForegroundCheckTick() {
         }
     }
 
-    if (!hiddenByFullscreen_ && showProgress_ > 0.5 && mode == ForegroundHideMode::Normal) {
+    if (!config_.settings.autoHide && !hiddenByFullscreen_ && showProgress_ > 0.5 && mode == ForegroundHideMode::Normal) {
         const RECT shelfRc = ComputeDockShelfScreenRect();
         AppLauncher::KeepForegroundWindowAboveDock(surface_.Handle(), shelfRc);
     }

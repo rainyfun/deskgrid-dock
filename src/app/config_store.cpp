@@ -171,7 +171,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
         if (root.contains("settings") && root["settings"].is_object()) {
             const json& s = root["settings"];
             const std::unordered_set<std::string> known = {
-                "iconSize", "magnifyScale", "position", "dockBottomOffset", "autoHide",
+                "iconSize", "magnifyScale", "position", "dockBottomOffset", "dockMaxSpanRatio", "dockGlassOpacity", "autoHide",
                 "hideTaskbar", "topMenuBar", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
@@ -183,6 +183,10 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "position", cfg.settings.position);
             ReadField(s, "dockBottomOffset", cfg.settings.dockBottomOffset);
             cfg.settings.dockBottomOffset = std::clamp(cfg.settings.dockBottomOffset, 0, 96);
+            ReadField(s, "dockMaxSpanRatio", cfg.settings.dockMaxSpanRatio);
+            cfg.settings.dockMaxSpanRatio = std::clamp(cfg.settings.dockMaxSpanRatio, 0.55, 0.85);
+            ReadField(s, "dockGlassOpacity", cfg.settings.dockGlassOpacity);
+            cfg.settings.dockGlassOpacity = std::clamp(cfg.settings.dockGlassOpacity, 0.55, 0.98);
             ReadField(s, "autoHide", cfg.settings.autoHide);
             ReadField(s, "hideTaskbar", cfg.settings.hideTaskbar);
             ReadField(s, "topMenuBar", cfg.settings.topMenuBar);
@@ -282,6 +286,8 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"magnifyScale", config.settings.magnifyScale},
         {"position", config.settings.position},
         {"dockBottomOffset", std::clamp(config.settings.dockBottomOffset, 0, 96)},
+        {"dockMaxSpanRatio", std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.85)},
+        {"dockGlassOpacity", std::clamp(config.settings.dockGlassOpacity, 0.55, 0.98)},
         {"autoHide", config.settings.autoHide},
         {"hideTaskbar", config.settings.hideTaskbar},
         {"topMenuBar", config.settings.topMenuBar},

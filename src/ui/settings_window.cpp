@@ -349,6 +349,7 @@ void SettingsWindow::ApplySliderAtX(HitKind slider, float dipX) {
     if (slider == HitKind::SliderIconSize) tr = &sliderTrackIcon_;
     else if (slider == HitKind::SliderMagnify) tr = &sliderTrackMag_;
     else if (slider == HitKind::SliderBottomOffset) tr = &sliderTrackOffset_;
+    else if (slider == HitKind::SliderGlassOpacity) tr = &sliderTrackOpacity_;
     if (!tr || tr->right <= tr->left) return;
 
     const float t = std::clamp((dipX - tr->left) / (tr->right - tr->left), 0.0f, 1.0f);
@@ -371,6 +372,14 @@ void SettingsWindow::ApplySliderAtX(HitKind slider, float dipX) {
         const int v = static_cast<int>(std::round(4.0f + t * 76.0f));
         if (v != settings_.dockBottomOffset) {
             settings_.dockBottomOffset = v;
+            EmitSettingsApplied();
+            Render(true);
+        }
+    } else if (slider == HitKind::SliderGlassOpacity) {
+        const double raw = 0.55 + static_cast<double>(t) * 0.43;
+        const double snapped = std::round(raw * 100.0) / 100.0;
+        if (std::abs(snapped - settings_.dockGlassOpacity) > 0.004) {
+            settings_.dockGlassOpacity = snapped;
             EmitSettingsApplied();
             Render(true);
         }
@@ -576,10 +585,26 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case HitKind::SliderIconSize:
                     case HitKind::SliderMagnify:
                     case HitKind::SliderBottomOffset:
+                    case HitKind::SliderGlassOpacity:
                         draggingSlider_ = it->kind;
                         SetCapture(hwnd);
                         ApplySliderAtX(draggingSlider_, dx);
                         return 0;
+                    case HitKind::SwitchAutoHide:
+                        settings_.autoHide = !settings_.autoHide;
+                        EmitSettingsApplied();
+                        Render(true);
+                        return 0;
+                    case HitKind::DockSpanSeg: {
+                        static const double kSpans[3] = {0.60, 0.68, 0.75};
+                        if (it->index >= 0 && it->index < 3 &&
+                            std::abs(settings_.dockMaxSpanRatio - kSpans[it->index]) > 0.004) {
+                            settings_.dockMaxSpanRatio = kSpans[it->index];
+                            EmitSettingsApplied();
+                            Render(true);
+                        }
+                        return 0;
+                    }
                     case HitKind::BtnOpenConfigDir:
                         if (callbacks_.onOpenConfigDir) callbacks_.onOpenConfigDir();
                         return 0;
@@ -924,10 +949,10 @@ void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
     const D2D1_COLOR_F blue = isDark_ ? Rgba(96, 165, 250, 1.0f) : Rgba(0, 102, 220, 1.0f);
 
     brush_->SetColor(muted);
-    rt->DrawTextW(L"尺寸与动效", 5, fontSection_.Get(),
+    rt->DrawTextW(L"尺寸与外观", 5, fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, body.top, body.right, body.top + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F card = D2D1::RectF(body.left, body.top + 24.0f, body.right, body.top + 24.0f + 192.0f);
+    const D2D1_RECT_F card = D2D1::RectF(body.left, body.top + 22.0f, body.right, body.top + 22.0f + 208.0f);
     DrawInsetCard(rt, card);
 
     struct SliderSpec {
@@ -938,35 +963,38 @@ void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
         HitKind kind;
         D2D1_RECT_F* trackOut;
     };
-    wchar_t b1[32]{}, b2[32]{}, b3[32]{};
+    wchar_t b1[32]{}, b2[32]{}, b3[32]{}, b4[32]{};
     swprintf_s(b1, L"%d px", settings_.iconSize);
     swprintf_s(b2, L"%.2f×", settings_.magnifyScale);
     swprintf_s(b3, L"%d px", settings_.dockBottomOffset);
+    swprintf_s(b4, L"%d%%", static_cast<int>(std::round(std::clamp(settings_.dockGlassOpacity, 0.55, 0.98) * 100.0)));
 
-    SliderSpec specs[3] = {
+    SliderSpec specs[4] = {
         {L"图标默认大小", L"静止状态下 Dock 图标的逻辑尺寸",
          std::clamp((settings_.iconSize - 36.0f) / 36.0f, 0.0f, 1.0f), b1, HitKind::SliderIconSize, &sliderTrackIcon_},
         {L"悬停与拖拽放大倍率", L"鼠标正上方图标及拖拽排序时的最大倍率",
          std::clamp(static_cast<float>((settings_.magnifyScale - 1.0) / 1.2), 0.0f, 1.0f), b2, HitKind::SliderMagnify, &sliderTrackMag_},
         {L"距屏幕底部高度偏移", L"微调 Dock 栏悬浮距离，避免贴底",
          std::clamp((settings_.dockBottomOffset - 4.0f) / 76.0f, 0.0f, 1.0f), b3, HitKind::SliderBottomOffset, &sliderTrackOffset_},
+        {L"毛玻璃透明度", L"调整 Dock 栏背景的不透明度",
+         std::clamp(static_cast<float>((settings_.dockGlassOpacity - 0.55) / 0.43), 0.0f, 1.0f), b4, HitKind::SliderGlassOpacity, &sliderTrackOpacity_},
     };
 
-    for (int i = 0; i < 3; ++i) {
-        const float y0 = card.top + i * 64.0f;
-        const D2D1_RECT_F rr = D2D1::RectF(card.left, y0, card.right, y0 + 64.0f);
+    for (int i = 0; i < 4; ++i) {
+        const float y0 = card.top + i * 52.0f;
+        const D2D1_RECT_F rr = D2D1::RectF(card.left, y0, card.right, y0 + 52.0f);
         if (i > 0) {
             brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
             rt->DrawLine(D2D1::Point2F(card.left + 14.0f, y0 + 0.5f), D2D1::Point2F(card.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
         }
         brush_->SetColor(fg);
         rt->DrawTextW(specs[i].title, static_cast<UINT32>(wcslen(specs[i].title)), fontRowTitle_.Get(),
-                      D2D1::RectF(rr.left + 14.0f, rr.top + 12.0f, rr.left + 250.0f, rr.top + 32.0f), brush_.Get());
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 7.0f, rr.left + 250.0f, rr.top + 25.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(specs[i].sub, static_cast<UINT32>(wcslen(specs[i].sub)), fontRowSub_.Get(),
-                      D2D1::RectF(rr.left + 14.0f, rr.top + 33.0f, rr.right - 220.0f, rr.top + 53.0f), brush_.Get());
+                      D2D1::RectF(rr.left + 14.0f, rr.top + 26.0f, rr.right - 220.0f, rr.top + 44.0f), brush_.Get());
 
-        const D2D1_RECT_F tr = D2D1::RectF(rr.right - 208.0f, rr.top + 18.0f, rr.right - 72.0f, rr.top + 46.0f);
+        const D2D1_RECT_F tr = D2D1::RectF(rr.right - 208.0f, rr.top + 13.0f, rr.right - 72.0f, rr.top + 39.0f);
         *specs[i].trackOut = tr;
         DrawSlider(rt, tr, specs[i].ratio);
         hits_.push_back({specs[i].kind, D2D1::RectF(tr.left - 8.0f, tr.top - 4.0f, tr.right + 8.0f, tr.bottom + 4.0f), i});
@@ -976,53 +1004,77 @@ void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
                       D2D1::RectF(rr.right - 68.0f, rr.top, rr.right - 14.0f, rr.bottom), brush_.Get());
     }
 
-    // Live Mini-Dock Preview
-    const float py = card.bottom + 18.0f;
+    // Section 2: Behavior & width limit
+    const float s2y = card.bottom + 14.0f;
+    const wchar_t* s2Title = L"行为与宽度限制";
     brush_->SetColor(muted);
-    rt->DrawTextW(L"实时预览", 4, fontSection_.Get(),
-                  D2D1::RectF(body.left + 4.0f, py, body.right, py + 18.0f), brush_.Get());
+    rt->DrawTextW(s2Title, static_cast<UINT32>(wcslen(s2Title)), fontSection_.Get(),
+                  D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F stage = D2D1::RectF(body.left, py + 24.0f, body.right, body.bottom);
-    FillGradRect(rt, stage, kCardRadius,
-                 isDark_ ? Rgba(15, 23, 42) : Rgba(219, 234, 254),
-                 isDark_ ? Rgba(30, 41, 59) : Rgba(224, 231, 255), true);
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(stage, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 22.0f, body.right, s2y + 22.0f + 116.0f);
+    DrawInsetCard(rt, card2);
 
-    const D2D1_RECT_F tag = D2D1::RectF(stage.left + 10.0f, stage.top + 8.0f, stage.left + 148.0f, stage.top + 28.0f);
-    brush_->SetColor(isDark_ ? Rgba(15, 23, 42, 0.56f) : Rgba(255, 255, 255, 0.70f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(tag, 10.0f, 10.0f), brush_.Get());
-    brush_->SetColor(isDark_ ? Rgba(203, 213, 225) : Rgba(51, 65, 85));
-    rt->DrawTextW(L"拖动上方滑块即时生效", 10, fontBadge_.Get(), tag, brush_.Get());
+    // Row 1: Always auto-hide switch
+    const D2D1_RECT_F rHide = D2D1::RectF(card2.left, card2.top, card2.right, card2.top + 58.0f);
+    brush_->SetColor(fg);
+    const wchar_t* ahTitle = L"始终自动隐藏 Dock";
+    rt->DrawTextW(ahTitle, static_cast<UINT32>(wcslen(ahTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(rHide.left + 14.0f, rHide.top + 9.0f, rHide.right - 80.0f, rHide.top + 28.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* ahSub = L"平时沉底让出桌面，鼠标触碰屏幕底边平滑弹起";
+    rt->DrawTextW(ahSub, static_cast<UINT32>(wcslen(ahSub)), fontRowSub_.Get(),
+                  D2D1::RectF(rHide.left + 14.0f, rHide.top + 30.0f, rHide.right - 80.0f, rHide.top + 48.0f), brush_.Get());
+    const float swCy = (rHide.top + rHide.bottom) * 0.5f;
+    const D2D1_RECT_F swHide = D2D1::RectF(rHide.right - 52.0f, swCy - 11.0f, rHide.right - 14.0f, swCy + 11.0f);
+    DrawSwitch(rt, swHide, settings_.autoHide);
+    hits_.push_back({HitKind::SwitchAutoHide, D2D1::RectF(swHide.left - 8.0f, swHide.top - 8.0f, swHide.right + 8.0f, swHide.bottom + 8.0f), 0});
 
-    const float base = std::clamp(static_cast<float>(settings_.iconSize) * 0.56f, 20.0f, 40.0f);
-    const float midSz = std::clamp(base * static_cast<float>(0.72 + 0.28 * settings_.magnifyScale), base, 56.0f);
-    const float dockBottom = stage.bottom - (6.0f + static_cast<float>(settings_.dockBottomOffset) * 0.35f);
-    const float gap = 6.0f;
-    const float divGap = 10.0f;
-    const float shelfW = base * 4.0f + midSz + gap * 4.0f + divGap + 20.0f;
-    const float shelfH = base + 14.0f;
-    const float shelfL = (stage.left + stage.right - shelfW) * 0.5f;
-    const D2D1_RECT_F shelfRc = D2D1::RectF(shelfL, dockBottom - shelfH, shelfL + shelfW, dockBottom);
+    // Divider
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
+    rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, rHide.bottom + 0.5f), D2D1::Point2F(card2.right - 14.0f, rHide.bottom + 0.5f), brush_.Get(), 1.0f);
 
-    brush_->SetColor(isDark_ ? Rgba(30, 41, 59, 0.80f) : Rgba(255, 255, 255, 0.78f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(shelfRc, 14.0f, 14.0f), brush_.Get());
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.18f) : Rgba(255, 255, 255, 0.92f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(shelfRc, 14.0f, 14.0f), brush_.Get(), 1.0f);
+    // Row 2: Max span ratio segmented control
+    const D2D1_RECT_F rSpan = D2D1::RectF(card2.left, rHide.bottom, card2.right, card2.bottom);
+    brush_->SetColor(fg);
+    const wchar_t* spTitle = L"Dock 最大宽度限制";
+    rt->DrawTextW(spTitle, static_cast<UINT32>(wcslen(spTitle)), fontRowTitle_.Get(),
+                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 9.0f, rSpan.right - 246.0f, rSpan.top + 28.0f), brush_.Get());
+    brush_->SetColor(muted);
+    const wchar_t* spSub = L"防止应用过多过度延伸，超出后自动微缩";
+    rt->DrawTextW(spSub, static_cast<UINT32>(wcslen(spSub)), fontRowSub_.Get(),
+                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 30.0f, rSpan.right - 246.0f, rSpan.top + 48.0f), brush_.Get());
 
-    const D2D1_COLOR_F icC0[5] = {Rgba(56, 189, 248), Rgba(52, 211, 153), Rgba(251, 191, 36), Rgba(244, 114, 182), Rgba(203, 213, 225)};
-    const D2D1_COLOR_F icC1[5] = {Rgba(2, 132, 199),  Rgba(5, 150, 105),  Rgba(234, 88, 12),  Rgba(219, 39, 119),  Rgba(100, 116, 139)};
-    float ix = shelfL + 10.0f;
-    const float icBottom = shelfRc.bottom - 7.0f;
-    for (int i = 0; i < 5; ++i) {
-        if (i == 4) {
-            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.22f) : Rgba(15, 23, 42, 0.18f));
-            rt->DrawLine(D2D1::Point2F(ix + 2.0f, shelfRc.top + 8.0f), D2D1::Point2F(ix + 2.0f, shelfRc.bottom - 8.0f), brush_.Get(), 1.0f);
-            ix += divGap;
+    const float segBgW = 222.0f;
+    const float segBgH = 30.0f;
+    const float segCy = (rSpan.top + rSpan.bottom) * 0.5f;
+    const D2D1_RECT_F segBg = D2D1::RectF(rSpan.right - 14.0f - segBgW, segCy - segBgH * 0.5f, rSpan.right - 14.0f, segCy + segBgH * 0.5f);
+    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(segBg, 8.0f, 8.0f), brush_.Get());
+
+    const double spanVals[3] = {0.60, 0.68, 0.75};
+    const wchar_t* spanLabels[3] = {L"紧凑 60%", L"标准 68%", L"宽裕 75%"};
+    int activeSeg = 1;
+    double bestDiff = 999.0;
+    for (int i = 0; i < 3; ++i) {
+        const double d = std::abs(settings_.dockMaxSpanRatio - spanVals[i]);
+        if (d < bestDiff) { bestDiff = d; activeSeg = i; }
+    }
+    const float segItemW = (segBgW - 6.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float sx0 = segBg.left + 3.0f + i * segItemW;
+        const D2D1_RECT_F sRc = D2D1::RectF(sx0, segBg.top + 3.0f, sx0 + segItemW, segBg.bottom - 3.0f);
+        const bool sel = (i == activeSeg);
+        const bool hov = (hoverKind_ == HitKind::DockSpanSeg && hoverIndex_ == i);
+        if (sel) {
+            brush_->SetColor(Rgba(0, 122, 255, 0.95f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(sRc, 6.0f, 6.0f), brush_.Get());
+        } else if (hov) {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.07f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(sRc, 6.0f, 6.0f), brush_.Get());
         }
-        const float sz = (i == 2) ? midSz : base;
-        FillGradRect(rt, D2D1::RectF(ix, icBottom - sz, ix + sz, icBottom), sz * 0.24f, icC0[i], icC1[i], true);
-        ix += sz + gap;
+        brush_->SetColor(sel ? D2D1::ColorF(1, 1, 1, 1) : fg);
+        rt->DrawTextW(spanLabels[i], static_cast<UINT32>(wcslen(spanLabels[i])), fontBadge_.Get(), sRc, brush_.Get());
+        hits_.push_back({HitKind::DockSpanSeg, sRc, i});
     }
 }
 

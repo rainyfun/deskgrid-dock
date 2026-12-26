@@ -28,6 +28,8 @@ struct AppSettings {
     double magnifyScale = 1.75;
     std::string position = "bottom";
     int dockBottomOffset = 32;
+    double dockMaxSpanRatio = 0.68;
+    double dockGlassOpacity = 0.86;
     bool autoHide = false;
     bool hideTaskbar = false;
     bool topMenuBar = false;

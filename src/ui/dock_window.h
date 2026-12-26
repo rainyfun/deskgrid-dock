@@ -175,6 +175,8 @@ private:
     static bool IsSystemSlot(const SlotState& s) { return s.isSpotlight || s.isOrganizer || s.isSettings || s.isTrash; }
     double preferredIconSize_ = magnify::BASE_SIZE;
     double preferredMaxScale_ = magnify::MAX_SCALE;
+    double maxSpanRatio_ = magnify::DOCK_MAX_SPAN_RATIO;
+    float shelfGlassOpacity_ = 0.86f;
     double maxOuterSpan_ = 1400.0;
     double fittedBaseSize_ = magnify::BASE_SIZE;
     double fittedMaxScale_ = magnify::MAX_SCALE;
@@ -185,6 +187,8 @@ private:
     bool themeOverrideDark_ = false;
     bool trashEmpty_ = true;
     bool hiddenByFullscreen_ = false;
+    bool autoHideRevealed_ = false;
+    ULONGLONG autoHideHoldUntil_ = 0;
     bool manualRevealActive_ = false;
     ULONGLONG manualRevealUntil_ = 0;
     bool menuBarHiddenByFs_ = false;

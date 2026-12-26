@@ -80,6 +80,9 @@ private:
         SliderIconSize,
         SliderMagnify,
         SliderBottomOffset,
+        SliderGlassOpacity,
+        SwitchAutoHide,
+        DockSpanSeg,
         BtnOpenConfigDir,
         BtnReloadConfig,
         BtnBrowseOrganizeDir,
@@ -143,6 +146,7 @@ private:
     D2D1_RECT_F sliderTrackIcon_{};
     D2D1_RECT_F sliderTrackMag_{};
     D2D1_RECT_F sliderTrackOffset_{};
+    D2D1_RECT_F sliderTrackOpacity_{};
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontBrand_;
