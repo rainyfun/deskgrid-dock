@@ -308,7 +308,7 @@ bool ShowTrashConfirmModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, bo
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
 
     const int pxW = static_cast<int>(std::ceil(TrashConfirmModalState::kWinW * scale));
@@ -980,7 +980,7 @@ bool ShowDockRenameModal(
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
 
     const int pxW = static_cast<int>(std::ceil(DockRenameModalState::kWinW * scale));
@@ -1040,7 +1040,7 @@ bool ShowAccountAliasModal(
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
 
     const int pxW = static_cast<int>(std::ceil(DockRenameModalState::kWinW * scale));
@@ -1847,6 +1847,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
     Destroy();
     hInstance_ = hInstance;
     config_ = config;
+    wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
 
     ApplyConfig(config_);
     DetectTheme();
@@ -2107,7 +2108,7 @@ void DockWindow::RecomputeWindowBounds() {
         mi.rcWork = mi.rcMonitor;
     }
 
-    const UINT dpi = surface_.Handle() ? GetDpiForWindow(surface_.Handle()) : 96;
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
 
@@ -4074,11 +4075,21 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
             }
             return 0;
+        case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
             RecomputeWindowBounds();
             UpdateDisplayRefreshRate();
             RenderFrame(!hiddenByFullscreen_);
+            if (onDisplayEnvironmentChanged_) onDisplayEnvironmentChanged_();
             return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                RecomputeWindowBounds();
+                UpdateDisplayRefreshRate();
+                RenderFrame(!hiddenByFullscreen_);
+                if (onDisplayEnvironmentChanged_) onDisplayEnvironmentChanged_();
+            }
+            return TRUE;
         case WM_SETTINGCHANGE:
             DetectTheme();
             RenderFrame(!hiddenByFullscreen_);
@@ -4115,6 +4126,20 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             RemoveSystemTrayIcon();
             return 0;
         default:
+            if (wmTaskbarCreated_ != 0 && msg == wmTaskbarCreated_) {
+                if (trayAdded_) {
+                    trayAdded_ = false;
+                    AddSystemTrayIcon();
+                }
+                if (TaskbarShield::Instance().IsHidden()) {
+                    TaskbarShield::Instance().Hide();
+                }
+                RecomputeWindowBounds();
+                UpdateDisplayRefreshRate();
+                RenderFrame(!hiddenByFullscreen_);
+                if (onDisplayEnvironmentChanged_) onDisplayEnvironmentChanged_();
+                return 0;
+            }
             break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

@@ -58,6 +58,7 @@ public:
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
     void SetOpenSettingsCallback(std::function<void()> cb) { onOpenSettings_ = std::move(cb); }
     void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
+    void SetDisplayEnvironmentChangedCallback(std::function<void()> cb) { onDisplayEnvironmentChanged_ = std::move(cb); }
     void SetPreviewRunningStatesForRender(int activeIndex, int minimizedIndex);
 
     bool RenderFrame(bool updateWindow = true);
@@ -227,6 +228,8 @@ private:
     std::function<void()> onReloadCallback_;
     std::function<void()> onOpenSettings_;
     std::function<void(bool hideMenuBar)> onFullscreenChanged_;
+    std::function<void()> onDisplayEnvironmentChanged_;
+    UINT wmTaskbarCreated_ = 0;
 
     // Cached DirectWrite format & brushes for zero-allocation steady-state drawing.
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltipFont_;

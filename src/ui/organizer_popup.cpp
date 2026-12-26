@@ -659,7 +659,7 @@ void OrganizerPopup::ToggleAt(
         mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     }
 
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
     const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * scale));
     const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * scale));
@@ -1007,6 +1007,29 @@ void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT scre
 LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
+        case WM_DPICHANGED:
+        case WM_DISPLAYCHANGE: {
+            if (visible_) {
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (!GetMonitorInfoW(mon, &mi)) {
+                    mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+                }
+                const UINT newDpi = (msg == WM_DPICHANGED && HIWORD(wParam))
+                    ? HIWORD(wParam)
+                    : LayeredSurface::QueryMonitorDpi(mon);
+                const float newScale = static_cast<float>(newDpi > 0 ? newDpi : 96) / 96.0f;
+                const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * newScale));
+                const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * newScale));
+                const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pxW) / 2;
+                const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - pxH) / 2;
+                surface_.SetDpi(static_cast<float>(newDpi > 0 ? newDpi : 96));
+                surface_.SetBounds(x, y, pxW, pxH);
+                Render(true);
+            }
+            return 0;
+        }
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
                 Hide();

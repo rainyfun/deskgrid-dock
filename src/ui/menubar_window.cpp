@@ -167,6 +167,7 @@ bool MenuBarWindow::Initialize(
     isDark_ = isDark;
     registerAppBar_ = registerAppBar;
     callbacks_ = std::move(callbacks);
+    wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
 
     if (registerAppBar_) {
         CleanupOrphanedAppBar();
@@ -265,6 +266,19 @@ void MenuBarWindow::UnregisterTopAppBar() {
     RemoveAppBarBackup();
 }
 
+void MenuBarWindow::OnDisplayOrDpiChanged(bool reRegisterAppBar) {
+    if (!surface_.Handle()) return;
+    if (popup_ != MenuBarPopup::None) {
+        ClosePopup();
+    }
+    UpdateWindowBounds();
+    if (reRegisterAppBar && appBarRegistered_) {
+        UnregisterTopAppBar();
+        RegisterTopAppBar();
+    }
+    RefreshStateAndDraw(true);
+}
+
 void MenuBarWindow::UpdateWindowBounds() {
     if (!surface_.Handle()) return;
     HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -273,7 +287,7 @@ void MenuBarWindow::UpdateWindowBounds() {
     if (!GetMonitorInfoW(mon, &mi)) {
         mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     }
-    const UINT dpi = GetDpiForWindow(surface_.Handle());
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
 
@@ -1314,13 +1328,9 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
             }
             return 0;
+        case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
-            UpdateWindowBounds();
-            if (appBarRegistered_) {
-                UnregisterTopAppBar();
-                RegisterTopAppBar();
-            }
-            RenderFrame(!hiddenByFullscreen_);
+            OnDisplayOrDpiChanged(true);
             return 0;
         case WM_DESTROY:
             StopOutsideClickWatch();
@@ -1335,6 +1345,10 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             UnregisterTopAppBar();
             return 0;
         default:
+            if (wmTaskbarCreated_ != 0 && msg == wmTaskbarCreated_) {
+                OnDisplayOrDpiChanged(true);
+                return 0;
+            }
             break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

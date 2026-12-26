@@ -54,6 +54,10 @@ public:
     float Dpi() const { return dpi_; }
     float Scale() const { return dpi_ / 96.0f; }
 
+    static UINT QueryMonitorDpi(HMONITOR mon);
+    static UINT QueryPrimaryMonitorDpi();
+    static UINT QueryWindowDpi(HWND hwnd);
+
 private:
     HRESULT CreateBackingBuffer(int width, int height);
     void ReleaseBackingBuffer();

@@ -61,6 +61,7 @@ public:
     void SetCallbacks(MenuBarCallbacks callbacks) { callbacks_ = std::move(callbacks); }
     void SetVisibleForFullscreen(bool hiddenByFs);
     void RefreshStateAndDraw(bool force = false);
+    void OnDisplayOrDpiChanged(bool reRegisterAppBar = true);
     void OpenWeatherLocationPicker();
 
     bool RenderPreview(MenuBarPopup popup, bool forceDark, const std::wstring& pngPath);
@@ -221,6 +222,7 @@ private:
     static constexpr UINT_PTR kTimerClockSec = 13;
     static constexpr UINT_PTR kTimerFgWatch = 14;
     static constexpr UINT_PTR kTimerMenuPos = 15;
+    UINT wmTaskbarCreated_ = 0;
 };
 
 } // namespace dg

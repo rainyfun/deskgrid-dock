@@ -1,5 +1,6 @@
 #include "gfx/layered_surface.h"
 
+#include <ShellScalingApi.h>
 #include <d2d1helper.h>
 
 #include <algorithm>
@@ -13,6 +14,32 @@ using Microsoft::WRL::ComPtr;
 
 LayeredSurface::~LayeredSurface() {
     Destroy();
+}
+
+UINT LayeredSurface::QueryMonitorDpi(HMONITOR mon) {
+    if (mon) {
+        UINT dx = 0;
+        UINT dy = 0;
+        if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+            return dx;
+        }
+    }
+    const UINT sysDpi = GetDpiForSystem();
+    return sysDpi > 0 ? sysDpi : 96;
+}
+
+UINT LayeredSurface::QueryPrimaryMonitorDpi() {
+    return QueryMonitorDpi(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
+}
+
+UINT LayeredSurface::QueryWindowDpi(HWND hwnd) {
+    if (hwnd && IsWindow(hwnd)) {
+        const UINT wDpi = GetDpiForWindow(hwnd);
+        if (wDpi > 0) {
+            return wDpi;
+        }
+    }
+    return QueryPrimaryMonitorDpi();
 }
 
 LRESULT CALLBACK LayeredSurface::DefaultWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

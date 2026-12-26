@@ -54,6 +54,7 @@ target_link_libraries(deskgrid_core PUBLIC
     oleaut32
     psapi
     shlwapi
+    shcore
     imm32
     iphlpapi
     ws2_32

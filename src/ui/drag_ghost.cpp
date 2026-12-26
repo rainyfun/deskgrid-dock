@@ -56,7 +56,7 @@ void DragGhostWindow::Show(
     isDark_ = isDark;
     badgeText_ = badgeText;
 
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(MonitorFromPoint(screenPt, MONITOR_DEFAULTTOPRIMARY));
     scale_ = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
     const int pxW = static_cast<int>(std::ceil(kWinW * scale_));
     const int pxH = static_cast<int>(std::ceil(kWinH * scale_));

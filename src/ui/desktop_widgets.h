@@ -59,6 +59,7 @@ public:
     void SetDarkTheme(bool isDark, bool redraw = true);
     void RefreshWeather();
     void ResetDefaultPositions();
+    void OnDisplayOrDpiChanged();
     bool IsCardEnabled(WidgetKind kind) const;
     void SetCardEnabled(WidgetKind kind, bool enabled);
 
@@ -173,6 +174,7 @@ private:
     bool enabled_ = true;
     bool isDark_ = false;
     bool hasSavedPositions_ = false;
+    bool handlingDisplayChange_ = false;
     int calYearOffset_ = 0;
     int calMonthOffset_ = 0;
 

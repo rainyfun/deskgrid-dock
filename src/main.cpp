@@ -649,6 +649,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dock.SetFullscreenChangedCallback([&](bool hideMenuBar) {
         menubar.SetVisibleForFullscreen(hideMenuBar);
     });
+    dock.SetDisplayEnvironmentChangedCallback([&]() {
+        if (menubar.Handle()) {
+            menubar.OnDisplayOrDpiChanged(true);
+        }
+        widgets.OnDisplayOrDpiChanged();
+    });
     dock.SetReloadCallback(reloadAll);
     dock.SetOpenSettingsCallback(openSettings);
 

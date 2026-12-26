@@ -148,7 +148,7 @@ void SettingsWindow::ShowOrFocus(
         mi.rcWork = mi.rcMonitor;
     }
 
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = LayeredSurface::QueryMonitorDpi(mon);
     const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
     const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * scale));
     const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * scale));
@@ -422,6 +422,53 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CLOSE:
             Hide();
             return 0;
+        case WM_DPICHANGED: {
+            const UINT newDpi = HIWORD(wParam) ? HIWORD(wParam) : LayeredSurface::QueryWindowDpi(hwnd);
+            const float newScale = static_cast<float>(newDpi > 0 ? newDpi : 96) / 96.0f;
+            const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * newScale));
+            const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * newScale));
+            const auto* sug = reinterpret_cast<const RECT*>(lParam);
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(mon, &mi)) {
+                mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+            }
+            const int minX = mi.rcWork.left;
+            const int maxX = (std::max)(minX, static_cast<int>(mi.rcWork.right) - pxW);
+            const int minY = mi.rcWork.top;
+            const int maxY = (std::max)(minY, static_cast<int>(mi.rcWork.bottom) - pxH);
+            const int x = std::clamp<int>(sug ? sug->left : surface_.X(), minX, maxX);
+            const int y = std::clamp<int>(sug ? sug->top : surface_.Y(), minY, maxY);
+            surface_.SetDpi(static_cast<float>(newDpi > 0 ? newDpi : 96));
+            surface_.SetBounds(x, y, pxW, pxH);
+            if (visible_) Render(true);
+            return 0;
+        }
+        case WM_DISPLAYCHANGE: {
+            if (visible_) {
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (!GetMonitorInfoW(mon, &mi)) {
+                    mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+                }
+                const UINT newDpi = LayeredSurface::QueryMonitorDpi(mon);
+                const float newScale = static_cast<float>(newDpi > 0 ? newDpi : 96) / 96.0f;
+                const int pxW = static_cast<int>(std::ceil((kWinW + kPad * 2.0f) * newScale));
+                const int pxH = static_cast<int>(std::ceil((kWinH + kPad * 2.0f) * newScale));
+                const int minX = mi.rcWork.left;
+                const int maxX = (std::max)(minX, static_cast<int>(mi.rcWork.right) - pxW);
+                const int minY = mi.rcWork.top;
+                const int maxY = (std::max)(minY, static_cast<int>(mi.rcWork.bottom) - pxH);
+                const int x = std::clamp(surface_.X(), minX, maxX);
+                const int y = std::clamp(surface_.Y(), minY, maxY);
+                surface_.SetDpi(static_cast<float>(newDpi > 0 ? newDpi : 96));
+                surface_.SetBounds(x, y, pxW, pxH);
+                Render(true);
+            }
+            return 0;
+        }
         case WM_MOVE:
         case WM_EXITSIZEMOVE: {
             RECT rc{};

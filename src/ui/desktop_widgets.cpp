@@ -799,7 +799,7 @@ void DesktopWidgetsManager::SaveState() const {
 
 void DesktopWidgetsManager::ApplyDefaultLayout() {
     const RECT wa = GetPrimaryWorkArea();
-    const float dpi = static_cast<float>(GetDpiForSystem());
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const BentoGrid grid(wa, scale, kUnitDip, kGapDip);
     const auto obstacles = CollectDesktopIconScreenRects(scale);
@@ -860,6 +860,31 @@ void DesktopWidgetsManager::ResetDefaultPositions() {
     if (callbacks_.onCardVisibilityChanged) {
         callbacks_.onCardVisibilityChanged();
     }
+}
+
+void DesktopWidgetsManager::OnDisplayOrDpiChanged() {
+    if (!initialized_ || !enabled_ || handlingDisplayChange_) return;
+    handlingDisplayChange_ = true;
+    HideTodoTooltip();
+    int firstEnabled = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (cards_[i].enabled) {
+            CreateOrUpdateCardWindow(cards_[i]);
+            if (firstEnabled < 0) firstEnabled = i;
+        }
+    }
+    if (firstEnabled >= 0) {
+        ResolveOverlap(cards_[firstEnabled]);
+    }
+    for (auto& c : cards_) {
+        if (c.enabled && c.created) {
+            RenderCard(c, true);
+        }
+    }
+    EnsureTickTimer();
+    EnforceDesktopIconExclusion(true);
+    SaveState();
+    handlingDisplayChange_ = false;
 }
 
 bool DesktopWidgetsManager::IsCardEnabled(WidgetKind kind) const {
@@ -1102,7 +1127,7 @@ void DesktopWidgetsManager::SampleMonitorMetrics() {
 
 void DesktopWidgetsManager::ClampCardToWorkArea(WidgetCard& card) {
     const RECT wa = GetPrimaryWorkArea();
-    const float dpi = card.surface.Handle() ? static_cast<float>(GetDpiForWindow(card.surface.Handle())) : static_cast<float>(GetDpiForSystem());
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const D2D1_SIZE_F sz = SizeDipFor(card.size);
     const int wPx = static_cast<int>(std::lround(sz.width * scale));
@@ -1115,7 +1140,7 @@ void DesktopWidgetsManager::ClampCardToWorkArea(WidgetCard& card) {
 
 void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
     const RECT wa = GetPrimaryWorkArea();
-    const float dpi = moved.surface.Handle() ? static_cast<float>(GetDpiForWindow(moved.surface.Handle())) : static_cast<float>(GetDpiForSystem());
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const int gap = static_cast<int>(std::lround(kGapDip * scale));
     const int snapThresh = static_cast<int>(std::lround(22.0f * scale));
@@ -1266,7 +1291,7 @@ void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
     if (!enabled_) return;
     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
     (void)forceAll;
-    const float dpi = static_cast<float>(GetDpiForSystem());
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const auto obstacles = CollectDesktopIconScreenRects(scale);
     if (obstacles.empty()) return;
@@ -1283,7 +1308,7 @@ void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
 }
 
 void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
-    const float dpi = static_cast<float>(GetDpiForSystem());
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const D2D1_SIZE_F szDip = SizeDipFor(card.size);
     const int wPx = static_cast<int>(std::lround(szDip.width * scale));
@@ -1463,6 +1488,12 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             }
             return 0;
         }
+        case WM_DPICHANGED:
+        case WM_DISPLAYCHANGE:
+            if (hwnd == tickHostHwnd_ || !tickHostHwnd_) {
+                OnDisplayOrDpiChanged();
+            }
+            return 0;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_TIMER:
