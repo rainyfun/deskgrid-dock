@@ -476,15 +476,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         }
                         return 0;
                     }
-                    case HitKind::ScaleSeg: {
-                        const char* scales[4] = {"auto", "100", "125", "150"};
-                        if (it->index >= 0 && it->index < 4) {
-                            settings_.uiScale = scales[it->index];
-                            EmitSettingsApplied();
-                            Render(true);
-                        }
-                        return 0;
-                    }
                     case HitKind::SwitchTopMenuBar:
                         settings_.topMenuBar = !settings_.topMenuBar;
                         EmitSettingsApplied();
@@ -728,44 +719,14 @@ void SettingsWindow::DrawTabAppearance(ID2D1DCRenderTarget* rt, const D2D1_RECT_
 
     const float s2y = cy + ch + 18.0f;
     brush_->SetColor(muted);
-    rt->DrawTextW(L"显示与缩放", 5, fontSection_.Get(),
+    rt->DrawTextW(L"显示", 2, fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
 
-    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 124.0f);
+    const D2D1_RECT_F card2 = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 62.0f);
     DrawInsetCard(rt, card2);
 
-    // Row 1: UI Scale segmented control
-    const D2D1_RECT_F r1 = D2D1::RectF(card2.left, card2.top, card2.right, card2.top + 62.0f);
-    brush_->SetColor(fg);
-    rt->DrawTextW(L"界面缩放比例", 6, fontRowTitle_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 11.0f, r1.left + 210.0f, r1.top + 31.0f), brush_.Get());
-    brush_->SetColor(muted);
-    const wchar_t* scaleSub = L"适配高分屏显示器，建议保持自动";
-    rt->DrawTextW(scaleSub, static_cast<UINT32>(wcslen(scaleSub)), fontRowSub_.Get(), D2D1::RectF(r1.left + 14.0f, r1.top + 31.0f, r1.left + 230.0f, r1.top + 51.0f), brush_.Get());
-
-    const D2D1_RECT_F segBg = D2D1::RectF(r1.right - 224.0f, r1.top + 16.0f, r1.right - 14.0f, r1.top + 46.0f);
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.07f));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(segBg, 8.0f, 8.0f), brush_.Get());
-    const wchar_t* sLabels[4] = {L"自动", L"100%", L"125%", L"150%"};
-    const char* sKeys[4] = {"auto", "100", "125", "150"};
-    const float sw = (segBg.right - segBg.left - 6.0f) / 4.0f;
-    for (int i = 0; i < 4; ++i) {
-        const D2D1_RECT_F btn = D2D1::RectF(segBg.left + 3.0f + i * sw, segBg.top + 3.0f, segBg.left + 3.0f + (i + 1) * sw, segBg.bottom - 3.0f);
-        const bool active = (settings_.uiScale == sKeys[i]);
-        if (active) {
-            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.18f) : D2D1::ColorF(1, 1, 1, 1));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(btn, 6.0f, 6.0f), brush_.Get());
-        }
-        brush_->SetColor(active ? fg : muted);
-        rt->DrawTextW(sLabels[i], static_cast<UINT32>(wcslen(sLabels[i])), fontCenterBold_.Get(), btn, brush_.Get());
-        hits_.push_back({HitKind::ScaleSeg, btn, i});
-    }
-
-    // Divider
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
-    rt->DrawLine(D2D1::Point2F(card2.left + 14.0f, r1.bottom + 0.5f), D2D1::Point2F(card2.right - 14.0f, r1.bottom + 0.5f), brush_.Get(), 1.0f);
-
-    // Row 2: Refresh rate readout
-    const D2D1_RECT_F r2 = D2D1::RectF(card2.left, r1.bottom, card2.right, card2.bottom);
+    // Refresh rate readout
+    const D2D1_RECT_F r2 = card2;
     brush_->SetColor(fg);
     rt->DrawTextW(L"刷新率策略", 5, fontRowTitle_.Get(), D2D1::RectF(r2.left + 14.0f, r2.top + 11.0f, r2.left + 210.0f, r2.top + 31.0f), brush_.Get());
     brush_->SetColor(muted);
