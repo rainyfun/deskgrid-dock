@@ -116,6 +116,55 @@ int CountOverlaps(const RECT& rc, const std::vector<RECT>& obstacles) {
     return cnt;
 }
 
+struct BentoGrid {
+    int unitPx = 168;
+    int gapPx = 14;
+    int stepPx = 182;
+    int cols = 2;
+    int rows = 2;
+    int originX = 0;
+    int originY = 0;
+
+    BentoGrid(const RECT& wa, float scale, float unitDip, float gapDip) {
+        unitPx = (std::max)(80, static_cast<int>(std::lround(unitDip * scale)));
+        gapPx = (std::max)(6, static_cast<int>(std::lround(gapDip * scale)));
+        stepPx = unitPx + gapPx;
+        const int marginX = static_cast<int>(std::lround(28.0f * scale));
+        const int minTop = wa.top + static_cast<int>(std::lround(40.0f * scale));
+        const int maxBot = wa.bottom - static_cast<int>(std::lround(104.0f * scale));
+        const int availW = (std::max)(unitPx * 2 + gapPx, static_cast<int>(wa.right - wa.left) - marginX * 2);
+        const int availH = (std::max)(unitPx * 2 + gapPx, maxBot - minTop);
+        cols = (std::max)(2, (availW + gapPx) / stepPx);
+        rows = (std::max)(2, (availH + gapPx) / stepPx);
+        // Right-aligned origin so the rightmost widget column aligns cleanly to wa.right - marginX.
+        originX = (static_cast<int>(wa.right) - marginX) - cols * stepPx + gapPx;
+        originY = minTop;
+    }
+
+    static int SpanCols(WidgetSize sz) { return (sz == WidgetSize::S) ? 1 : 2; }
+    static int SpanRows(WidgetSize sz) { return (sz == WidgetSize::L) ? 2 : 1; }
+
+    POINT CellToPos(int col, int row) const {
+        return POINT{originX + col * stepPx, originY + row * stepPx};
+    }
+
+    RECT CellRect(int col, int row, WidgetSize sz) const {
+        const int sc = SpanCols(sz);
+        const int sr = SpanRows(sz);
+        const int x = originX + col * stepPx;
+        const int y = originY + row * stepPx;
+        return RECT{x, y, x + sc * unitPx + (sc - 1) * gapPx, y + sr * unitPx + (sr - 1) * gapPx};
+    }
+
+    std::pair<int, int> PosToNearestCell(int x, int y, WidgetSize sz) const {
+        const int maxCol = (std::max)(0, cols - SpanCols(sz));
+        const int maxRow = (std::max)(0, rows - SpanRows(sz));
+        const int col = static_cast<int>(std::lround(static_cast<double>(x - originX) / stepPx));
+        const int row = static_cast<int>(std::lround(static_cast<double>(y - originY) / stepPx));
+        return {std::clamp(col, 0, maxCol), std::clamp(row, 0, maxRow)};
+    }
+};
+
 void DrawRoundedGradient(
     ID2D1DCRenderTarget* rt,
     const D2D1_RECT_F& rc,
@@ -666,55 +715,48 @@ void DesktopWidgetsManager::ApplyDefaultLayout() {
     const RECT wa = GetPrimaryWorkArea();
     const float dpi = static_cast<float>(GetDpiForSystem());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
-    const int sPx = static_cast<int>(std::lround(kUnitDip * scale));
-    const int gPx = static_cast<int>(std::lround(kGapDip * scale));
-    const int blockW = sPx * 2 + gPx;
-    const int blockH = sPx * 2 + gPx;
-    const int marginX = static_cast<int>(std::lround(28.0f * scale));
-    const int minX = wa.left + marginX;
-    const int maxX = (std::max)(minX, static_cast<int>(wa.right - marginX - blockW));
-    const int minTop = wa.top + static_cast<int>(std::lround(40.0f * scale));
-    const int maxY = (std::max)(minTop, static_cast<int>(wa.bottom - static_cast<int>(std::lround(104.0f * scale)) - blockH));
-
+    const BentoGrid grid(wa, scale, kUnitDip, kGapDip);
     const auto obstacles = CollectDesktopIconScreenRects(scale);
 
-    int bestX = maxX;
-    int bestY = minTop;
+    int bestCol = (std::max)(0, grid.cols - 2);
+    int bestRow = 0;
     int bestHits = INT_MAX;
 
-    auto evalCandidate = [&](int cx, int cy) -> bool {
-        const int px = std::clamp(cx, minX, maxX);
-        const int py = std::clamp(cy, minTop, maxY);
-        const RECT blockRc{px, py, px + blockW, py + blockH};
+    auto evalCell = [&](int col, int row) -> bool {
+        const int c = std::clamp(col, 0, (std::max)(0, grid.cols - 2));
+        const int r = std::clamp(row, 0, (std::max)(0, grid.rows - 2));
+        const RECT blockRc = grid.CellRect(c, r, WidgetSize::L); // 2x2 block bounds
         const int hits = CountOverlaps(blockRc, obstacles);
         if (hits < bestHits) {
             bestHits = hits;
-            bestX = px;
-            bestY = py;
+            bestCol = c;
+            bestRow = r;
         }
         return bestHits == 0;
     };
 
-    // Preferred unobstructed zones: top-right, bottom-right, shifted-left top-right, top-left.
-    bool foundClear = evalCandidate(maxX, minTop)
-                   || evalCandidate(maxX, maxY)
-                   || evalCandidate(maxX - blockW - gPx, minTop)
-                   || evalCandidate(minX, minTop);
+    // Preferred unobstructed grid zones: top-right, bottom-right, shifted-left top-right, top-left.
+    bool foundClear = evalCell(grid.cols - 2, 0)
+                   || evalCell(grid.cols - 2, grid.rows - 2)
+                   || evalCell(grid.cols - 4, 0)
+                   || evalCell(0, 0);
 
-    // Fallback: scan full work area right-to-left, top-to-bottom for a clean spot.
     if (!foundClear) {
-        const int step = (std::max)(24, static_cast<int>(std::lround(32.0f * scale)));
-        for (int y = minTop; y <= maxY && !foundClear; y += step) {
-            for (int x = maxX; x >= minX && !foundClear; x -= step) {
-                foundClear = evalCandidate(x, y);
+        for (int r = 0; r <= grid.rows - 2 && !foundClear; ++r) {
+            for (int c = grid.cols - 2; c >= 0 && !foundClear; --c) {
+                foundClear = evalCell(c, r);
             }
         }
     }
 
-    cards_[0].size = WidgetSize::S; cards_[0].enabled = true; cards_[0].x = bestX;            cards_[0].y = bestY;
-    cards_[1].size = WidgetSize::S; cards_[1].enabled = true; cards_[1].x = bestX + sPx + gPx; cards_[1].y = bestY;
-    cards_[2].size = WidgetSize::S; cards_[2].enabled = true; cards_[2].x = bestX;            cards_[2].y = bestY + sPx + gPx;
-    cards_[3].size = WidgetSize::S; cards_[3].enabled = true; cards_[3].x = bestX + sPx + gPx; cards_[3].y = bestY + sPx + gPx;
+    const POINT p0 = grid.CellToPos(bestCol, bestRow);
+    const POINT p1 = grid.CellToPos(bestCol + 1, bestRow);
+    const POINT p2 = grid.CellToPos(bestCol, bestRow + 1);
+    const POINT p3 = grid.CellToPos(bestCol + 1, bestRow + 1);
+    cards_[0].size = WidgetSize::S; cards_[0].enabled = true; cards_[0].x = p0.x; cards_[0].y = p0.y;
+    cards_[1].size = WidgetSize::S; cards_[1].enabled = true; cards_[1].x = p1.x; cards_[1].y = p1.y;
+    cards_[2].size = WidgetSize::S; cards_[2].enabled = true; cards_[2].x = p2.x; cards_[2].y = p2.y;
+    cards_[3].size = WidgetSize::S; cards_[3].enabled = true; cards_[3].x = p3.x; cards_[3].y = p3.y;
 }
 
 void DesktopWidgetsManager::ResetDefaultPositions() {
@@ -924,17 +966,9 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
     const RECT wa = GetPrimaryWorkArea();
     const float dpi = moved.surface.Handle() ? static_cast<float>(GetDpiForWindow(moved.surface.Handle())) : static_cast<float>(GetDpiForSystem());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
-    const int gap = static_cast<int>(std::lround(kGapDip * scale));
-    const int minTop = wa.top + static_cast<int>(std::lround(32.0f * scale));
-    const int maxBot = wa.bottom - static_cast<int>(std::lround(88.0f * scale));
+    const BentoGrid grid(wa, scale, kUnitDip, kGapDip);
+    const auto obstacles = CollectDesktopIconScreenRects(scale);
 
-    auto sizePxOf = [&](const WidgetCard& c) -> SIZE {
-        const D2D1_SIZE_F sz = SizeDipFor(c.size);
-        return SIZE{static_cast<LONG>(std::lround(sz.width * scale)), static_cast<LONG>(std::lround(sz.height * scale))};
-    };
-    auto rectAt = [](int x, int y, SIZE sz) -> RECT {
-        return RECT{x, y, x + sz.cx, y + sz.cy};
-    };
     auto applyPos = [&](WidgetCard& c) {
         if (!c.created || !c.surface.Handle()) return;
         c.surface.SyncPosition(c.x, c.y);
@@ -947,84 +981,49 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         return false;
     };
 
-    const auto obstacles = CollectDesktopIconScreenRects(scale);
-
+    // Snap every card strictly onto the unified macOS Bento Grid so S/M/L edges always line up.
     // Desktop icons & files ALWAYS have strictly higher priority than widgets.
-    // Find nearest position with zero sibling-widget overlap AND zero desktop-icon overlap.
-    auto placeAvoidingAll = [&](WidgetCard& c, const std::vector<RECT>& placed) {
-        const SIZE sz = sizePxOf(c);
-        const int origX = c.x;
-        const int origY = c.y;
-        ClampCardToWorkArea(c);
-        const int minX = static_cast<int>(wa.left + 8);
-        const int maxX = (std::max)(minX, static_cast<int>(wa.right - sz.cx - 8));
-        const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
-
-        const RECT curRc = rectAt(c.x, c.y, sz);
-        if (!overlapsAny(curRc, placed) && CountOverlaps(curRc, obstacles) == 0) {
-            applyPos(c);
-            return rectAt(c.x, c.y, sz);
-        }
+    auto placeOnGrid = [&](WidgetCard& c, const std::vector<RECT>& placed) {
+        const auto [prefCol, prefRow] = grid.PosToNearestCell(c.x, c.y, c.size);
+        const int maxCol = (std::max)(0, grid.cols - BentoGrid::SpanCols(c.size));
+        const int maxRow = (std::max)(0, grid.rows - BentoGrid::SpanRows(c.size));
+        const POINT origPt = grid.CellToPos(prefCol, prefRow);
 
         bool found = false;
-        int bestX = c.x;
-        int bestY = c.y;
+        int bestCol = prefCol;
+        int bestRow = prefRow;
         long long bestScore = (1LL << 60);
 
-        auto tryCandidate = [&](int cx, int cy) {
-            const int px = std::clamp(cx, minX, maxX);
-            const int py = std::clamp(cy, minTop, maxY);
-            const RECT cand = rectAt(px, py, sz);
-            if (!overlapsAny(cand, placed)) {
-                const long long dist = std::llabs(static_cast<long long>(px) - origX) +
-                                       std::llabs(static_cast<long long>(py) - origY);
+        for (int r = 0; r <= maxRow; ++r) {
+            for (int col = 0; col <= maxCol; ++col) {
+                const RECT cand = grid.CellRect(col, r, c.size);
+                if (overlapsAny(cand, placed)) continue;
+                const long long dist = std::llabs(static_cast<long long>(cand.left) - origPt.x) +
+                                       std::llabs(static_cast<long long>(cand.top) - origPt.y);
                 const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 1000000LL + dist;
                 if (!found || score < bestScore) {
                     found = true;
                     bestScore = score;
-                    bestX = px;
-                    bestY = py;
+                    bestCol = col;
+                    bestRow = r;
                 }
             }
-        };
+        }
 
-        for (const auto& p : placed) {
-            tryCandidate(p.left, p.bottom + gap);
-            tryCandidate(p.left - sz.cx - gap, p.top);
-            tryCandidate(p.right + gap, p.top);
-            tryCandidate(p.left, p.top - sz.cy - gap);
-            tryCandidate(p.right - sz.cx, p.bottom + gap);
-            tryCandidate(p.left - sz.cx - gap, p.bottom - sz.cy);
-        }
-        for (const auto& ob : obstacles) {
-            if (!RectsOverlap(curRc, ob)) continue;
-            tryCandidate(ob.right + gap, origY);
-            tryCandidate(ob.left - sz.cx - gap, origY);
-            tryCandidate(origX, ob.bottom + gap);
-            tryCandidate(origX, ob.top - sz.cy - gap);
-        }
-        // Only run coarse full-area scan when adjacent candidates didn't find a 0-overlap spot.
-        if (!found || bestScore >= 1000000LL) {
-            const int step = (std::max)(20, static_cast<int>(std::lround(24.0f * scale)));
-            for (int y = minTop; y <= maxY; y += step) {
-                for (int x = maxX; x >= minX; x -= step) {
-                    tryCandidate(x, y);
-                }
-            }
-        }
-        c.x = bestX;
-        c.y = bestY;
+        const POINT snapped = grid.CellToPos(bestCol, bestRow);
+        c.x = snapped.x;
+        c.y = snapped.y;
         applyPos(c);
-        return rectAt(c.x, c.y, sz);
+        return grid.CellRect(bestCol, bestRow, c.size);
     };
 
     std::vector<RECT> placed;
     if (moved.enabled && moved.created) {
-        placed.push_back(placeAvoidingAll(moved, placed));
+        placed.push_back(placeOnGrid(moved, placed));
     }
     for (auto& c : cards_) {
         if (&c == &moved || !c.enabled || !c.created) continue;
-        placed.push_back(placeAvoidingAll(c, placed));
+        placed.push_back(placeOnGrid(c, placed));
     }
 }
 
@@ -1147,14 +1146,6 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             if (cards_[1].created) RenderCard(cards_[1], true);
             return 0;
         case WM_MOUSEMOVE: {
-            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
-            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
-            if (!card.hovering) {
-                card.hovering = true;
-                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-                TrackMouseEvent(&tme);
-                RenderCard(card, true);
-            }
             if (card.dragging) {
                 POINT cur{};
                 GetCursorPos(&cur);
@@ -1165,32 +1156,16 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 SetWindowPos(hwnd, HWND_BOTTOM, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
             }
-            (void)dx; (void)dy;
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (card.hovering) {
-                card.hovering = false;
-                RenderCard(card, true);
-            }
+            card.hovering = false;
             return 0;
         case WM_LBUTTONDOWN: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             for (auto it = card.hits.rbegin(); it != card.hits.rend(); ++it) {
                 if (!PtInRectF(it->rect, dx, dy)) continue;
-                if (it->id == "size-S" || it->id == "size-M" || it->id == "size-L") {
-                    const WidgetSize next = (it->id == "size-L") ? WidgetSize::L : (it->id == "size-M" ? WidgetSize::M : WidgetSize::S);
-                    if (card.size != next) {
-                        card.size = next;
-                        CreateOrUpdateCardWindow(card);
-                        ResolveOverlap(card);
-                        RenderCard(card, true);
-                        EnforceDesktopIconExclusion(true);
-                        SaveState();
-                    }
-                    return 0;
-                }
                 if (it->id == "cal-prev") {
                     --calMonthOffset_;
                     if (calMonthOffset_ < -12) { calMonthOffset_ = 11; --calYearOffset_; }
@@ -1973,7 +1948,6 @@ void DesktopWidgetsManager::RenderCard(WidgetCard& card, bool updateWindow) {
         case WidgetKind::Todo:    DrawTodoContent(rt, card.brush.Get(), card, w, h); break;
     }
 
-    DrawSizePill(rt, card.brush.Get(), card, w);
     card.surface.EndDrawAndPresent(updateWindow);
 }
 
