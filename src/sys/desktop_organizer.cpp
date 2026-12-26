@@ -37,6 +37,43 @@ HWND FindDesktopSysListView() {
     return defView ? FindWindowExW(defView, nullptr, L"SysListView32", nullptr) : nullptr;
 }
 
+class DesktopRedrawGuard {
+public:
+    explicit DesktopRedrawGuard(HWND lv) : lv_(lv) {
+        if (lv_ && IsWindow(lv_)) {
+            SendMessageW(lv_, WM_SETREDRAW, FALSE, 0);
+        }
+    }
+    ~DesktopRedrawGuard() {
+        Release();
+    }
+    void Release() {
+        if (lv_ && IsWindow(lv_)) {
+            SendMessageW(lv_, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(lv_, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            lv_ = nullptr;
+        }
+    }
+    DesktopRedrawGuard(const DesktopRedrawGuard&) = delete;
+    DesktopRedrawGuard& operator=(const DesktopRedrawGuard&) = delete;
+private:
+    HWND lv_ = nullptr;
+};
+
+POINT ScreenToDesktopIconClient(HWND lv, POINT screenPt) {
+    POINT clientPt = screenPt;
+    if (lv && IsWindow(lv)) {
+        ScreenToClient(lv, &clientPt);
+        const UINT dpi = GetDpiForWindow(lv);
+        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+        const int halfW = static_cast<int>(std::round(38.0f * scale));
+        const int halfH = static_cast<int>(std::round(38.0f * scale));
+        clientPt.x = (std::max)(0L, clientPt.x - halfW);
+        clientPt.y = (std::max)(0L, clientPt.y - halfH);
+    }
+    return clientPt;
+}
+
 std::wstring LowerStemOf(const std::wstring& name) {
     std::wstring s = name;
     const size_t dot = s.find_last_of(L'.');
@@ -378,15 +415,13 @@ std::unordered_map<std::wstring, POINT> DesktopOrganizer::SnapshotDesktopIconPos
         POINT clientPt{};
         if (!ReadProcessMemory(hProc, remotePt, &clientPt, sizeof(clientPt), &br) || br != sizeof(clientPt)) continue;
 
-        POINT screenPt = clientPt;
-        ClientToScreen(lv, &screenPt);
-
+        // Store RAW SysListView32 client coordinates for bit-exact restore (zero DPI/origin drift).
         std::wstring fullLower = NormalizeLower(textBuf);
         if (!fullLower.empty()) {
-            map[fullLower] = screenPt;
+            map[fullLower] = clientPt;
             const std::wstring stemLower = LowerStemOf(textBuf);
             if (!stemLower.empty() && map.find(stemLower) == map.end()) {
-                map[stemLower] = screenPt;
+                map[stemLower] = clientPt;
             }
         }
     }
@@ -396,7 +431,9 @@ std::unordered_map<std::wstring, POINT> DesktopOrganizer::SnapshotDesktopIconPos
     return map;
 }
 
-void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<std::wstring, POINT>>& targets) {
+void DesktopOrganizer::RestoreDesktopIconPositions(
+    const std::vector<std::pair<std::wstring, POINT>>& targets,
+    bool alreadyClientCoords) {
     if (targets.empty()) return;
     HWND lv = FindDesktopSysListView();
     if (!lv || !IsWindow(lv)) return;
@@ -426,10 +463,11 @@ void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<s
 
     std::unordered_map<std::wstring, POINT> wanted;
     for (const auto& [name, pt] : targets) {
+        const POINT clientPt = alreadyClientCoords ? pt : ScreenToDesktopIconClient(lv, pt);
         const std::wstring full = NormalizeLower(name);
-        if (!full.empty()) wanted[full] = pt;
+        if (!full.empty()) wanted[full] = clientPt;
         const std::wstring stem = LowerStemOf(name);
-        if (!stem.empty()) wanted[stem] = pt;
+        if (!stem.empty()) wanted[stem] = clientPt;
     }
 
     for (int i = 0; i < count; ++i) {
@@ -453,7 +491,6 @@ void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<s
         if (it == wanted.end()) continue;
 
         POINT clientPt = it->second;
-        ScreenToClient(lv, &clientPt);
         if (WriteProcessMemory(hProc, remotePt, &clientPt, sizeof(clientPt), &bw)) {
             SendMessageW(lv, LVM_SETITEMPOSITION32, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(remotePt));
         }
@@ -463,19 +500,29 @@ void DesktopOrganizer::RestoreDesktopIconPositions(const std::vector<std::pair<s
     CloseHandle(hProc);
 }
 
-void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt) {
-    NotifyAllDesktopsUpdated();
+void DesktopOrganizer::PlaceDesktopIconAtClientPoint(const std::wstring& fileName, POINT clientPt) {
+    HWND lv = FindDesktopSysListView();
     const std::wstring targetFull = NormalizeLower(fileName);
     const std::wstring targetStem = LowerStemOf(fileName);
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        Sleep(45);
+    // Poll while ListView redraw is frozen (by caller's guard) until Explorer indexes the item.
+    for (int attempt = 0; attempt < 24; ++attempt) {
         const auto pos = SnapshotDesktopIconPositions();
         if (pos.find(targetFull) != pos.end() || pos.find(targetStem) != pos.end()) {
-            RestoreDesktopIconPositions({{fileName, screenPt}});
+            RestoreDesktopIconPositions({{fileName, clientPt}}, /*alreadyClientCoords=*/true);
             return;
         }
+        Sleep(25);
     }
-    RestoreDesktopIconPositions({{fileName, screenPt}});
+    if (lv) {
+        RestoreDesktopIconPositions({{fileName, clientPt}}, /*alreadyClientCoords=*/true);
+    }
+}
+
+void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt) {
+    HWND lv = FindDesktopSysListView();
+    const POINT clientPt = ScreenToDesktopIconClient(lv, screenPt);
+    NotifyAllDesktopsUpdated();
+    PlaceDesktopIconAtClientPoint(fileName, clientPt);
 }
 
 void DesktopOrganizer::LoadManifest() {
@@ -738,6 +785,9 @@ bool DesktopOrganizer::RestoreEntryById(
     const std::wstring fileName = std::filesystem::path(copy.originalPath).filename().wstring();
     const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
 
+    HWND lv = FindDesktopSysListView();
+    DesktopRedrawGuard redrawGuard(lv);
+
     std::error_code ec;
     bool moved = MoveFileCrossVolumeSafe(copy.archivedPath, dstPath);
     if (!moved) {
@@ -748,15 +798,16 @@ bool DesktopOrganizer::RestoreEntryById(
 
     entries_.erase(it);
     SaveManifest();
+    NotifyAllDesktopsUpdated();
 
     const std::wstring restoredName = std::filesystem::path(dstPath).filename().wstring();
     if (dropScreenPt.has_value()) {
-        PlaceDesktopIconAtScreenPoint(restoredName, *dropScreenPt);
+        const POINT clientPt = ScreenToDesktopIconClient(lv, *dropScreenPt);
+        PlaceDesktopIconAtClientPoint(restoredName, clientPt);
     } else if (copy.hasDesktopPos) {
-        PlaceDesktopIconAtScreenPoint(restoredName, POINT{copy.desktopX, copy.desktopY});
-    } else {
-        NotifyAllDesktopsUpdated();
+        PlaceDesktopIconAtClientPoint(restoredName, POINT{copy.desktopX, copy.desktopY});
     }
+    redrawGuard.Release();
 
     if (outRestoredPath) *outRestoredPath = dstPath;
     return true;
@@ -774,6 +825,9 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     const auto desktop = UserDesktopDir();
     if (desktop.empty()) return false;
 
+    HWND lv = FindDesktopSysListView();
+    DesktopRedrawGuard redrawGuard(lv);
+
     const std::wstring ext = LowerExtOf(itemPath);
     std::error_code ec;
     if ((ext == L".lnk" || ext == L".url") && std::filesystem::exists(itemPath, ec) &&
@@ -782,7 +836,10 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
         const std::wstring fname = std::filesystem::path(itemPath).filename().wstring();
         const std::wstring dst = MakeUniqueDestination(desktop, fname);
         if (MoveFileCrossVolumeSafe(itemPath, dst)) {
-            PlaceDesktopIconAtScreenPoint(std::filesystem::path(dst).filename().wstring(), dropScreenPt);
+            NotifyAllDesktopsUpdated();
+            PlaceDesktopIconAtClientPoint(std::filesystem::path(dst).filename().wstring(),
+                                          ScreenToDesktopIconClient(lv, dropScreenPt));
+            redrawGuard.Release();
             if (outRestoredPath) *outRestoredPath = dst;
             return true;
         }
@@ -797,7 +854,10 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     }
     const std::wstring dstLnk = MakeUniqueDestination(desktop, safeName + L".lnk");
     if (CreateDesktopShortcut(itemPath, dstLnk)) {
-        PlaceDesktopIconAtScreenPoint(std::filesystem::path(dstLnk).filename().wstring(), dropScreenPt);
+        NotifyAllDesktopsUpdated();
+        PlaceDesktopIconAtClientPoint(std::filesystem::path(dstLnk).filename().wstring(),
+                                      ScreenToDesktopIconClient(lv, dropScreenPt));
+        redrawGuard.Release();
         if (outRestoredPath) *outRestoredPath = dstLnk;
         return true;
     }
@@ -806,6 +866,9 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
 
 int DesktopOrganizer::RestoreAllToDesktop() {
     if (entries_.empty()) return 0;
+    HWND lv = FindDesktopSysListView();
+    DesktopRedrawGuard redrawGuard(lv);
+
     std::vector<std::pair<std::wstring, POINT>> posTargets;
     std::vector<OrganizedEntry> remaining;
     struct PendingRestore {
@@ -858,9 +921,23 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     NotifyAllDesktopsUpdated();
 
     if (!posTargets.empty()) {
-        Sleep(160);
-        RestoreDesktopIconPositions(posTargets);
+        // Poll while redraw is frozen until ALL restored items are indexed by Explorer (up to 1200ms).
+        for (int attempt = 0; attempt < 48; ++attempt) {
+            const auto snap = SnapshotDesktopIconPositions();
+            size_t found = 0;
+            for (const auto& [name, pt] : posTargets) {
+                (void)pt;
+                if (snap.find(NormalizeLower(name)) != snap.end() ||
+                    snap.find(LowerStemOf(name)) != snap.end()) {
+                    ++found;
+                }
+            }
+            if (found >= posTargets.size()) break;
+            Sleep(25);
+        }
+        RestoreDesktopIconPositions(posTargets, /*alreadyClientCoords=*/true);
     }
+    redrawGuard.Release();
     return restored;
 }
 

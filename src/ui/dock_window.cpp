@@ -3766,17 +3766,8 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         return;
     }
 
-    if (slots_[static_cast<size_t>(idx)].isOrganizer) {
+    if (slots_[static_cast<size_t>(idx)].isOrganizer || slots_[static_cast<size_t>(idx)].isSettings) {
         pressSlotIndex_ = -1;
-        HideWindowSwitcher();
-        ToggleOrganizerPopup();
-        return;
-    }
-
-    if (slots_[static_cast<size_t>(idx)].isSettings) {
-        pressSlotIndex_ = -1;
-        HideWindowSwitcher();
-        if (onOpenSettings_) onOpenSettings_();
         return;
     }
 

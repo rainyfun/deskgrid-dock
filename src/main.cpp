@@ -452,7 +452,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::DesktopOrganizer::Instance().LoadManifest();
     dg::AppConfig cfg;
     if (!dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg)) {
-        dg::Logger::Instance().Warn("Failed to load config, using empty default");
+        dg::Logger::Instance().Warn("Failed to load config, using default with This PC");
+    }
+    if (cfg.items.empty()) {
+        cfg.items.push_back(dg::DockItem{"explorer", "app", "此电脑", "explorer.exe", nlohmann::json::object()});
     }
 
     // 2. Apply taskbar Zero-Flash Triple Shield FIRST (before registering top AppBar).

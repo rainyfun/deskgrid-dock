@@ -42,6 +42,194 @@ constexpr UINT kCmdOpen = 1;
 constexpr UINT kCmdPin = 2;
 constexpr UINT kCmdRestore = 3;
 
+struct OrgMenuEntry {
+    UINT id = 0;
+    std::wstring label;
+    bool separator = false;
+    bool accent = false;
+};
+
+struct OrgGlassMenuState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    std::vector<OrgMenuEntry> items;
+    bool isDark = false;
+    int hovered = -1;
+    UINT chosen = 0;
+    bool done = false;
+    bool wasOutsideDown = false;
+    ULONGLONG openedAt = 0;
+    float winW = 196.0f;
+    float winH = 120.0f;
+    std::vector<D2D1_RECT_F> itemRects;
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font;
+
+    static constexpr float kPad = 14.0f;
+    static constexpr float kItemH = 34.0f;
+    static constexpr float kSepH = 9.0f;
+    static constexpr float kInnerPad = 6.0f;
+    static constexpr UINT_PTR kTimerOutside = 1;
+
+    void ComputeLayout() {
+        float h = kInnerPad * 2.0f;
+        for (const auto& it : items) h += it.separator ? kSepH : kItemH;
+        winW = 166.0f + kPad * 2.0f;
+        winH = h + kPad * 2.0f;
+    }
+
+    void Render() {
+        if (!surface.RenderTarget() || !ctx) return;
+        ID2D1DCRenderTarget* rt = surface.BeginDraw();
+        if (!rt) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        if (!font) {
+            ctx->DWriteFactory()->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"zh-CN", &font);
+            if (font) {
+                font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        const D2D1_RECT_F card = D2D1::RectF(kPad, kPad - 1.0f, winW - kPad, winH - kPad - 1.0f);
+        const float r = 13.0f;
+
+        // Silky 6-pass pure-black shadow
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh shs[] = {
+            {6.5f, 6.0f, 4.2f, isDark ? 0.014f : 0.010f},
+            {5.0f, 4.5f, 3.2f, isDark ? 0.018f : 0.013f},
+            {3.6f, 3.2f, 2.3f, isDark ? 0.022f : 0.016f},
+            {2.4f, 2.1f, 1.5f, isDark ? 0.026f : 0.019f},
+            {1.4f, 1.2f, 0.9f, isDark ? 0.030f : 0.022f},
+            {0.7f, 0.6f, 0.5f, isDark ? 0.034f : 0.025f},
+        };
+        for (const auto& s : shs) {
+            brush->SetColor(D2D1::ColorF(0, 0, 0, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f,
+                                              card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f),
+                                  r + s.ex * 0.4f, r + s.ey * 0.4f),
+                brush.Get());
+        }
+
+        // Frosted liquid glass body
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, isDark ? Rgba(42, 47, 59, 0.96f) : Rgba(252, 253, 255, 0.97f)},
+            {1.0f, isDark ? Rgba(26, 30, 40, 0.95f) : Rgba(238, 243, 251, 0.96f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
+            ComPtr<ID2D1LinearGradientBrush> gb;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(card.left, card.top), D2D1::Point2F(card.left, card.bottom)),
+                    sc.Get(), &gb)) && gb) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(card, r, r), gb.Get());
+            }
+        }
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.94f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.8f, card.top + 0.8f, card.right - 0.8f, card.bottom - 0.8f), r - 0.8f, r - 0.8f), brush.Get(), 1.0f);
+        brush->SetColor(isDark ? Rgba(0, 0, 0, 0.40f) : Rgba(15, 23, 42, 0.09f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, r, r), brush.Get(), 0.9f);
+
+        itemRects.assign(items.size(), D2D1::RectF());
+        float y = card.top + kInnerPad;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.separator) {
+                brush->SetColor(isDark ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
+                rt->DrawLine(D2D1::Point2F(card.left + 12.0f, y + kSepH * 0.5f),
+                             D2D1::Point2F(card.right - 12.0f, y + kSepH * 0.5f), brush.Get(), 1.0f);
+                y += kSepH;
+                continue;
+            }
+            const D2D1_RECT_F rc = D2D1::RectF(card.left + 6.0f, y, card.right - 6.0f, y + kItemH);
+            itemRects[i] = rc;
+            const bool hov = (hovered == static_cast<int>(i));
+            if (hov) {
+                brush->SetColor(Rgba(0, 122, 255, isDark ? 0.88f : 0.92f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rc, 8.0f, 8.0f), brush.Get());
+            }
+            brush->SetColor(hov ? D2D1::ColorF(1, 1, 1, 1)
+                                : (isDark ? Rgba(241, 245, 249, 0.96f) : Rgba(15, 23, 42, 0.94f)));
+            rt->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()), font.Get(),
+                          D2D1::RectF(rc.left + 12.0f, rc.top, rc.right - 10.0f, rc.bottom), brush.Get());
+            y += kItemH;
+        }
+        surface.EndDrawAndPresent(true);
+    }
+};
+
+LRESULT CALLBACK OrgGlassMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    OrgGlassMenuState* st = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<OrgGlassMenuState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+    } else {
+        st = reinterpret_cast<OrgGlassMenuState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->done = true; return 0; }
+            break;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            int next = -1;
+            for (size_t i = 0; i < st->itemRects.size(); ++i) {
+                if (!st->items[i].separator && PtInRectF(st->itemRects[i], dx, dy)) {
+                    next = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (next != st->hovered) { st->hovered = next; st->Render(); }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            for (size_t i = 0; i < st->itemRects.size(); ++i) {
+                if (!st->items[i].separator && PtInRectF(st->itemRects[i], dx, dy)) {
+                    st->chosen = st->items[i].id;
+                    break;
+                }
+            }
+            st->done = true;
+            return 0;
+        }
+        case WM_TIMER:
+            if (wParam == OrgGlassMenuState::kTimerOutside) {
+                const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                                  (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (st->wasOutsideDown) {
+                    if (!down) st->wasOutsideDown = false;
+                } else if (down && GetTickCount64() - st->openedAt > 80) {
+                    POINT cur{};
+                    GetCursorPos(&cur);
+                    RECT rc{};
+                    GetWindowRect(hwnd, &rc);
+                    if (!PtInRect(&rc, cur)) st->done = true;
+                }
+            }
+            return 0;
+        case WM_KILLFOCUS:
+            st->done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 } // namespace
 
 OrganizerPopup::OrganizerPopup(D2DContext& ctx)
@@ -296,20 +484,71 @@ ID2D1Bitmap* OrganizerPopup::GetOrLoadIcon(const OrganizedEntry& e) {
 }
 
 void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT screenPt) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开");
+    OrgGlassMenuState st;
+    st.ctx = &ctx_;
+    st.isDark = isDark_;
+    st.items.push_back({kCmdOpen, L"打开"});
     if (!entry.pinnedToDock) {
-        AppendMenuW(menu, MF_STRING, kCmdPin, L"固定到 Dock 栏");
+        st.items.push_back({kCmdPin, L"固定到 Dock 栏"});
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdRestore, L"还原到桌面");
+    st.items.push_back({0, L"", true});
+    st.items.push_back({kCmdRestore, L"还原到桌面"});
+    st.ComputeLayout();
+
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const int pxW = static_cast<int>(std::ceil(st.winW * scale));
+    const int pxH = static_cast<int>(std::ceil(st.winH * scale));
+    const int pad = static_cast<int>(std::round(OrgGlassMenuState::kPad * scale));
+    int x = screenPt.x - pad;
+    int y = screenPt.y - pad;
+    x = std::clamp(x, static_cast<int>(mi.rcMonitor.left) + 4 - pad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - pxW - 4 + pad));
+    y = std::clamp(y, static_cast<int>(mi.rcMonitor.top) + 4 - pad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom) - pxH - 4 + pad));
 
     KillTimer(surface_.Handle(), kTimerOutside);
-    SetForegroundWindow(surface_.Handle());
-    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, surface_.Handle(), nullptr);
-    DestroyMenu(menu);
-    if (visible_) SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+    if (FAILED(st.surface.Create(
+            ctx_, hInstance_,
+            L"DeskGridNativeV2_OrgGlassMenu",
+            L"OrganizerMenu",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &OrgGlassMenuWndProc,
+            &st))) {
+        if (visible_) SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+        return;
+    }
+    st.surface.SetDpi(surface_.Dpi());
+    st.openedAt = GetTickCount64();
+    st.wasOutsideDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    st.Render();
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), OrgGlassMenuState::kTimerOutside, 20, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(st.surface.Handle(), OrgGlassMenuState::kTimerOutside);
+    const UINT cmd = st.chosen;
+    st.brush.Reset();
+    st.font.Reset();
+    st.surface.Destroy();
+
+    if (visible_ && surface_.Handle()) {
+        SetForegroundWindow(surface_.Handle());
+        SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+    }
 
     if (cmd == kCmdOpen) {
         if (callbacks_.onLaunchEntry) callbacks_.onLaunchEntry(entry);

@@ -48,7 +48,8 @@ public:
 
     static std::unordered_map<std::wstring, POINT> SnapshotDesktopIconPositions();
     static void PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt);
-    static void RestoreDesktopIconPositions(const std::vector<std::pair<std::wstring, POINT>>& targets);
+    static void PlaceDesktopIconAtClientPoint(const std::wstring& fileName, POINT clientPt);
+    static void RestoreDesktopIconPositions(const std::vector<std::pair<std::wstring, POINT>>& targets, bool alreadyClientCoords = true);
 
     void LoadManifest();
     bool SaveManifest() const;
