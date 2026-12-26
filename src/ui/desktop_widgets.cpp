@@ -949,15 +949,9 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
 
     const auto obstacles = CollectDesktopIconScreenRects(scale);
 
-    std::vector<RECT> placed;
-    if (moved.enabled && moved.created) {
-        ClampCardToWorkArea(moved);
-        applyPos(moved);
-        placed.push_back(rectAt(moved.x, moved.y, sizePxOf(moved)));
-    }
-
-    for (auto& c : cards_) {
-        if (&c == &moved || !c.enabled || !c.created) continue;
+    // Desktop icons & files ALWAYS have strictly higher priority than widgets.
+    // Find nearest position with zero sibling-widget overlap AND zero desktop-icon overlap.
+    auto placeAvoidingAll = [&](WidgetCard& c, const std::vector<RECT>& placed) {
         const SIZE sz = sizePxOf(c);
         const int origX = c.x;
         const int origY = c.y;
@@ -966,10 +960,10 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         const int maxX = (std::max)(minX, static_cast<int>(wa.right - sz.cx - 8));
         const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
 
-        if (!overlapsAny(rectAt(c.x, c.y, sz), placed)) {
+        const RECT curRc = rectAt(c.x, c.y, sz);
+        if (!overlapsAny(curRc, placed) && CountOverlaps(curRc, obstacles) == 0) {
             applyPos(c);
-            placed.push_back(rectAt(c.x, c.y, sz));
-            continue;
+            return rectAt(c.x, c.y, sz);
         }
 
         bool found = false;
@@ -984,7 +978,7 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
             if (!overlapsAny(cand, placed)) {
                 const long long dist = std::llabs(static_cast<long long>(px) - origX) +
                                        std::llabs(static_cast<long long>(py) - origY);
-                const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 100000LL + dist;
+                const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 1000000LL + dist;
                 if (!found || score < bestScore) {
                     found = true;
                     bestScore = score;
@@ -1002,7 +996,15 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
             tryCandidate(p.right - sz.cx, p.bottom + gap);
             tryCandidate(p.left - sz.cx - gap, p.bottom - sz.cy);
         }
-        if (!found) {
+        for (const auto& ob : obstacles) {
+            if (!RectsOverlap(curRc, ob)) continue;
+            tryCandidate(ob.right + gap, origY);
+            tryCandidate(ob.left - sz.cx - gap, origY);
+            tryCandidate(origX, ob.bottom + gap);
+            tryCandidate(origX, ob.top - sz.cy - gap);
+        }
+        // Only run coarse full-area scan when adjacent candidates didn't find a 0-overlap spot.
+        if (!found || bestScore >= 1000000LL) {
             const int step = (std::max)(20, static_cast<int>(std::lround(24.0f * scale)));
             for (int y = minTop; y <= maxY; y += step) {
                 for (int x = maxX; x >= minX; x -= step) {
@@ -1013,22 +1015,37 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         c.x = bestX;
         c.y = bestY;
         applyPos(c);
-        placed.push_back(rectAt(c.x, c.y, sz));
+        return rectAt(c.x, c.y, sz);
+    };
+
+    std::vector<RECT> placed;
+    if (moved.enabled && moved.created) {
+        placed.push_back(placeAvoidingAll(moved, placed));
+    }
+    for (auto& c : cards_) {
+        if (&c == &moved || !c.enabled || !c.created) continue;
+        placed.push_back(placeAvoidingAll(c, placed));
     }
 }
 
 void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
+    // Desktop icons & files have strictly higher priority than widgets.
+    // NEVER move desktop icons — if an icon now occupies a widget's space, the WIDGET yields instead!
     if (!enabled_) return;
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
     (void)forceAll;
     const float dpi = static_cast<float>(GetDpiForSystem());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
-    const int pad = static_cast<int>(std::lround(8.0f * scale));
-    for (const auto& c : cards_) {
+    const auto obstacles = CollectDesktopIconScreenRects(scale);
+    if (obstacles.empty()) return;
+
+    for (auto& c : cards_) {
         if (!c.enabled || !c.created || !c.surface.Handle()) continue;
         RECT rc{};
-        if (GetWindowRect(c.surface.Handle(), &rc)) {
-            RECT excl{rc.left - pad, rc.top - pad, rc.right + pad, rc.bottom + pad};
-            AppLauncher::PushDesktopIconsOutOfRect(excl);
+        if (GetWindowRect(c.surface.Handle(), &rc) && CountOverlaps(rc, obstacles) > 0) {
+            ResolveOverlap(c);
+            SaveState();
+            return;
         }
     }
 }
@@ -1198,12 +1215,6 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 }
                 if (it->id == "todo-toggle" && it->index >= 0 && it->index < static_cast<int>(todos_.size())) {
                     todos_[static_cast<size_t>(it->index)].done = !todos_[static_cast<size_t>(it->index)].done;
-                    SaveState();
-                    RenderCard(card, true);
-                    return 0;
-                }
-                if (it->id == "todo-clear-all") {
-                    todos_.clear();
                     SaveState();
                     RenderCard(card, true);
                     return 0;
@@ -1883,17 +1894,9 @@ void DesktopWidgetsManager::DrawTodoContent(
 
     br->SetColor(muted);
     const wchar_t* hdr = (card.size == WidgetSize::S) ? L"待办" : L"待办清单";
-    rt->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), fontKicker_.Get(), D2D1::RectF(14.0f, 12.0f, w - 84.0f, 28.0f), br);
+    rt->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), fontKicker_.Get(), D2D1::RectF(14.0f, 12.0f, w - 58.0f, 28.0f), br);
     br->SetColor(Rgba(16, 185, 129));
-    rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontValRight_.Get(), D2D1::RectF(w - 50.0f, 12.0f, w - 14.0f, 28.0f), br);
-    if (!todos_.empty()) {
-        const D2D1_RECT_F clearBtn = D2D1::RectF(w - 86.0f, 11.0f, w - 52.0f, 28.0f);
-        br->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(clearBtn, 6.0f, 6.0f), br);
-        br->SetColor(isDark_ ? Rgba(252, 165, 165, 0.92f) : Rgba(220, 38, 38, 0.88f));
-        rt->DrawTextW(L"清空", 2, fontTinyCenter_.Get(), clearBtn, br);
-        card.hits.push_back({"todo-clear-all", clearBtn, 0});
-    }
+    rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontValRight_.Get(), D2D1::RectF(w - 64.0f, 12.0f, w - 14.0f, 28.0f), br);
 
     float startY = 38.0f;
     if (card.size == WidgetSize::L) {
