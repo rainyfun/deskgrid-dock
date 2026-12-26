@@ -2617,7 +2617,7 @@ void DockWindow::OnPollTick() {
             }
         }
 
-        // Disambiguate duplicate titles (e.g. two "微信" or "QQ" accounts) with (1), (2), ...
+        // Disambiguate duplicate titles (e.g. two "QQ" or "微信" accounts where OS tooltip is empty/generic).
         auto itMap = nextMap.find(t.id);
         if (itMap != nextMap.end() && itMap->second.windows.size() >= 2) {
             std::unordered_map<std::wstring, int> totalCount;
@@ -2626,7 +2626,7 @@ void DockWindow::OnPollTick() {
             for (auto& w : itMap->second.windows) {
                 if (totalCount[w.title] >= 2) {
                     const int idxNum = ++seen[w.title];
-                    w.title += L" (" + std::to_wstring(idxNum) + L")";
+                    w.title += (w.isTrayOnly ? L" · 账号 " : L" · 窗口 ") + std::to_wstring(idxNum);
                 }
             }
         }

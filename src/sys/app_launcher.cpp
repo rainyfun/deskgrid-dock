@@ -125,7 +125,9 @@ BOOL CALLBACK EnumAppWindowsProc(HWND hwnd, LPARAM lParam) {
         bool matched = false;
         if (!t.resolvedExePath.empty() && _wcsicmp(exeLower.c_str(), t.resolvedExePath.c_str()) == 0) {
             matched = true;
-        } else if (!t.exeBaseNameLower.empty() && baseLower == t.exeBaseNameLower) {
+        } else if (!t.exeBaseNameLower.empty() &&
+                   (baseLower == t.exeBaseNameLower ||
+                    (t.exeBaseNameLower == L"qq.exe" && baseLower == L"qqex.exe"))) {
             // Avoid matching generic launcher helpers like rundll32/cmd/powershell unless exact path matches.
             if (t.exeBaseNameLower != L"cmd.exe" &&
                 t.exeBaseNameLower != L"powershell.exe" &&

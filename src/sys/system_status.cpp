@@ -1393,7 +1393,8 @@ const TrayIconEntry* SystemStatus::FindTrayIconForExe(
             _wcsicmp(it.exePath.c_str(), resolvedExePath.c_str()) == 0) {
             return &it;
         }
-        if (!exeBaseLower.empty() && itemBase == exeBaseLower &&
+        if (!exeBaseLower.empty() &&
+            (itemBase == exeBaseLower || (exeBaseLower == L"qq.exe" && itemBase == L"qqex.exe")) &&
             exeBaseLower != L"cmd.exe" && exeBaseLower != L"powershell.exe" && exeBaseLower != L"rundll32.exe") {
             return &it;
         }
@@ -1414,7 +1415,8 @@ std::vector<TrayIconEntry> SystemStatus::FindAllTrayIconsForExe(
         if (!resolvedExePath.empty() && !it.exePath.empty() &&
             _wcsicmp(it.exePath.c_str(), resolvedExePath.c_str()) == 0) {
             matched = true;
-        } else if (!exeBaseLower.empty() && itemBase == exeBaseLower &&
+        } else if (!exeBaseLower.empty() &&
+                   (itemBase == exeBaseLower || (exeBaseLower == L"qq.exe" && itemBase == L"qqex.exe")) &&
                    exeBaseLower != L"cmd.exe" && exeBaseLower != L"powershell.exe" && exeBaseLower != L"rundll32.exe") {
             matched = true;
         }
