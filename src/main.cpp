@@ -225,6 +225,7 @@ int RunRenderSettingsPreview(
     if (tabName == L"appearance") tab = dg::SettingsTab::Appearance;
     else if (tabName == L"bars") tab = dg::SettingsTab::Bars;
     else if (tabName == L"system") tab = dg::SettingsTab::System;
+    else if (tabName == L"shortcuts") tab = dg::SettingsTab::Shortcuts;
     else if (tabName == L"about") tab = dg::SettingsTab::About;
 
     dg::SettingsWindow sw(ctx);

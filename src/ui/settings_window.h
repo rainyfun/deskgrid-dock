@@ -18,6 +18,7 @@ enum class SettingsTab {
     Dock,
     Bars,
     System,
+    Shortcuts,
     About,
 };
 
@@ -99,6 +100,7 @@ private:
     void DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabBars(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabSystem(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
+    void DrawTabShortcuts(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
     void DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& body);
 
     D2DContext& ctx_;
@@ -111,6 +113,7 @@ private:
     bool created_ = false;
     bool visible_ = false;
     bool isDark_ = false;
+    bool hasCustomPosition_ = false;
 
     std::vector<HitRect> hits_;
     HitKind hoverKind_ = HitKind::None;
@@ -129,6 +132,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontSection_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontRowTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontRowSub_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontWrapSub_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontCenterBold_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontValueRight_;

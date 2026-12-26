@@ -350,6 +350,7 @@ constexpr int kDockActOpenLoc = 1;
 constexpr int kDockActRename = 2;
 constexpr int kDockActRemove = 3;
 constexpr int kDockActNewWin = 4;
+constexpr int kDockActOpenSettings = 5;
 
 void DrawLiquidGlassMenuCard(
     ID2D1DCRenderTarget* rt,
@@ -650,21 +651,26 @@ int ShowDockItemGlassMenu(
     bool isDark,
     bool canNewWindow,
     bool canOpenLocation,
-    bool canRemove) {
+    bool canRemove,
+    bool settingsOnly = false) {
     DockCtxMenuState st;
     st.ctx = &ctx;
     st.isDark = isDark;
-    if (canNewWindow) {
-        st.items.push_back({kDockActNewWin, L"新开窗口"});
-        st.items.push_back({0, L"", true});
-    }
-    if (canOpenLocation) {
-        st.items.push_back({kDockActOpenLoc, L"打开文件所在位置"});
-    }
-    st.items.push_back({kDockActRename, L"重命名…"});
-    if (canRemove) {
-        st.items.push_back({0, L"", true});
-        st.items.push_back({kDockActRemove, L"从 Dock 移除", false, true});
+    if (settingsOnly) {
+        st.items.push_back({kDockActOpenSettings, L"打开设置…"});
+    } else {
+        if (canNewWindow) {
+            st.items.push_back({kDockActNewWin, L"新开窗口"});
+            st.items.push_back({0, L"", true});
+        }
+        if (canOpenLocation) {
+            st.items.push_back({kDockActOpenLoc, L"打开文件所在位置"});
+        }
+        st.items.push_back({kDockActRename, L"重命名…"});
+        if (canRemove) {
+            st.items.push_back({0, L"", true});
+            st.items.push_back({kDockActRemove, L"从 Dock 移除", false, true});
+        }
     }
     st.ComputeLayout();
 
@@ -3369,6 +3375,35 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
+        // Right-clicking empty Dock shelf / divider opens a clean 1-item Settings menu.
+        const double winDipW = static_cast<double>(surface_.Width()) / surface_.Scale();
+        const double winDipH = static_cast<double>(surface_.Height()) / surface_.Scale();
+        std::vector<int> divs;
+        if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+        std::vector<double> curSizes;
+        curSizes.reserve(slots_.size());
+        for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+        const double outerSpan = magnify::DockOuterSpan(curSizes, divs);
+        const double shelfLeft = winDipW * 0.5 - outerSpan * 0.5 - 14.0;
+        const double shelfRight = winDipW * 0.5 + outerSpan * 0.5 + 14.0;
+        const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
+        const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
+        if (dipX >= shelfLeft && dipX <= shelfRight && dipY >= shelfTop && dipY <= shelfBottom + 4.0) {
+            HideWindowSwitcher();
+            POINT screenPt{px, py};
+            ClientToScreen(surface_.Handle(), &screenPt);
+            pressSlotIndex_ = -1;
+            const int act = ShowDockItemGlassMenu(
+                ctx_, hInstance_, surface_.Handle(), screenPt, isDark_,
+                /*canNewWindow=*/false,
+                /*canOpenLocation=*/false,
+                /*canRemove=*/false,
+                /*settingsOnly=*/true);
+            pressSlotIndex_ = -1;
+            if (act == kDockActOpenSettings && onOpenSettings_) {
+                onOpenSettings_();
+            }
+        }
         return;
     }
 
@@ -3648,7 +3683,8 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (lParam == WM_RBUTTONUP) {
                 ShowTrayContextMenu();
             } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
-                ShowAndRaise();
+                if (onOpenSettings_) onOpenSettings_();
+                else ShowAndRaise();
             }
             return 0;
         case WM_ENDSESSION:

@@ -34,6 +34,7 @@ public:
 
     HRESULT Resize(int width, int height);
     void SetPosition(int x, int y);
+    void SyncPosition(int x, int y);
     void SetBounds(int x, int y, int width, int height);
     void SetDpi(float dpi);
 

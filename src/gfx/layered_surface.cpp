@@ -182,6 +182,11 @@ void LayeredSurface::SetPosition(int x, int y) {
     }
 }
 
+void LayeredSurface::SyncPosition(int x, int y) {
+    x_ = x;
+    y_ = y;
+}
+
 void LayeredSurface::SetBounds(int x, int y, int width, int height) {
     x_ = x;
     y_ = y;

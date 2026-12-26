@@ -628,7 +628,6 @@ void MenuBarWindow::BuildBarHitLayout(float winW) {
         pushRight("weather", 22.0f + labelW + 8.0f);
     }
     pushRight("control", 28.0f);
-    pushRight("settings", 28.0f);
     pushRight("volume", 28.0f);
     if (battery_.hasBattery) {
         pushRight("battery", 62.0f);
@@ -809,10 +808,6 @@ void MenuBarWindow::OnLeftButtonUp(int px, int py) {
             else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
             else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
             else if (h.id == "control") OpenPopup(MenuBarPopup::ControlCenter);
-            else if (h.id == "settings") {
-                ClosePopup();
-                if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
-            }
             else if (h.id == "clock") OpenPopup(MenuBarPopup::Clock);
             else if (h.id == "weather") OpenPopup(MenuBarPopup::Weather);
             else if (h.id == "ime") {
@@ -994,6 +989,10 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
             ss.ActivateTrayIcon(entry, true, &anchorPt);
         } else {
             ClosePopup();
+            if (entry.ownerPid == GetCurrentProcessId()) {
+                if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
+                return;
+            }
             ss.ActivateTrayIcon(entry, false);
         }
         return;
@@ -3761,19 +3760,6 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
             DrawVolumeGlyph(rt, cx, cy, 15.0f, volume_.volume, volume_.muted, fg);
         } else if (h.id == "control") {
             DrawControlCenterGlyph(rt, cx, cy, fg);
-        } else if (h.id == "settings") {
-            brush_->SetColor(fg);
-            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 4.6f, 4.6f), brush_.Get(), 1.45f);
-            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.0f, 2.0f), brush_.Get(), 1.25f);
-            for (int ti = 0; ti < 8; ++ti) {
-                const float ang = static_cast<float>(ti) * 0.78539816f;
-                const float ca = std::cos(ang);
-                const float sa = std::sin(ang);
-                rt->DrawLine(
-                    D2D1::Point2F(cx + ca * 4.9f, cy + sa * 4.9f),
-                    D2D1::Point2F(cx + ca * 6.8f, cy + sa * 6.8f),
-                    brush_.Get(), 1.7f);
-            }
         } else if (h.id == "weather") {
             DrawWeatherGlyph(rt, h.rect.left + 13.0f, cy, 14.0f, weather_.ok ? weather_.wmoCode : 2, weather_.ok ? weather_.isDay : true);
             std::wstring pillTxt = L"天气";
