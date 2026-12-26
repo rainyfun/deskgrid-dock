@@ -18,10 +18,12 @@
 #include "app/logger.h"
 #include "app/single_instance.h"
 #include "gfx/d2d_context.h"
+#include "sys/desktop_organizer.h"
 #include "sys/system_status.h"
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
 #include "ui/menubar_window.h"
+#include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
 
 namespace {
@@ -54,6 +56,7 @@ int RunSmoke(HINSTANCE hInstance) {
         return 2;
     }
 
+    dg::DesktopOrganizer::Instance().LoadManifest();
     dg::AppConfig cfg;
     std::string cfgErr;
     const bool cfgOk = dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg, &cfgErr);
@@ -139,6 +142,7 @@ int RunRenderPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forc
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
 
+    dg::DesktopOrganizer::Instance().LoadManifest();
     dg::AppConfig cfg;
     if (!dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg)) return 3;
     cfg.settings.theme = forceDark ? "dark" : "light";
@@ -267,6 +271,15 @@ bool ParseHotkeyString(const std::string& spec, UINT& outMods, UINT& outVk) {
     return false;
 }
 
+int RunRenderOrganizerPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::OrganizerPopup op(ctx);
+    const bool ok = op.RenderPreview(hInstance, forceDark, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderSettingsPreview(
     HINSTANCE hInstance,
     const std::wstring& outPath,
@@ -275,6 +288,7 @@ int RunRenderSettingsPreview(
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
 
+    dg::DesktopOrganizer::Instance().LoadManifest();
     dg::AppConfig cfg;
     dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg);
 
@@ -318,6 +332,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderMenuBarPreview = false;
     bool renderWifiDlgPreview = false;
     bool renderSettingsPreview = false;
+    bool renderOrganizerPreview = false;
+    bool restoreDesktopAndExit = false;
     bool forceDark = false;
     bool showError = false;
     int hoverIndex = 11;
@@ -342,6 +358,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             } else if (arg == L"--render-settings-preview" && i + 1 < argc) {
                 renderSettingsPreview = true;
                 previewPath = argv[++i];
+            } else if (arg == L"--render-organizer-preview" && i + 1 < argc) {
+                renderOrganizerPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--restore-desktop") {
+                restoreDesktopAndExit = true;
             } else if (arg == L"--tab" && i + 1 < argc) {
                 tabName = argv[++i];
             } else if (arg == L"--popup" && i + 1 < argc) {
@@ -381,6 +402,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (restoreDesktopAndExit) {
+        dg::DesktopOrganizer::Instance().LoadManifest();
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}}.dump() + "\n");
+        if (comOwned) OleUninitialize();
+        return 0;
+    }
+
+    if (renderOrganizerPreview) {
+        const int rc = RunRenderOrganizerPreview(hInstance, previewPath, forceDark);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
     if (renderSettingsPreview) {
         const int rc = RunRenderSettingsPreview(hInstance, previewPath, forceDark, tabName);
         if (comOwned) OleUninitialize();
@@ -405,6 +440,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    dg::DesktopOrganizer::Instance().LoadManifest();
     dg::AppConfig cfg;
     if (!dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg)) {
         dg::Logger::Instance().Warn("Failed to load config, using empty default");

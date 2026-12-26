@@ -1122,7 +1122,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
-        if (dock_) dock_->SetTrashDragHover(false);
+        if (dock_) dock_->SetDropZoneHover(DockDropZone::None);
         return S_OK;
     }
 
@@ -1131,9 +1131,10 @@ public:
         *pdwEffect = DROPEFFECT_NONE;
         if (!dock_ || !pDataObj) return S_OK;
 
-        dock_->SetTrashDragHover(false);
         const POINT screenPt{pt.x, pt.y};
-        if (!dock_->IsScreenPointOnTrash(screenPt)) {
+        const DockDropZone zone = dock_->ClassifyDropZone(screenPt);
+        dock_->SetDropZoneHover(DockDropZone::None);
+        if (zone == DockDropZone::None) {
             return S_OK;
         }
 
@@ -1159,7 +1160,13 @@ public:
                 }
                 GlobalUnlock(stg.hGlobal);
                 if (!paths.empty()) {
-                    dock_->HandleDroppedFilesOnTrash(paths);
+                    if (zone == DockDropZone::Trash) {
+                        dock_->HandleDroppedFilesOnTrash(paths);
+                    } else if (zone == DockDropZone::Organizer) {
+                        dock_->HandleDroppedFilesOnOrganizer(paths);
+                    } else if (zone == DockDropZone::AppZone) {
+                        dock_->HandleDroppedFilesOnDock(paths);
+                    }
                     *pdwEffect = DROPEFFECT_MOVE;
                 }
             }
@@ -1172,9 +1179,9 @@ private:
     HRESULT UpdateEffect(POINTL pt, DWORD* pdwEffect) {
         if (!pdwEffect) return E_POINTER;
         const POINT screenPt{pt.x, pt.y};
-        const bool onTrash = (dock_ && dock_->IsScreenPointOnTrash(screenPt));
-        if (dock_) dock_->SetTrashDragHover(onTrash);
-        *pdwEffect = onTrash ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+        const DockDropZone zone = dock_ ? dock_->ClassifyDropZone(screenPt) : DockDropZone::None;
+        if (dock_) dock_->SetDropZoneHover(zone);
+        *pdwEffect = (zone != DockDropZone::None) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
         return S_OK;
     }
 
@@ -1908,6 +1915,10 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
 void DockWindow::Destroy() {
     animRunning_ = false;
     HideWindowSwitcher();
+    if (organizerPopup_) {
+        organizerPopup_->Destroy();
+        organizerPopup_.reset();
+    }
     if (windowSwitcher_) {
         windowSwitcher_->Destroy();
         windowSwitcher_.reset();
@@ -2041,6 +2052,13 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
 
     dividerBeforeIndex_ = static_cast<int>(slots_.size());
 
+    SlotState organizerSlot;
+    organizerSlot.id = "__organizer__";
+    organizerSlot.displayName = L"收纳箱";
+    organizerSlot.isOrganizer = true;
+    organizerSlot.target.id = "__organizer__";
+    slots_.push_back(std::move(organizerSlot));
+
     SlotState settingsSlot;
     settingsSlot.id = "__settings__";
     settingsSlot.displayName = L"设置";
@@ -2145,7 +2163,7 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
-        if (slot.isTrash || slot.isSettings) continue; // vector-rendered macOS icons
+        if (slot.isTrash || slot.isSettings || slot.isOrganizer) continue; // vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
@@ -2187,6 +2205,9 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
 void DockWindow::SetDarkTheme(bool isDark) {
     themeOverrideSet_ = true;
     themeOverrideDark_ = isDark;
+    if (organizerPopup_) {
+        organizerPopup_->UpdateTheme(isDark_);
+    }
     DetectTheme();
     RenderFrame(!hiddenByFullscreen_);
 }
@@ -2239,12 +2260,213 @@ bool DockWindow::IsScreenPointOnTrash(POINT screenPt) const {
     return (idx >= 0 && idx < static_cast<int>(slots_.size()) && slots_[static_cast<size_t>(idx)].isTrash);
 }
 
-void DockWindow::SetTrashDragHover(bool hovering) {
-    if (trashDragHover_ != hovering) {
-        trashDragHover_ = hovering;
+DockDropZone DockWindow::ClassifyDropZone(POINT screenPt) const {
+    if (!surface_.Handle() || hiddenByFullscreen_ || showProgress_ < 0.5) return DockDropZone::None;
+    POINT clientPt = screenPt;
+    ScreenToClient(surface_.Handle(), &clientPt);
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double dipX = static_cast<double>(clientPt.x) / scale;
+    const double dipY = static_cast<double>(clientPt.y) / scale;
+    const int idx = HitTestSlot(dipX, dipY);
+    if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
+        if (slots_[static_cast<size_t>(idx)].isTrash) return DockDropZone::Trash;
+        if (slots_[static_cast<size_t>(idx)].isOrganizer) return DockDropZone::Organizer;
+        if (!slots_[static_cast<size_t>(idx)].isSettings) return DockDropZone::AppZone;
+    }
+    const RECT shelf = ComputeDockShelfScreenRect();
+    if (PtInRect(&shelf, screenPt)) return DockDropZone::AppZone;
+    return DockDropZone::None;
+}
+
+void DockWindow::SetDropZoneHover(DockDropZone zone) {
+    const bool t = (zone == DockDropZone::Trash);
+    const bool o = (zone == DockDropZone::Organizer);
+    const bool a = (zone == DockDropZone::AppZone);
+    if (trashDragHover_ != t || organizerDragHover_ != o || dockZoneDragHover_ != a) {
+        trashDragHover_ = t;
+        organizerDragHover_ = o;
+        dockZoneDragHover_ = a;
         forceRedraw_ = true;
         animRunning_ = true;
+        RenderFrame(true);
     }
+}
+
+void DockWindow::SetTrashDragHover(bool hovering) {
+    SetDropZoneHover(hovering ? DockDropZone::Trash : DockDropZone::None);
+}
+
+void DockWindow::HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    int archived = 0;
+    for (const auto& p : paths) {
+        OrganizedEntry entry;
+        if (DesktopOrganizer::Instance().ArchiveSinglePath(
+                p, config_.settings.organizeStorageDir, /*pinToDock=*/false, entry)) {
+            ++archived;
+        }
+    }
+    if (archived > 0) {
+        if (organizerPopup_ && organizerPopup_->IsVisible()) {
+            organizerPopup_->RefreshEntries(true);
+        }
+        for (auto& s : slots_) {
+            if (s.isOrganizer) { s.bounceVel = -6.8; break; }
+        }
+        forceRedraw_ = true;
+        animRunning_ = true;
+        RenderFrame(true);
+    }
+}
+
+void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    bool changed = false;
+    for (const auto& p : paths) {
+        std::wstring finalPath = p;
+        std::wstring displayName;
+        if (DesktopOrganizer::IsPathOnUserDesktop(p)) {
+            OrganizedEntry entry;
+            if (DesktopOrganizer::Instance().ArchiveSinglePath(
+                    p, config_.settings.organizeStorageDir, /*pinToDock=*/true, entry)) {
+                finalPath = entry.archivedPath;
+                displayName = entry.displayName;
+            }
+        }
+        if (displayName.empty()) {
+            std::filesystem::path fp(finalPath);
+            displayName = (GetFileAttributesW(finalPath.c_str()) & FILE_ATTRIBUTE_DIRECTORY)
+                ? fp.filename().wstring()
+                : fp.stem().wstring();
+        }
+        const std::string utf8Path = AppLauncher::WideToUtf8(finalPath);
+        const bool alreadyPinned = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+            return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), finalPath.c_str()) == 0;
+        });
+        if (!alreadyPinned) {
+            DockItem item;
+            item.id = "custom_" + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
+            item.type = "app";
+            item.name = AppLauncher::WideToUtf8(displayName);
+            item.path = utf8Path;
+            config_.items.push_back(std::move(item));
+            changed = true;
+        }
+    }
+    if (changed) {
+        SaveNativeConfig();
+        ReloadConfig(config_);
+        if (organizerPopup_ && organizerPopup_->IsVisible()) {
+            organizerPopup_->RefreshEntries(true);
+        }
+    }
+}
+
+void DockWindow::ToggleOrganizerPopup() {
+    if (!surface_.Handle()) return;
+    if (!organizerPopup_) {
+        organizerPopup_ = std::make_unique<OrganizerPopup>(ctx_);
+    }
+    const RECT shelf = ComputeDockShelfScreenRect();
+    POINT anchor{(shelf.left + shelf.right) / 2, shelf.top};
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    std::vector<int> divs;
+    if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& s : slots_) curSizes.push_back(s.currentSize);
+    const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].isOrganizer) {
+            POINT cp{static_cast<LONG>(std::round(centers[i] * scale)), 0};
+            ClientToScreen(surface_.Handle(), &cp);
+            anchor.x = cp.x;
+            break;
+        }
+    }
+
+    OrganizerPopupCallbacks cbs;
+    cbs.onOrganizeAll = [this]() {
+        if (DesktopOrganizer::Instance().OrganizeDesktopAll(config_.settings.organizeStorageDir) > 0) {
+            forceRedraw_ = true;
+            RenderFrame(true);
+        }
+    };
+    cbs.onRestoreAll = [this]() {
+        const auto entries = DesktopOrganizer::Instance().Entries();
+        if (DesktopOrganizer::Instance().RestoreAllToDesktop() > 0) {
+            bool cfgChanged = false;
+            config_.items.erase(std::remove_if(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+                const std::wstring ip = AppLauncher::Utf8ToWide(it.path);
+                for (const auto& e : entries) {
+                    if (_wcsicmp(ip.c_str(), e.archivedPath.c_str()) == 0) {
+                        cfgChanged = true;
+                        return true;
+                    }
+                }
+                return false;
+            }), config_.items.end());
+            if (cfgChanged) {
+                SaveNativeConfig();
+                ReloadConfig(config_);
+            } else {
+                forceRedraw_ = true;
+                RenderFrame(true);
+            }
+        }
+    };
+    cbs.onPinToDock = [this](const OrganizedEntry& e) {
+        const bool exists = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+            return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), e.archivedPath.c_str()) == 0;
+        });
+        if (!exists) {
+            DockItem item;
+            item.id = "org_" + e.id;
+            item.type = "app";
+            item.name = AppLauncher::WideToUtf8(e.displayName);
+            item.path = AppLauncher::WideToUtf8(e.archivedPath);
+            config_.items.push_back(std::move(item));
+            DesktopOrganizer::Instance().SetPinnedStateForPath(e.archivedPath, true);
+            SaveNativeConfig();
+            ReloadConfig(config_);
+        }
+    };
+    cbs.onRestoreSingle = [this](const std::string& id, std::optional<POINT> dropPt) {
+        std::wstring archivedPath;
+        if (const auto* found = DesktopOrganizer::Instance().FindById(id)) {
+            archivedPath = found->archivedPath;
+        }
+        if (DesktopOrganizer::Instance().RestoreEntryById(id, dropPt)) {
+            bool cfgChanged = false;
+            if (!archivedPath.empty()) {
+                const size_t before = config_.items.size();
+                config_.items.erase(std::remove_if(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+                    return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), archivedPath.c_str()) == 0;
+                }), config_.items.end());
+                cfgChanged = (config_.items.size() != before);
+            }
+            if (cfgChanged) {
+                SaveNativeConfig();
+                ReloadConfig(config_);
+            } else {
+                forceRedraw_ = true;
+                RenderFrame(true);
+            }
+        }
+    };
+    cbs.onLaunchEntry = [](const OrganizedEntry& e) {
+        ShellExecuteW(nullptr, L"open", e.archivedPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    cbs.isScreenPointOnDock = [this](POINT sp) {
+        return ClassifyDropZone(sp) == DockDropZone::AppZone;
+    };
+    cbs.onClosed = [this]() {
+        forceRedraw_ = true;
+        RenderFrame(true);
+    };
+
+    organizerPopup_->ToggleAt(hInstance_, anchor, isDark_, std::move(cbs));
 }
 
 void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths) {
@@ -2985,18 +3207,33 @@ int DockWindow::HitTestSlot(double dipX, double dipY) const {
 void DockWindow::OnMouseMove(int px, int py) {
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const double curDipX = static_cast<double>(px) / scale;
-    (void)py;
+    const double curDipY = static_cast<double>(py) / scale;
 
     if (config_.settings.dragReorderEnabled && pressSlotIndex_ >= 0 && pressSlotIndex_ < dividerBeforeIndex_) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             HideWindowSwitcher();
             draggingSlot_ = true;
+            dragOutToDesktop_ = false;
             dragSlotIndex_ = pressSlotIndex_;
             dragCursorDipX_ = curDipX - grabOffsetDipX_;
             hoveredIndex_ = -1;
             mouseDipX_.reset();
             forceRedraw_ = true;
             animRunning_ = true;
+        }
+        if (draggingSlot_) {
+            const double winDipH = static_cast<double>(surface_.Height()) / scale;
+            const double shelfBottom = winDipH - dockBottomOffset_ - kShadowBottom;
+            const double shelfTop = shelfBottom - (fittedBaseSize_ + kShelfPadV * 2.0 + kDotReserve);
+            const bool canRestoreOut = (dragSlotIndex_ >= 0 &&
+                                        dragSlotIndex_ < static_cast<int>(slots_.size()) &&
+                                        slots_[static_cast<size_t>(dragSlotIndex_)].id != "explorer");
+            const bool wantRestore = (canRestoreOut && curDipY < shelfTop - 52.0);
+            if (wantRestore != dragOutToDesktop_) {
+                dragOutToDesktop_ = wantRestore;
+                forceRedraw_ = true;
+                animRunning_ = true;
+            }
         }
         if (draggingSlot_ && dividerBeforeIndex_ > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
@@ -3129,7 +3366,7 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     }
 
     const auto& slot = slots_[static_cast<size_t>(hoveredIndex_)];
-    if (slot.isTrash || slot.isSettings) {
+    if (slot.isTrash || slot.isSettings || slot.isOrganizer) {
         HideWindowSwitcher();
         return;
     }
@@ -3251,7 +3488,7 @@ void DockWindow::OnMiddleButtonUp(int px, int py) {
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) return;
     auto& slot = slots_[static_cast<size_t>(idx)];
-    if (slot.isTrash || slot.isSettings) return;
+    if (slot.isTrash || slot.isSettings || slot.isOrganizer) return;
     const std::string& trigger = config_.settings.newWindowTrigger;
     if (trigger != "middle-or-shift" && trigger != "middle") return;
     slot.bounceVel = -7.5;
@@ -3275,7 +3512,8 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
         if (config_.settings.dragReorderEnabled &&
             idx < dividerBeforeIndex_ &&
             !slots_[static_cast<size_t>(idx)].isTrash &&
-            !slots_[static_cast<size_t>(idx)].isSettings) {
+            !slots_[static_cast<size_t>(idx)].isSettings &&
+            !slots_[static_cast<size_t>(idx)].isOrganizer) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             std::vector<int> divs;
             if (dividerBeforeIndex_ > 0) divs.push_back(dividerBeforeIndex_);
@@ -3299,17 +3537,38 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     // which clears draggingSlot_ / dragOrderChanged_ immediately!
     const int pressedIdx = pressSlotIndex_;
     const bool wasDragging = draggingSlot_;
+    const bool wasDragOut = dragOutToDesktop_;
     const int finalDragIdx = dragSlotIndex_;
     const bool orderChanged = dragOrderChanged_;
     const double releaseCursorX = dragCursorDipX_;
 
     pressSlotIndex_ = -1;
     draggingSlot_ = false;
+    dragOutToDesktop_ = false;
     dragSlotIndex_ = -1;
     dragOrderChanged_ = false;
 
     if (GetCapture() == surface_.Handle()) {
         ReleaseCapture();
+    }
+
+    if (wasDragging && wasDragOut && finalDragIdx >= 0 && finalDragIdx < dividerBeforeIndex_ &&
+        finalDragIdx < static_cast<int>(config_.items.size())) {
+        POINT dropScreenPt{};
+        GetCursorPos(&dropScreenPt);
+        const std::wstring itemPath = slots_[static_cast<size_t>(finalDragIdx)].target.launchPath;
+        const std::wstring itemName = slots_[static_cast<size_t>(finalDragIdx)].displayName;
+        const std::string itemId = slots_[static_cast<size_t>(finalDragIdx)].id;
+        if (itemId != "explorer") {
+            config_.items.erase(config_.items.begin() + finalDragIdx);
+            SaveNativeConfig();
+            DesktopOrganizer::Instance().RestoreDockItemToDesktop(itemPath, itemName, dropScreenPt);
+            ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+            return;
+        }
     }
 
     if (wasDragging) {
@@ -3357,6 +3616,11 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     slot.bounceVel = -7.5;
     animRunning_ = true;
     forceRedraw_ = true;
+
+    if (slot.isOrganizer) {
+        ToggleOrganizerPopup();
+        return;
+    }
 
     if (slot.isSettings) {
         if (onOpenSettings_) onOpenSettings_();
@@ -3443,6 +3707,13 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
+        return;
+    }
+
+    if (slots_[static_cast<size_t>(idx)].isOrganizer) {
+        pressSlotIndex_ = -1;
+        HideWindowSwitcher();
+        ToggleOrganizerPopup();
         return;
     }
 
@@ -4191,6 +4462,75 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                                     solidBrush_.Get(), 2.8f * (1.0f - r * 0.55f));
                 }
             }
+        } else if (s.isOrganizer) {
+            // macOS Sequoia-style Organizer Box icon (cyan-indigo gradient + crisp 2x2 grid)
+            const float pad = sz * 0.04f;
+            const D2D1_RECT_F sq = D2D1::RectF(
+                iconRect.left + pad, iconRect.top + pad,
+                iconRect.right - pad, iconRect.bottom - pad);
+            const float rad = (sq.right - sq.left) * 0.225f;
+            const float scx = (sq.left + sq.right) * 0.5f;
+            const float scy = (sq.top + sq.bottom) * 0.5f;
+
+            if (organizerDragHover_) {
+                solidBrush_->SetColor(ColorFromRgba(99, 102, 241, isDark_ ? 0.36f : 0.24f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), sz * 0.68f, sz * 0.68f), solidBrush_.Get());
+                solidBrush_->SetColor(ColorFromRgba(99, 102, 241, 0.92f));
+                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), sz * 0.62f, sz * 0.62f), solidBrush_.Get(), 2.2f);
+            }
+
+            solidBrush_->SetColor(ColorFromRgba(0, 0, 0, isDark_ ? 0.28f : 0.14f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left, sq.top + 1.6f, sq.right, sq.bottom + 1.8f), rad, rad),
+                solidBrush_.Get());
+
+            D2D1_GRADIENT_STOP oStops[2] = {
+                {0.0f, ColorFromRgba(56, 189, 248, 1.0f)},
+                {1.0f, ColorFromRgba(79, 70, 229, 1.0f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> oSc;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(oStops, 2, &oSc)) && oSc) {
+                ComPtr<ID2D1LinearGradientBrush> oGb;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(sq.left, sq.top), D2D1::Point2F(sq.right, sq.bottom)),
+                        oSc.Get(), &oGb)) && oGb) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(sq, rad, rad), oGb.Get());
+                }
+            }
+            solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.45f));
+            rt->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left + 0.8f, sq.top + 0.8f, sq.right - 0.8f, sq.bottom - 0.8f),
+                                  rad - 0.8f, rad - 0.8f),
+                solidBrush_.Get(), 1.0f);
+
+            const float cell = (sq.right - sq.left) * 0.24f;
+            const float gap = (sq.right - sq.left) * 0.085f;
+            const float gStartX = scx - cell - gap * 0.5f;
+            const float gStartY = scy - cell - gap * 0.5f;
+            solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.94f));
+            for (int r = 0; r < 2; ++r) {
+                for (int c = 0; c < 2; ++c) {
+                    const float rx = gStartX + c * (cell + gap);
+                    const float ry = gStartY + r * (cell + gap);
+                    rt->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(rx, ry, rx + cell, ry + cell), cell * 0.28f, cell * 0.28f),
+                        solidBrush_.Get());
+                }
+            }
+
+            const size_t orgCount = DesktopOrganizer::Instance().Entries().size();
+            if (orgCount > 0) {
+                wchar_t bTxt[16]{};
+                swprintf_s(bTxt, orgCount > 99 ? L"99+" : L"%zu", orgCount);
+                const float bw = (orgCount > 9) ? 20.0f : 16.0f;
+                const D2D1_RECT_F badge = D2D1::RectF(sq.right - bw + 4.0f, sq.top - 4.0f, sq.right + 4.0f, sq.top + 12.0f);
+                solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.96f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 8.0f, 8.0f), solidBrush_.Get());
+                solidBrush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+                if (tooltipFont_) {
+                    rt->DrawTextW(bTxt, static_cast<UINT32>(wcslen(bTxt)), tooltipFont_.Get(), badge, solidBrush_.Get());
+                }
+            }
         } else if (s.isSettings) {
             // macOS Sequoia-style brushed-metallic Settings icon
             const float pad = sz * 0.04f;
@@ -4266,7 +4606,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
         }
 
         // Running / foreground / minimized indicator dot.
-        if (!s.isTrash && !s.isSettings && !isDraggedTop) {
+        if (!s.isTrash && !s.isSettings && !s.isOrganizer && !isDraggedTop) {
             auto it = runningMap_.find(s.id);
             if (it != runningMap_.end()) {
                 const float dotY = shelfBottom - 6.0f;
@@ -4307,6 +4647,9 @@ bool DockWindow::RenderFrame(bool updateWindow) {
     if (draggingSlot_ && dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(slots_.size())) {
         const size_t di = static_cast<size_t>(dragSlotIndex_);
         drawOneSlot(di, static_cast<float>(dragCursorDipX_), static_cast<float>(slots_[di].liftOffset), true);
+        if (dragOutToDesktop_) {
+            DrawTooltip(rt, L"松手还原到桌面", static_cast<float>(dragCursorDipX_), shelfTop - 52.0f, winW);
+        }
     }
 
     const bool switcherShowingForHover = (windowSwitcher_ && windowSwitcher_->visible && switcherSlotIndex_ == hoveredIndex_);

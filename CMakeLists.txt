@@ -27,8 +27,10 @@ add_library(deskgrid_core STATIC
     src/sys/taskbar_shield.cpp
     src/sys/system_status.cpp
     src/sys/calendar_weather.cpp
+    src/sys/desktop_organizer.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
+    src/ui/organizer_popup.cpp
     src/ui/menubar_window.cpp
     src/ui/settings_window.cpp
 )

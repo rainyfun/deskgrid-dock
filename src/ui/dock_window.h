@@ -15,11 +15,20 @@
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
 #include "sys/app_launcher.h"
+#include "sys/desktop_organizer.h"
 #include "sys/icon_loader.h"
 #include "sys/system_status.h"
 #include "ui/dock_magnify.h"
+#include "ui/organizer_popup.h"
 
 namespace dg {
+
+enum class DockDropZone {
+    None,
+    AppZone,
+    Organizer,
+    Trash,
+};
 
 struct WindowSwitcherPopup;
 
@@ -73,8 +82,13 @@ public:
     size_t TotalAppCount() const { return items_.size(); }
     bool IsDarkTheme() const { return isDark_; }
     bool IsScreenPointOnTrash(POINT screenPt) const;
+    DockDropZone ClassifyDropZone(POINT screenPt) const;
     void SetTrashDragHover(bool hovering);
+    void SetDropZoneHover(DockDropZone zone);
     void HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths);
+    void HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths);
+    void HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths);
+    void ToggleOrganizerPopup();
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
     const LayeredSurface& Surface() const { return surface_; }
@@ -84,6 +98,7 @@ private:
         std::string id;
         std::wstring displayName;
         DockItemTarget target;
+        bool isOrganizer = false;
         bool isSettings = false;
         bool isTrash = false;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
@@ -180,14 +195,20 @@ private:
 
     // Recycle Bin drag-hover glow & drop-in confirmation animation
     bool trashDragHover_ = false;
+    bool organizerDragHover_ = false;
+    bool dockZoneDragHover_ = false;
     double trashHoverPhase_ = 0.0;
     double trashDropAnim_ = 0.0;
 
-    // Magnetic-glide drag-to-reorder state (lift=10 DIP, scale=1.20x, tilt=0, medium glide)
+    // Organizer popup panel
+    std::unique_ptr<OrganizerPopup> organizerPopup_;
+
+    // Magnetic-glide drag-to-reorder & drag-out-to-desktop state
     int pressSlotIndex_ = -1;
     double pressDipX_ = 0.0;
     double grabOffsetDipX_ = 0.0;
     bool draggingSlot_ = false;
+    bool dragOutToDesktop_ = false;
     int dragSlotIndex_ = -1;
     double dragCursorDipX_ = 0.0;
     bool dragOrderChanged_ = false;
