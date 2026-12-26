@@ -583,4 +583,11 @@ std::wstring IconLoader::ResolveExistingOrFallbackPath(const std::wstring& path)
     return path;
 }
 
+IconPixels IconLoader::LoadFromHIcon(void* hIconPtr, int targetSize) {
+    IconPixels out;
+    if (!hIconPtr || targetSize <= 0) return out;
+    ExtractHIconDualBuffer(reinterpret_cast<HICON>(hIconPtr), targetSize, out);
+    return out;
+}
+
 } // namespace dg

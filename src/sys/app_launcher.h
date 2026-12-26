@@ -39,6 +39,9 @@ struct AppWindowInfo {
     UINT trayUid = 0;
     UINT trayCallbackMsg = 0;
     UINT trayVersion = 0;
+    HICON hIcon = nullptr;
+    std::wstring customAlias;
+    int slotOrderIndex = 0;
 };
 
 struct RunningEntry {

@@ -35,6 +35,7 @@ public:
         int targetSize = kDefaultIconSize);
 
     static IconPixels LoadFromPath(const std::wstring& path, int targetSize = kDefaultIconSize);
+    static IconPixels LoadFromHIcon(void* hIconPtr, int targetSize = 36);
     static IconPixels LoadMyComputer(int targetSize = kDefaultIconSize);
     static IconPixels LoadRecycleBin(bool isEmpty, int targetSize = kDefaultIconSize);
 

@@ -123,6 +123,7 @@ private:
     void ShowSlotContextMenu(int slotIndex, POINT screenPt);
     void UpdateWindowSwitcherForHover();
     void HideWindowSwitcher();
+    void SetAccountAlias(const std::string& slotId, DWORD pid, int orderIdx, const std::wstring& alias);
 
     void AddSystemTrayIcon();
     void RemoveSystemTrayIcon();
@@ -162,10 +163,11 @@ private:
     bool trayMenuOpen_ = false;
     IDropTarget* dropTarget_ = nullptr;
 
-    // Modeless Liquid Glass multi-window hover switcher card (Scheme B)
+    // Modeless Liquid Glass multi-window hover switcher card (Scheme B + 1+2)
     std::unique_ptr<WindowSwitcherPopup> windowSwitcher_;
     int switcherSlotIndex_ = -1;
     ULONGLONG switcherHideDeadline_ = 0;
+    std::unordered_map<std::string, std::unordered_map<DWORD, std::wstring>> sessionPidAliases_;
 
     // Pop-up / slide-down visibility animation (0.0 = hidden below screen, 1.0 = resting)
     double showProgress_ = 1.0;

@@ -731,6 +731,10 @@ struct DockRenameModalState {
     bool caretVisible = true;
     bool accepted = false;
     bool done = false;
+    bool allowEmpty = false;
+    std::wstring titleText = L"重命名应用";
+    std::wstring subtitleText = L"修改在 Dock 栏上显示的名称";
+    std::wstring placeholderText = L"输入新名称";
     std::wstring text;
     std::string hoveredBtn;
 
@@ -802,11 +806,11 @@ struct DockRenameModalState {
         const D2D1_COLOR_F appleBlue = ColorFromRgba(0, 122, 255, 1.0f);
 
         brush->SetColor(fg);
-        rt->DrawTextW(L"重命名应用", 5, fontTitle.Get(),
+        rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontTitle.Get(),
                       D2D1::RectF(card.left + 16.0f, card.top + 16.0f, card.right - 16.0f, card.top + 42.0f),
                       brush.Get());
         brush->SetColor(muted);
-        rt->DrawTextW(L"修改在 Dock 栏上显示的名称", 14, fontSub.Get(),
+        rt->DrawTextW(subtitleText.c_str(), static_cast<UINT32>(subtitleText.size()), fontSub.Get(),
                       D2D1::RectF(card.left + 16.0f, card.top + 40.0f, card.right - 16.0f, card.top + 60.0f),
                       brush.Get());
 
@@ -821,7 +825,7 @@ struct DockRenameModalState {
         rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRect, 10.0f, 10.0f), brush.Get(), 1.4f);
 
         const D2D1_RECT_F textArea = D2D1::RectF(inputRect.left + 12.0f, inputRect.top, inputRect.right - 12.0f, inputRect.bottom);
-        const std::wstring disp = text.empty() ? L"输入新名称" : text;
+        const std::wstring disp = text.empty() ? placeholderText : text;
         brush->SetColor(text.empty() ? muted : fg);
         rt->DrawTextW(disp.c_str(), static_cast<UINT32>(disp.size()), fontInput.Get(),
                       textArea, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -858,7 +862,7 @@ struct DockRenameModalState {
         brush->SetColor(fg);
         rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRect, brush.Get());
 
-        const bool canSave = !text.empty();
+        const bool canSave = allowEmpty || !text.empty();
         brush->SetColor(canSave
             ? (hoveredBtn == "save" ? ColorFromRgba(0, 108, 232, 1.0f) : appleBlue)
             : (isDark ? ColorFromRgba(0, 122, 255, 0.36f) : ColorFromRgba(0, 122, 255, 0.42f)));
@@ -891,7 +895,7 @@ LRESULT CALLBACK DockRenameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             const wchar_t ch = static_cast<wchar_t>(wParam);
             if (ch == 27) { st->accepted = false; st->done = true; return 0; }
             if (ch == L'\r' || ch == L'\n') {
-                if (!st->text.empty()) { st->accepted = true; st->done = true; }
+                if (st->allowEmpty || !st->text.empty()) { st->accepted = true; st->done = true; }
                 return 0;
             }
             if (ch == 8) {
@@ -933,7 +937,7 @@ LRESULT CALLBACK DockRenameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (HitRectF(st->cancelRect, dx, dy)) {
                 st->accepted = false;
                 st->done = true;
-            } else if (HitRectF(st->saveRect, dx, dy) && !st->text.empty()) {
+            } else if (HitRectF(st->saveRect, dx, dy) && (st->allowEmpty || !st->text.empty())) {
                 st->accepted = true;
                 st->done = true;
             }
@@ -1005,6 +1009,66 @@ bool ShowDockRenameModal(
     st.surface.Destroy();
     if (st.accepted) {
         outName = st.text;
+        return true;
+    }
+    return false;
+}
+
+bool ShowAccountAliasModal(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    bool isDark,
+    const std::wstring& defaultTitle,
+    const std::wstring& currentAlias,
+    std::wstring& outAlias) {
+    DockRenameModalState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.allowEmpty = true;
+    st.titleText = L"自定义账号备注";
+    st.subtitleText = L"原名称：" + defaultTitle + L"（清空保存可恢复）";
+    st.placeholderText = L"如：大号 / 工作号 / 私人号";
+    st.text = currentAlias;
+
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    const UINT dpi = GetDpiForSystem();
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+    const int pxW = static_cast<int>(std::ceil(DockRenameModalState::kWinW * scale));
+    const int pxH = static_cast<int>(std::ceil(DockRenameModalState::kWinH * scale));
+    const int x = mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - pxW) / 2;
+    const int y = mi.rcMonitor.top + ((mi.rcMonitor.bottom - mi.rcMonitor.top) - pxH) / 2 - static_cast<int>(30 * scale);
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_DockAliasGlass",
+            L"自定义账号备注",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST,
+            &DockRenameWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), DockRenameModalState::kCaretTimer, 530, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(st.surface.Handle(), DockRenameModalState::kCaretTimer);
+    st.surface.Destroy();
+    if (st.accepted) {
+        outAlias = st.text;
         return true;
     }
     return false;
@@ -1116,16 +1180,18 @@ private:
 
 // ---------------------------------------------------------------------------
 // Modeless Pure-D2D Liquid Glass Multi-Window Hover Switcher Card (Scheme B)
-// Locked tokens: cardWidth=268, cardRadius=16, glassOpacity=0.90, showCloseBtn=true
+// Locked tokens: cardWidth=284, cardRadius=16, glassOpacity=0.90, rowIconSize=18, showAliasHint=true
 // ---------------------------------------------------------------------------
 
 struct WindowSwitcherPopup {
     static constexpr float kShadowPad = 14.0f;
-    static constexpr float kCardW = 268.0f;
+    static constexpr float kCardW = 284.0f;
     static constexpr float kCardRadius = 16.0f;
     static constexpr float kGlassOpacity = 0.90f;
+    static constexpr float kRowIconSz = 18.0f;
     static constexpr float kArrowH = 6.0f;
     static constexpr float kHeaderH = 36.0f;
+    static constexpr float kFooterH = 22.0f;
     static constexpr float kPad = 8.0f;
     static constexpr float kRowH = 34.0f;
     static constexpr size_t kMaxRows = 7;
@@ -1139,21 +1205,26 @@ struct WindowSwitcherPopup {
     bool mouseInside = false;
     bool trackingLeave = false;
 
+    std::string cachedFallbackId;
     std::wstring appName;
     std::vector<AppWindowInfo> windows;
+    std::vector<ComPtr<ID2D1Bitmap>> rowBitmaps;
+    ComPtr<ID2D1Bitmap> fallbackBitmap;
     int hoverRow = -1;
     bool hoverClose = false;
     bool hoverNewBtn = false;
 
     D2D1_RECT_F cardRect{};
     D2D1_RECT_F newBtnRect{};
+    D2D1_RECT_F footerRect{};
     std::vector<D2D1_RECT_F> rowRects;
     std::vector<D2D1_RECT_F> closeRects;
     float arrowX = kShadowPad + kCardW * 0.5f;
     float winW = kCardW + kShadowPad * 2.0f;
-    float winH = 160.0f;
+    float winH = 180.0f;
 
     std::function<void()> onNewWindow;
+    std::function<void(size_t rowIdx)> onRequestRenameRow;
     std::function<void()> onMouseEnter;
     std::function<void()> onMouseLeave;
     std::function<void()> onDismiss;
@@ -1163,7 +1234,9 @@ struct WindowSwitcherPopup {
     ComPtr<IDWriteTextFormat> fontBadge;
     ComPtr<IDWriteTextFormat> fontBtn;
     ComPtr<IDWriteTextFormat> fontRow;
+    ComPtr<IDWriteTextFormat> fontRowBold;
     ComPtr<IDWriteTextFormat> fontTag;
+    ComPtr<IDWriteTextFormat> fontHint;
     ComPtr<IDWriteTextFormat> fontClose;
 
     ~WindowSwitcherPopup() { Destroy(); }
@@ -1172,12 +1245,17 @@ struct WindowSwitcherPopup {
         visible = false;
         mouseInside = false;
         trackingLeave = false;
+        rowBitmaps.clear();
+        fallbackBitmap.Reset();
+        cachedFallbackId.clear();
         brush.Reset();
         fontTitle.Reset();
         fontBadge.Reset();
         fontBtn.Reset();
         fontRow.Reset();
+        fontRowBold.Reset();
         fontTag.Reset();
+        fontHint.Reset();
         fontClose.Reset();
         if (created) {
             surface.Destroy();
@@ -1215,13 +1293,30 @@ struct WindowSwitcherPopup {
         makeFmt(fontBadge, 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontBtn, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontRow, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        makeFmt(fontRowBold, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
         makeFmt(fontTag, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontHint, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontClose, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    ComPtr<ID2D1Bitmap> UploadPixels(const IconPixels& px) {
+        ComPtr<ID2D1Bitmap> bmp;
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt || !px.HasVisiblePixels()) return bmp;
+        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        rt->CreateBitmap(
+            D2D1::SizeU(static_cast<UINT32>(px.width), static_cast<UINT32>(px.height)),
+            px.bgra.data(),
+            static_cast<UINT32>(px.width * 4),
+            &props, &bmp);
+        return bmp;
     }
 
     void ComputeLayout() {
         const size_t nRows = (std::min)(windows.size(), kMaxRows);
-        const float cardH = kPad + kHeaderH + 1.0f + 5.0f + static_cast<float>(nRows) * kRowH + kPad;
+        const float cardH = kPad + kHeaderH + 1.0f + 5.0f + static_cast<float>(nRows) * kRowH + 4.0f + kFooterH + kPad * 0.5f;
         winW = kCardW + kShadowPad * 2.0f;
         winH = cardH + kShadowPad * 2.0f + kArrowH;
         cardRect = D2D1::RectF(kShadowPad, kShadowPad - 2.0f, kShadowPad + kCardW, kShadowPad - 2.0f + cardH);
@@ -1241,6 +1336,7 @@ struct WindowSwitcherPopup {
             closeRects.push_back(D2D1::RectF(rr.right - 26.0f, cy - 11.0f, rr.right - 4.0f, cy + 11.0f));
             y += kRowH;
         }
+        footerRect = D2D1::RectF(cardRect.left + kPad, y + 3.0f, cardRect.right - kPad, y + 3.0f + kFooterH);
     }
 
     void Render(bool updateWindow = true) {
@@ -1400,6 +1496,20 @@ struct WindowSwitcherPopup {
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.3f, 3.3f), brush.Get());
             }
 
+            // 18x18 live tray / window icon
+            ID2D1Bitmap* rowBmp = (i < rowBitmaps.size() && rowBitmaps[i])
+                ? rowBitmaps[i].Get()
+                : fallbackBitmap.Get();
+            const float iconLeft = dotX + 10.0f;
+            if (rowBmp) {
+                rt->DrawBitmap(
+                    rowBmp,
+                    D2D1::RectF(iconLeft, midY - kRowIconSz * 0.5f, iconLeft + kRowIconSz, midY + kRowIconSz * 0.5f),
+                    1.0f,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+            const float textLeft = iconLeft + kRowIconSz + 8.0f;
+
             float rightLimit = (isHov && !w.isTrayOnly) ? (cr.left - 4.0f) : (rr.right - 8.0f);
             if (w.isTrayOnly || w.minimized) {
                 const wchar_t* tagText = w.isTrayOnly ? L"后台" : L"最小化";
@@ -1413,11 +1523,36 @@ struct WindowSwitcherPopup {
                 rightLimit = tagRc.left - 6.0f;
             }
 
-            brush->SetColor((w.minimized || w.isTrayOnly)
-                ? (isDark ? ColorFromRgba(248, 250, 252, 0.62f) : ColorFromRgba(15, 23, 42, 0.58f))
+            const bool hasAlias = !w.customAlias.empty();
+            const std::wstring& displayLabel = hasAlias ? w.customAlias : w.title;
+            IDWriteTextFormat* fmt = hasAlias ? fontRowBold.Get() : fontRow.Get();
+
+            float labelRight = rightLimit;
+            if (hasAlias && rightLimit - textLeft > 56.0f && ctx && ctx->DWriteFactory() && fmt) {
+                const float chipW = 28.0f;
+                ComPtr<IDWriteTextLayout> lay;
+                float measW = 0.0f;
+                if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(
+                        displayLabel.c_str(), static_cast<UINT32>(displayLabel.size()),
+                        fmt, (std::max)(24.0f, rightLimit - textLeft - chipW - 5.0f), 22.0f, &lay)) && lay) {
+                    DWRITE_TEXT_METRICS tm{};
+                    lay->GetMetrics(&tm);
+                    measW = tm.widthIncludingTrailingWhitespace;
+                }
+                const float chipLeft = (std::min)(rightLimit - chipW, textLeft + measW + 5.0f);
+                const D2D1_RECT_F chipRc = D2D1::RectF(chipLeft, midY - 8.0f, chipLeft + chipW, midY + 8.0f);
+                brush->SetColor(isDark ? ColorFromRgba(96, 165, 250, 0.22f) : ColorFromRgba(0, 122, 255, 0.12f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(chipRc, 4.0f, 4.0f), brush.Get());
+                brush->SetColor(isDark ? ColorFromRgba(147, 197, 253, 1.0f) : ColorFromRgba(0, 102, 220, 1.0f));
+                rt->DrawTextW(L"备注", 2, fontTag.Get(), chipRc, brush.Get());
+                labelRight = chipLeft - 4.0f;
+            }
+
+            brush->SetColor((!hasAlias && (w.minimized || w.isTrayOnly))
+                ? (isDark ? ColorFromRgba(248, 250, 252, 0.66f) : ColorFromRgba(15, 23, 42, 0.62f))
                 : fg);
-            rt->DrawTextW(w.title.c_str(), static_cast<UINT32>(w.title.size()), fontRow.Get(),
-                          D2D1::RectF(dotX + 11.0f, rr.top, rightLimit, rr.bottom),
+            rt->DrawTextW(displayLabel.c_str(), static_cast<UINT32>(displayLabel.size()), fmt,
+                          D2D1::RectF(textLeft, rr.top, (std::max)(textLeft + 10.0f, labelRight), rr.bottom),
                           brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
             if (isHov && !w.isTrayOnly) {
@@ -1431,6 +1566,14 @@ struct WindowSwitcherPopup {
                 rt->DrawTextW(L"×", 1, fontClose.Get(), cr, brush.Get());
             }
         }
+
+        // 5. Subtle footer hint (showAliasHint = true)
+        const float footSepY = std::round(footerRect.top - 1.0f) + 0.5f;
+        brush->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(cardRect.left + kPad + 4.0f, footSepY),
+                     D2D1::Point2F(cardRect.right - kPad - 4.0f, footSepY), brush.Get(), 0.8f);
+        brush->SetColor(muted);
+        rt->DrawTextW(L"右键任意一行可自定义备注名", 13, fontHint.Get(), footerRect, brush.Get());
 
         surface.EndDrawAndPresent(updateWindow);
     }
@@ -1489,6 +1632,18 @@ struct WindowSwitcherPopup {
                 self->Render(true);
                 if (self->onMouseLeave) self->onMouseLeave();
                 return 0;
+            case WM_RBUTTONUP: {
+                const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+                const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+                for (size_t i = 0; i < self->rowRects.size() && i < self->windows.size(); ++i) {
+                    if (HitRectF(self->rowRects[i], dx, dy)) {
+                        auto cb = self->onRequestRenameRow;
+                        if (cb) cb(i);
+                        return 0;
+                    }
+                }
+                return 0;
+            }
             case WM_LBUTTONDOWN: {
                 const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
                 const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
@@ -1541,6 +1696,8 @@ struct WindowSwitcherPopup {
         HINSTANCE hInst,
         HWND owner,
         bool dark,
+        const std::string& slotId,
+        const std::wstring& fallbackIconPath,
         const std::wstring& title,
         const std::vector<AppWindowInfo>& wins,
         POINT anchorScreenPt) {
@@ -1594,6 +1751,29 @@ struct WindowSwitcherPopup {
             surface.SetBounds(x, y, pxW, pxH);
         }
         surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+
+        // Lazily rasterize per-row live tray/window icons (36x36 crisp for 18 DIP at high DPI).
+        if (cachedFallbackId != slotId || !fallbackBitmap) {
+            cachedFallbackId = slotId;
+            fallbackBitmap.Reset();
+            const IconPixels fbPx = IconLoader::LoadForDockItem(slotId, fallbackIconPath, 36);
+            if (fbPx.HasVisiblePixels()) {
+                fallbackBitmap = UploadPixels(fbPx);
+            }
+        }
+        rowBitmaps.clear();
+        rowBitmaps.reserve(windows.size());
+        for (const auto& w : windows) {
+            ComPtr<ID2D1Bitmap> bmp;
+            if (w.hIcon) {
+                const IconPixels px = IconLoader::LoadFromHIcon(w.hIcon, 36);
+                if (px.HasVisiblePixels()) {
+                    bmp = UploadPixels(px);
+                }
+            }
+            rowBitmaps.push_back(std::move(bmp));
+        }
+
         Render(true);
         if (!visible) {
             surface.Show(SW_SHOWNOACTIVATE);
@@ -2586,6 +2766,9 @@ void DockWindow::OnPollTick() {
                 for (auto& w : itMap->second.windows) {
                     if (!w.isTrayOnly && w.pid != 0 && w.pid == tm.ownerPid) {
                         matchedVisiblePid = true;
+                        if (tm.hIcon) {
+                            w.hIcon = tm.hIcon; // Prefer live tray icon (shows unread changes!).
+                        }
                         const bool genericTitle =
                             (w.title.size() <= 4 ||
                              _wcsicmp(w.title.c_str(), t.exeBaseNameLower.c_str()) == 0 ||
@@ -2613,6 +2796,7 @@ void DockWindow::OnPollTick() {
                 info.trayUid = tm.uID;
                 info.trayCallbackMsg = tm.uCallbackMessage;
                 info.trayVersion = tm.uVersion;
+                info.hIcon = tm.hIcon;
                 itMap->second.windows.push_back(std::move(info));
             }
         }
@@ -2627,6 +2811,32 @@ void DockWindow::OnPollTick() {
                 if (totalCount[w.title] >= 2) {
                     const int idxNum = ++seen[w.title];
                     w.title += (w.isTrayOnly ? L" · 账号 " : L" · 窗口 ") + std::to_wstring(idxNum);
+                }
+            }
+        }
+
+        // Assign stable order indices and resolve custom account aliases (session PID first, then persisted JSON).
+        if (itMap != nextMap.end()) {
+            const nlohmann::json* savedAliases = nullptr;
+            for (const auto& ci : config_.items) {
+                if (ci.id == t.id && ci.extra.contains("accountAliases") && ci.extra["accountAliases"].is_array()) {
+                    savedAliases = &ci.extra["accountAliases"];
+                    break;
+                }
+            }
+            auto sesAppIt = sessionPidAliases_.find(t.id);
+            for (size_t wi = 0; wi < itMap->second.windows.size(); ++wi) {
+                auto& w = itMap->second.windows[wi];
+                w.slotOrderIndex = static_cast<int>(wi);
+                if (sesAppIt != sessionPidAliases_.end() && w.pid != 0) {
+                    auto pidIt = sesAppIt->second.find(w.pid);
+                    if (pidIt != sesAppIt->second.end()) {
+                        w.customAlias = pidIt->second;
+                        continue;
+                    }
+                }
+                if (savedAliases && wi < savedAliases->size() && (*savedAliases)[wi].is_string()) {
+                    w.customAlias = AppLauncher::Utf8ToWide((*savedAliases)[wi].get<std::string>());
                 }
             }
         }
@@ -2652,6 +2862,8 @@ void DockWindow::OnPollTick() {
                     it->second.windows[wi].pid != entry.windows[wi].pid ||
                     it->second.windows[wi].trayUid != entry.windows[wi].trayUid ||
                     it->second.windows[wi].isTrayOnly != entry.windows[wi].isTrayOnly ||
+                    it->second.windows[wi].hIcon != entry.windows[wi].hIcon ||
+                    it->second.windows[wi].customAlias != entry.windows[wi].customAlias ||
                     it->second.windows[wi].title != entry.windows[wi].title ||
                     it->second.windows[wi].minimized != entry.windows[wi].minimized ||
                     it->second.windows[wi].isForeground != entry.windows[wi].isForeground) {
@@ -2888,9 +3100,24 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     }
 
     const int targetSlot = hoveredIndex_;
+    const std::string slotIdCopy = slot.id;
     const DockItemTarget targetCopy = slot.target;
+    const auto winsSnapshot = it->second.windows;
     windowSwitcher_->onNewWindow = [targetCopy]() {
         AppLauncher::LaunchNewInstance(targetCopy);
+    };
+    windowSwitcher_->onRequestRenameRow = [this, slotIdCopy, winsSnapshot](size_t rowIdx) {
+        if (rowIdx >= winsSnapshot.size()) return;
+        const AppWindowInfo rowInfo = winsSnapshot[rowIdx];
+        HideWindowSwitcher();
+        pressSlotIndex_ = -1;
+        std::wstring newAlias;
+        if (ShowAccountAliasModal(ctx_, hInstance_, isDark_, rowInfo.title, rowInfo.customAlias, newAlias)) {
+            while (!newAlias.empty() && newAlias.front() == L' ') newAlias.erase(newAlias.begin());
+            while (!newAlias.empty() && newAlias.back() == L' ') newAlias.pop_back();
+            SetAccountAlias(slotIdCopy, rowInfo.pid, rowInfo.slotOrderIndex, newAlias);
+        }
+        pressSlotIndex_ = -1;
     };
 
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
@@ -2919,7 +3146,44 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     KillTimer(surface_.Handle(), kTimerSwitcher);
     switcherSlotIndex_ = targetSlot;
     windowSwitcher_->ShowAt(ctx_, hInstance_, surface_.Handle(), isDark_,
-                            slot.displayName, it->second.windows, anchorPt);
+                            slot.id, slot.target.launchPath, slot.displayName,
+                            it->second.windows, anchorPt);
+}
+
+void DockWindow::SetAccountAlias(const std::string& slotId, DWORD pid, int orderIdx, const std::wstring& alias) {
+    if (pid != 0) {
+        if (alias.empty()) {
+            auto appIt = sessionPidAliases_.find(slotId);
+            if (appIt != sessionPidAliases_.end()) appIt->second.erase(pid);
+        } else {
+            sessionPidAliases_[slotId][pid] = alias;
+        }
+    }
+
+    for (auto& ci : config_.items) {
+        if (ci.id != slotId) continue;
+        if (!ci.extra.contains("accountAliases") || !ci.extra["accountAliases"].is_array()) {
+            ci.extra["accountAliases"] = nlohmann::json::array();
+        }
+        auto& arr = ci.extra["accountAliases"];
+        while (static_cast<int>(arr.size()) <= orderIdx) {
+            arr.push_back("");
+        }
+        if (orderIdx >= 0) {
+            arr[static_cast<size_t>(orderIdx)] = AppLauncher::WideToUtf8(alias);
+        }
+        SaveNativeConfig();
+        break;
+    }
+
+    auto rmIt = runningMap_.find(slotId);
+    if (rmIt != runningMap_.end()) {
+        for (auto& w : rmIt->second.windows) {
+            if ((pid != 0 && w.pid == pid) || w.slotOrderIndex == orderIdx) {
+                w.customAlias = alias;
+            }
+        }
+    }
 }
 
 void DockWindow::OnMiddleButtonUp(int px, int py) {

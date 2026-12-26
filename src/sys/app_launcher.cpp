@@ -146,16 +146,36 @@ BOOL CALLBACK EnumAppWindowsProc(HWND hwnd, LPARAM lParam) {
         while (!title.empty() && std::iswspace(title.back())) title.pop_back();
         if (title.empty()) title = baseLower;
 
+        HICON smallIcon = nullptr;
+        DWORD_PTR iconRes = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 30, &iconRes) && iconRes) {
+            smallIcon = reinterpret_cast<HICON>(iconRes);
+        }
+        if (!smallIcon && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 30, &iconRes) && iconRes) {
+            smallIcon = reinterpret_cast<HICON>(iconRes);
+        }
+        if (!smallIcon) {
+            smallIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
+        }
+
+        AppWindowInfo wInfo;
+        wInfo.hwnd = hwnd;
+        wInfo.pid = pid;
+        wInfo.title = std::move(title);
+        wInfo.minimized = minimized;
+        wInfo.isForeground = isFg;
+        wInfo.hIcon = smallIcon;
+
         auto it = ctx->map->find(t.id);
         if (it == ctx->map->end()) {
             RunningEntry entry;
             entry.hwnd = hwnd;
             entry.status = minimized ? RunningStatus::Minimized : RunningStatus::Running;
             entry.isForeground = isFg;
-            entry.windows.push_back(AppWindowInfo{hwnd, pid, std::move(title), minimized, isFg});
+            entry.windows.push_back(std::move(wInfo));
             (*ctx->map)[t.id] = std::move(entry);
         } else {
-            it->second.windows.push_back(AppWindowInfo{hwnd, pid, std::move(title), minimized, isFg});
+            it->second.windows.push_back(std::move(wInfo));
             // Prefer foreground or non-minimized window as the primary target.
             if (isFg || (it->second.status == RunningStatus::Minimized && !minimized)) {
                 it->second.hwnd = hwnd;
