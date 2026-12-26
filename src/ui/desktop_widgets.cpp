@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "sys/app_launcher.h"
+#include "sys/desktop_organizer.h"
 #include "sys/system_status.h"
 
 using Microsoft::WRL::ComPtr;
@@ -65,6 +66,54 @@ RECT GetPrimaryWorkArea() {
 
 bool RectsOverlap(const RECT& a, const RECT& b) {
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+HWND FindDesktopListViewHwnd() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    HWND defView = progman ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
+    if (!defView) {
+        HWND worker = nullptr;
+        while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+            defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+            if (defView) break;
+        }
+    }
+    return defView ? FindWindowExW(defView, nullptr, L"SysListView32", nullptr) : nullptr;
+}
+
+std::vector<RECT> CollectDesktopIconScreenRects(float scale) {
+    std::vector<RECT> out;
+    HWND lv = FindDesktopListViewHwnd();
+    if (!lv || !IsWindow(lv)) return out;
+
+    const auto posMap = DesktopOrganizer::SnapshotDesktopIconPositions();
+    const int cellW = static_cast<int>(std::lround(88.0f * scale));
+    const int cellH = static_cast<int>(std::lround(104.0f * scale));
+    const int pad = static_cast<int>(std::lround(8.0f * scale));
+
+    std::vector<POINT> seen;
+    seen.reserve(posMap.size());
+    for (const auto& [key, rawPt] : posMap) {
+        (void)key;
+        bool dup = false;
+        for (const auto& s : seen) {
+            if (s.x == rawPt.x && s.y == rawPt.y) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen.push_back(rawPt);
+        POINT scr = rawPt;
+        ClientToScreen(lv, &scr);
+        out.push_back(RECT{scr.x - pad, scr.y - pad, scr.x + cellW + pad, scr.y + cellH + pad});
+    }
+    return out;
+}
+
+int CountOverlaps(const RECT& rc, const std::vector<RECT>& obstacles) {
+    int cnt = 0;
+    for (const auto& ob : obstacles) {
+        if (RectsOverlap(rc, ob)) ++cnt;
+    }
+    return cnt;
 }
 
 void DrawRoundedGradient(
@@ -548,6 +597,7 @@ void DesktopWidgetsManager::LoadState() {
     todos_.clear();
     const std::filesystem::path fp(StateFilePath());
     std::ifstream in(fp, std::ios::binary);
+    bool hadTodosKey = false;
     if (in.is_open()) {
         try {
             json root;
@@ -565,6 +615,7 @@ void DesktopWidgetsManager::LoadState() {
                 }
             }
             if (root.contains("todos") && root["todos"].is_array()) {
+                hadTodosKey = true;
                 for (const auto& t : root["todos"]) {
                     if (t.is_object()) {
                         WidgetTodoItem item;
@@ -577,7 +628,7 @@ void DesktopWidgetsManager::LoadState() {
         } catch (...) {
         }
     }
-    if (todos_.empty()) {
+    if (!hadTodosKey) {
         todos_ = {
             {L"体验 S / M / L 卡片切换", false},
             {L"右键菜单可添加待办事项", false},
@@ -617,15 +668,53 @@ void DesktopWidgetsManager::ApplyDefaultLayout() {
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const int sPx = static_cast<int>(std::lround(kUnitDip * scale));
     const int gPx = static_cast<int>(std::lround(kGapDip * scale));
-    const int marginR = static_cast<int>(std::lround(28.0f * scale));
-    const int topY = wa.top + static_cast<int>(std::lround(44.0f * scale));
-    const int rightX = wa.right - marginR - sPx;
-    const int leftX = rightX - gPx - sPx;
+    const int blockW = sPx * 2 + gPx;
+    const int blockH = sPx * 2 + gPx;
+    const int marginX = static_cast<int>(std::lround(28.0f * scale));
+    const int minX = wa.left + marginX;
+    const int maxX = (std::max)(minX, static_cast<int>(wa.right - marginX - blockW));
+    const int minTop = wa.top + static_cast<int>(std::lround(40.0f * scale));
+    const int maxY = (std::max)(minTop, static_cast<int>(wa.bottom - static_cast<int>(std::lround(104.0f * scale)) - blockH));
 
-    cards_[0].size = WidgetSize::S; cards_[0].enabled = true; cards_[0].x = leftX;  cards_[0].y = topY;
-    cards_[1].size = WidgetSize::S; cards_[1].enabled = true; cards_[1].x = rightX; cards_[1].y = topY;
-    cards_[2].size = WidgetSize::S; cards_[2].enabled = true; cards_[2].x = leftX;  cards_[2].y = topY + sPx + gPx;
-    cards_[3].size = WidgetSize::S; cards_[3].enabled = true; cards_[3].x = rightX; cards_[3].y = topY + sPx + gPx;
+    const auto obstacles = CollectDesktopIconScreenRects(scale);
+
+    int bestX = maxX;
+    int bestY = minTop;
+    int bestHits = INT_MAX;
+
+    auto evalCandidate = [&](int cx, int cy) -> bool {
+        const int px = std::clamp(cx, minX, maxX);
+        const int py = std::clamp(cy, minTop, maxY);
+        const RECT blockRc{px, py, px + blockW, py + blockH};
+        const int hits = CountOverlaps(blockRc, obstacles);
+        if (hits < bestHits) {
+            bestHits = hits;
+            bestX = px;
+            bestY = py;
+        }
+        return bestHits == 0;
+    };
+
+    // Preferred unobstructed zones: top-right, bottom-right, shifted-left top-right, top-left.
+    bool foundClear = evalCandidate(maxX, minTop)
+                   || evalCandidate(maxX, maxY)
+                   || evalCandidate(maxX - blockW - gPx, minTop)
+                   || evalCandidate(minX, minTop);
+
+    // Fallback: scan full work area right-to-left, top-to-bottom for a clean spot.
+    if (!foundClear) {
+        const int step = (std::max)(24, static_cast<int>(std::lround(32.0f * scale)));
+        for (int y = minTop; y <= maxY && !foundClear; y += step) {
+            for (int x = maxX; x >= minX && !foundClear; x -= step) {
+                foundClear = evalCandidate(x, y);
+            }
+        }
+    }
+
+    cards_[0].size = WidgetSize::S; cards_[0].enabled = true; cards_[0].x = bestX;            cards_[0].y = bestY;
+    cards_[1].size = WidgetSize::S; cards_[1].enabled = true; cards_[1].x = bestX + sPx + gPx; cards_[1].y = bestY;
+    cards_[2].size = WidgetSize::S; cards_[2].enabled = true; cards_[2].x = bestX;            cards_[2].y = bestY + sPx + gPx;
+    cards_[3].size = WidgetSize::S; cards_[3].enabled = true; cards_[3].x = bestX + sPx + gPx; cards_[3].y = bestY + sPx + gPx;
 }
 
 void DesktopWidgetsManager::ResetDefaultPositions() {
@@ -663,10 +752,16 @@ bool DesktopWidgetsManager::Initialize(
         for (auto& c : cards_) {
             if (c.enabled) {
                 CreateOrUpdateCardWindow(c);
+            }
+        }
+        ResolveOverlap(cards_[0]);
+        for (auto& c : cards_) {
+            if (c.enabled && c.created) {
                 RenderCard(c, true);
             }
         }
         EnforceDesktopIconExclusion(true);
+        SaveState();
     }
     if (cards_[0].surface.Handle()) {
         SetTimer(cards_[0].surface.Handle(), kTimerTick, 1000, nullptr);
@@ -826,35 +921,99 @@ void DesktopWidgetsManager::ClampCardToWorkArea(WidgetCard& card) {
 }
 
 void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
+    const RECT wa = GetPrimaryWorkArea();
     const float dpi = moved.surface.Handle() ? static_cast<float>(GetDpiForWindow(moved.surface.Handle())) : static_cast<float>(GetDpiForSystem());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const int gap = static_cast<int>(std::lround(kGapDip * scale));
+    const int minTop = wa.top + static_cast<int>(std::lround(32.0f * scale));
+    const int maxBot = wa.bottom - static_cast<int>(std::lround(88.0f * scale));
 
-    auto rectOf = [&](const WidgetCard& c) -> RECT {
+    auto sizePxOf = [&](const WidgetCard& c) -> SIZE {
         const D2D1_SIZE_F sz = SizeDipFor(c.size);
-        return RECT{c.x, c.y, c.x + static_cast<int>(std::lround(sz.width * scale)), c.y + static_cast<int>(std::lround(sz.height * scale))};
+        return SIZE{static_cast<LONG>(std::lround(sz.width * scale)), static_cast<LONG>(std::lround(sz.height * scale))};
+    };
+    auto rectAt = [](int x, int y, SIZE sz) -> RECT {
+        return RECT{x, y, x + sz.cx, y + sz.cy};
+    };
+    auto applyPos = [&](WidgetCard& c) {
+        if (!c.created || !c.surface.Handle()) return;
+        c.surface.SyncPosition(c.x, c.y);
+        SetWindowPos(c.surface.Handle(), HWND_BOTTOM, c.x, c.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+    auto overlapsAny = [](const RECT& r, const std::vector<RECT>& list) {
+        for (const auto& p : list) {
+            if (RectsOverlap(r, p)) return true;
+        }
+        return false;
     };
 
-    for (int pass = 0; pass < 6; ++pass) {
-        bool anyMoved = false;
-        const RECT mr = rectOf(moved);
-        for (auto& other : cards_) {
-            if (&other == &moved || !other.enabled || !other.created) continue;
-            const RECT oR = rectOf(other);
-            if (!RectsOverlap(mr, oR)) continue;
-            // Push sibling down first; if out of safe area, push left.
-            other.y = mr.bottom + gap;
-            ClampCardToWorkArea(other);
-            const RECT oAfterDown = rectOf(other);
-            if (RectsOverlap(mr, oAfterDown)) {
-                other.x = mr.left - (oR.right - oR.left) - gap;
-                ClampCardToWorkArea(other);
-            }
-            SetWindowPos(other.surface.Handle(), HWND_BOTTOM, other.x, other.y, 0, 0,
-                         SWP_NOSIZE | SWP_NOACTIVATE);
-            anyMoved = true;
+    const auto obstacles = CollectDesktopIconScreenRects(scale);
+
+    std::vector<RECT> placed;
+    if (moved.enabled && moved.created) {
+        ClampCardToWorkArea(moved);
+        applyPos(moved);
+        placed.push_back(rectAt(moved.x, moved.y, sizePxOf(moved)));
+    }
+
+    for (auto& c : cards_) {
+        if (&c == &moved || !c.enabled || !c.created) continue;
+        const SIZE sz = sizePxOf(c);
+        const int origX = c.x;
+        const int origY = c.y;
+        ClampCardToWorkArea(c);
+        const int minX = static_cast<int>(wa.left + 8);
+        const int maxX = (std::max)(minX, static_cast<int>(wa.right - sz.cx - 8));
+        const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
+
+        if (!overlapsAny(rectAt(c.x, c.y, sz), placed)) {
+            applyPos(c);
+            placed.push_back(rectAt(c.x, c.y, sz));
+            continue;
         }
-        if (!anyMoved) break;
+
+        bool found = false;
+        int bestX = c.x;
+        int bestY = c.y;
+        long long bestScore = (1LL << 60);
+
+        auto tryCandidate = [&](int cx, int cy) {
+            const int px = std::clamp(cx, minX, maxX);
+            const int py = std::clamp(cy, minTop, maxY);
+            const RECT cand = rectAt(px, py, sz);
+            if (!overlapsAny(cand, placed)) {
+                const long long dist = std::llabs(static_cast<long long>(px) - origX) +
+                                       std::llabs(static_cast<long long>(py) - origY);
+                const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 100000LL + dist;
+                if (!found || score < bestScore) {
+                    found = true;
+                    bestScore = score;
+                    bestX = px;
+                    bestY = py;
+                }
+            }
+        };
+
+        for (const auto& p : placed) {
+            tryCandidate(p.left, p.bottom + gap);
+            tryCandidate(p.left - sz.cx - gap, p.top);
+            tryCandidate(p.right + gap, p.top);
+            tryCandidate(p.left, p.top - sz.cy - gap);
+            tryCandidate(p.right - sz.cx, p.bottom + gap);
+            tryCandidate(p.left - sz.cx - gap, p.bottom - sz.cy);
+        }
+        if (!found) {
+            const int step = (std::max)(20, static_cast<int>(std::lround(24.0f * scale)));
+            for (int y = minTop; y <= maxY; y += step) {
+                for (int x = maxX; x >= minX; x -= step) {
+                    tryCandidate(x, y);
+                }
+            }
+        }
+        c.x = bestX;
+        c.y = bestY;
+        applyPos(c);
+        placed.push_back(rectAt(c.x, c.y, sz));
     }
 }
 
@@ -896,9 +1055,11 @@ void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
         }
         card.created = true;
         card.surface.SetDpi(dpi);
+        card.surface.SyncPosition(card.x, card.y);
         SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         card.surface.SetDpi(dpi);
+        card.surface.SyncPosition(card.x, card.y);
         card.surface.Resize(wPx, hPx);
         SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
@@ -931,6 +1092,17 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
             if (wp && !(wp->flags & SWP_NOZORDER)) {
                 wp->hwndInsertAfter = HWND_BOTTOM;
+            }
+            return 0;
+        }
+        case WM_MOVE: {
+            if (!card.dragging && IsWindow(hwnd)) {
+                RECT wr{};
+                if (GetWindowRect(hwnd, &wr)) {
+                    card.x = wr.left;
+                    card.y = wr.top;
+                    card.surface.SyncPosition(wr.left, wr.top);
+                }
             }
             return 0;
         }
@@ -972,6 +1144,7 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 card.x = card.dragStartWin.x + (cur.x - card.dragStartCursor.x);
                 card.y = card.dragStartWin.y + (cur.y - card.dragStartCursor.y);
                 ClampCardToWorkArea(card);
+                card.surface.SyncPosition(card.x, card.y);
                 SetWindowPos(hwnd, HWND_BOTTOM, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 return 0;
             }
@@ -1029,6 +1202,12 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     RenderCard(card, true);
                     return 0;
                 }
+                if (it->id == "todo-clear-all") {
+                    todos_.clear();
+                    SaveState();
+                    RenderCard(card, true);
+                    return 0;
+                }
             }
             card.dragging = true;
             GetCursorPos(&card.dragStartCursor);
@@ -1073,6 +1252,7 @@ void DesktopWidgetsManager::ShowCardContextMenu(WidgetCard& card, POINT screenPt
     } else if (card.kind == WidgetKind::Todo) {
         items.push_back({20, L"添加待办事项…"});
         items.push_back({21, L"清除已完成"});
+        items.push_back({22, L"清空全部待办", false, false, true});
         items.push_back({0, L"", true});
     }
     items.push_back({30, L"重置默认位置"});
@@ -1098,6 +1278,10 @@ void DesktopWidgetsManager::ShowCardContextMenu(WidgetCard& card, POINT screenPt
         }
     } else if (cmd == 21) {
         todos_.erase(std::remove_if(todos_.begin(), todos_.end(), [](const WidgetTodoItem& t) { return t.done; }), todos_.end());
+        SaveState();
+        RenderCard(card, true);
+    } else if (cmd == 22) {
+        todos_.clear();
         SaveState();
         RenderCard(card, true);
     } else if (cmd == 30) {
@@ -1699,9 +1883,17 @@ void DesktopWidgetsManager::DrawTodoContent(
 
     br->SetColor(muted);
     const wchar_t* hdr = (card.size == WidgetSize::S) ? L"待办" : L"待办清单";
-    rt->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), fontKicker_.Get(), D2D1::RectF(14.0f, 12.0f, w - 58.0f, 28.0f), br);
+    rt->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), fontKicker_.Get(), D2D1::RectF(14.0f, 12.0f, w - 84.0f, 28.0f), br);
     br->SetColor(Rgba(16, 185, 129));
-    rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontValRight_.Get(), D2D1::RectF(w - 64.0f, 12.0f, w - 14.0f, 28.0f), br);
+    rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontValRight_.Get(), D2D1::RectF(w - 50.0f, 12.0f, w - 14.0f, 28.0f), br);
+    if (!todos_.empty()) {
+        const D2D1_RECT_F clearBtn = D2D1::RectF(w - 86.0f, 11.0f, w - 52.0f, 28.0f);
+        br->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(clearBtn, 6.0f, 6.0f), br);
+        br->SetColor(isDark_ ? Rgba(252, 165, 165, 0.92f) : Rgba(220, 38, 38, 0.88f));
+        rt->DrawTextW(L"清空", 2, fontTinyCenter_.Get(), clearBtn, br);
+        card.hits.push_back({"todo-clear-all", clearBtn, 0});
+    }
 
     float startY = 38.0f;
     if (card.size == WidgetSize::L) {
@@ -1714,6 +1906,13 @@ void DesktopWidgetsManager::DrawTodoContent(
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, track.top, track.left + (track.right - track.left) * pct, track.bottom), 2.5f, 2.5f), br);
         }
         startY = 52.0f;
+    }
+
+    if (todos_.empty()) {
+        br->SetColor(muted);
+        rt->DrawTextW(L"暂无待办事项", 6, fontDayNum_.Get(), D2D1::RectF(12.0f, h * 0.5f - 14.0f, w - 12.0f, h * 0.5f + 6.0f), br);
+        rt->DrawTextW(L"右键添加新待办", 7, fontTinyCenter_.Get(), D2D1::RectF(12.0f, h * 0.5f + 8.0f, w - 12.0f, h * 0.5f + 24.0f), br);
+        return;
     }
 
     const size_t maxItems = (card.size == WidgetSize::S) ? 3 : (card.size == WidgetSize::M ? 4 : 7);
