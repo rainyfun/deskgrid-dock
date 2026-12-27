@@ -104,6 +104,7 @@ public:
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
     const std::vector<std::string>& LeftToolOrder() const { return config_.settings.leftToolOrder; }
+    const std::vector<std::string>& RightStackOrder() const { return config_.settings.rightStackOrder; }
     const std::vector<DockItem>& CurrentItems() const { return config_.items; }
     const LayeredSurface& Surface() const { return surface_; }
 
@@ -183,11 +184,13 @@ private:
 
     int appStartIndex_ = 3;    // first user app slot (after left tools)
     int appEndIndex_ = 3;      // one past last user app slot (equals groupStackStartIndex_)
-    int groupStackStartIndex_ = 3; // first pinned Multi-Stack group icon
+    int groupStackStartIndex_ = 3; // first pinned Multi-Stack group icon / Folder Hub slot
     int folderHubIndex_ = 3;   // index of the single classic-blue Folder Hub icon
+    int rightStackEndIndex_ = 4; // one past last right stack slot (equals trash slot)
     std::vector<int> DividerIndices() const;
     bool IsLeftToolSlot(int slotIdx) const { return slotIdx >= 0 && slotIdx < appStartIndex_; }
     bool IsUserAppSlot(int slotIdx) const { return slotIdx >= appStartIndex_ && slotIdx < appEndIndex_; }
+    bool IsRightStackSlot(int slotIdx) const { return slotIdx >= groupStackStartIndex_ && slotIdx < rightStackEndIndex_; }
     int UserAppIndex(int slotIdx) const { return slotIdx - appStartIndex_; }
     static bool IsSystemSlot(const SlotState& s) {
         return s.isSpotlight || s.isOrganizer || s.isSettings || s.isGroupStack || s.isFolderHub || s.isTrash;

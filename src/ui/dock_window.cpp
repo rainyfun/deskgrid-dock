@@ -2143,8 +2143,8 @@ std::vector<int> DockWindow::DividerIndices() const {
     if (groupStackStartIndex_ > appStartIndex_ && groupStackStartIndex_ < n) {
         divs.push_back(groupStackStartIndex_);
     }
-    const int trashIdx = folderHubIndex_ + 1;
-    if (trashIdx > folderHubIndex_ && trashIdx < n) {
+    const int trashIdx = rightStackEndIndex_;
+    if (trashIdx > groupStackStartIndex_ && trashIdx < n) {
         divs.push_back(trashIdx);
     }
     return divs;
@@ -2234,27 +2234,58 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
     }
     appEndIndex_ = static_cast<int>(slots_.size());
 
-    // Zone 3a (Multi-Stack pinned Organizer groups placed right beside the classic-blue Folder Hub)
+    // Zone 3 (Multi-Stack pinned Organizer groups & single classic-blue Folder Hub, freely reorderable)
     groupStackStartIndex_ = static_cast<int>(slots_.size());
-    for (const auto& gName : DesktopOrganizer::Instance().DockPinnedGroups()) {
-        if (gName.empty()) continue;
-        SlotState gs;
-        gs.id = "__group_stack__" + gName;
-        gs.groupName = gName;
-        gs.displayName = AppLauncher::Utf8ToWide(gName);
-        gs.isGroupStack = true;
-        gs.target.id = gs.id;
-        slots_.push_back(std::move(gs));
+    const auto pinnedGroups = DesktopOrganizer::Instance().DockPinnedGroups();
+    std::vector<std::string> availTokens;
+    for (const auto& gName : pinnedGroups) {
+        if (!gName.empty()) {
+            availTokens.push_back("group:" + gName);
+        }
     }
+    availTokens.push_back("__folder_hub__");
 
-    // Zone 3b (Single classic-blue Folder Hub gathering ALL folders & documents)
-    folderHubIndex_ = static_cast<int>(slots_.size());
-    SlotState hub;
-    hub.id = "__folder_hub__";
-    hub.displayName = L"文件夹";
-    hub.isFolderHub = true;
-    hub.target.id = "__folder_hub__";
-    slots_.push_back(std::move(hub));
+    std::vector<std::string> cleanRightOrder;
+    for (const auto& tok : config.settings.rightStackOrder) {
+        if (std::find(availTokens.begin(), availTokens.end(), tok) != availTokens.end() &&
+            std::find(cleanRightOrder.begin(), cleanRightOrder.end(), tok) == cleanRightOrder.end()) {
+            cleanRightOrder.push_back(tok);
+        }
+    }
+    for (const auto& gName : pinnedGroups) {
+        if (gName.empty()) continue;
+        const std::string tok = "group:" + gName;
+        if (std::find(cleanRightOrder.begin(), cleanRightOrder.end(), tok) == cleanRightOrder.end()) {
+            cleanRightOrder.push_back(tok);
+        }
+    }
+    if (std::find(cleanRightOrder.begin(), cleanRightOrder.end(), "__folder_hub__") == cleanRightOrder.end()) {
+        cleanRightOrder.push_back("__folder_hub__");
+    }
+    config_.settings.rightStackOrder = cleanRightOrder;
+
+    folderHubIndex_ = groupStackStartIndex_;
+    for (const auto& tok : cleanRightOrder) {
+        if (tok == "__folder_hub__") {
+            folderHubIndex_ = static_cast<int>(slots_.size());
+            SlotState hub;
+            hub.id = "__folder_hub__";
+            hub.displayName = L"文件夹";
+            hub.isFolderHub = true;
+            hub.target.id = "__folder_hub__";
+            slots_.push_back(std::move(hub));
+        } else if (tok.rfind("group:", 0) == 0) {
+            const std::string gName = tok.substr(6);
+            SlotState gs;
+            gs.id = "__group_stack__" + gName;
+            gs.groupName = gName;
+            gs.displayName = AppLauncher::Utf8ToWide(gName);
+            gs.isGroupStack = true;
+            gs.target.id = gs.id;
+            slots_.push_back(std::move(gs));
+        }
+    }
+    rightStackEndIndex_ = static_cast<int>(slots_.size());
 
     // Zone 4 (Right): 回收站
     SlotState trash;
@@ -2404,7 +2435,8 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
 
     bool itemsChanged = (&config == &config_) ||
                         (config.items.size() != config_.items.size()) ||
-                        (config.settings.leftToolOrder != config_.settings.leftToolOrder);
+                        (config.settings.leftToolOrder != config_.settings.leftToolOrder) ||
+                        (config.settings.rightStackOrder != config_.settings.rightStackOrder);
     if (!itemsChanged) {
         for (size_t i = 0; i < config.items.size(); ++i) {
             if (config.items[i].id != config_.items[i].id ||
@@ -3822,9 +3854,16 @@ void DockWindow::OnMouseMove(int px, int py) {
     const double curDipX = static_cast<double>(px) / scale;
     const double curDipY = static_cast<double>(py) / scale;
 
-    if (config_.settings.dragReorderEnabled && (IsUserAppSlot(pressSlotIndex_) || IsLeftToolSlot(pressSlotIndex_))) {
+    if (config_.settings.dragReorderEnabled &&
+        (IsUserAppSlot(pressSlotIndex_) || IsLeftToolSlot(pressSlotIndex_) || IsRightStackSlot(pressSlotIndex_))) {
         if (!draggingSlot_ && std::abs(curDipX - pressDipX_) > 6.0) {
             HideWindowSwitcher();
+            if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+                groupDrawerPopup_->Hide();
+            }
+            if (folderStackPopup_ && folderStackPopup_->IsVisible()) {
+                folderStackPopup_->Hide();
+            }
             draggingSlot_ = true;
             dragOutToDesktop_ = false;
             dragSlotIndex_ = pressSlotIndex_;
@@ -3896,8 +3935,9 @@ void DockWindow::OnMouseMove(int px, int py) {
             }
         }
         const bool draggingLeft = IsLeftToolSlot(dragSlotIndex_);
-        const int zoneStart = draggingLeft ? 0 : appStartIndex_;
-        const int zoneEnd = draggingLeft ? appStartIndex_ : appEndIndex_;
+        const bool draggingRightStack = IsRightStackSlot(dragSlotIndex_);
+        const int zoneStart = draggingLeft ? 0 : (draggingRightStack ? groupStackStartIndex_ : appStartIndex_);
+        const int zoneEnd = draggingLeft ? appStartIndex_ : (draggingRightStack ? rightStackEndIndex_ : appEndIndex_);
         if (draggingSlot_ && (zoneEnd - zoneStart) > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const double centerX = winDipW * 0.5;
@@ -3942,6 +3982,19 @@ void DockWindow::OnMouseMove(int px, int py) {
                         to < static_cast<int>(config_.settings.leftToolOrder.size())) {
                         moveElem(config_.settings.leftToolOrder, from, to);
                     }
+                } else if (draggingRightStack) {
+                    std::vector<std::string> nextRight;
+                    nextRight.reserve(static_cast<size_t>((std::max)(0, rightStackEndIndex_ - groupStackStartIndex_)));
+                    for (int k = groupStackStartIndex_; k < rightStackEndIndex_; ++k) {
+                        const auto& s = slots_[static_cast<size_t>(k)];
+                        if (s.isFolderHub) {
+                            folderHubIndex_ = k;
+                            nextRight.push_back("__folder_hub__");
+                        } else if (s.isGroupStack && !s.groupName.empty()) {
+                            nextRight.push_back("group:" + s.groupName);
+                        }
+                    }
+                    config_.settings.rightStackOrder = std::move(nextRight);
                 } else {
                     moveElem(items_, UserAppIndex(from), UserAppIndex(to));
                     // Rebuild config_.items preserving hub folder/file records!
@@ -4191,18 +4244,8 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
     const double dipY = static_cast<double>(py) / scale;
     const int idx = HitTestSlot(dipX, dipY);
     if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
-        if (slots_[static_cast<size_t>(idx)].isGroupStack) {
-            HideWindowSwitcher();
-            manualRevealActive_ = false;
-            manualRevealUntil_ = 0;
-            slots_[static_cast<size_t>(idx)].bounceVel = -7.5;
-            animRunning_ = true;
-            forceRedraw_ = true;
-            OpenGroupDrawerPopup(idx);
-            pressSlotIndex_ = -1;
-            return;
-        }
-        if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+        if (!slots_[static_cast<size_t>(idx)].isGroupStack &&
+            groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
             groupDrawerPopup_->Hide();
             forceRedraw_ = true;
             RenderFrame(true);
@@ -4213,7 +4256,8 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
         dragSlotIndex_ = -1;
         dragOrderChanged_ = false;
 
-        if (config_.settings.dragReorderEnabled && (IsUserAppSlot(idx) || IsLeftToolSlot(idx))) {
+        if (config_.settings.dragReorderEnabled &&
+            (IsUserAppSlot(idx) || IsLeftToolSlot(idx) || IsRightStackSlot(idx))) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const auto divs = DividerIndices();
             std::vector<double> curSizes;

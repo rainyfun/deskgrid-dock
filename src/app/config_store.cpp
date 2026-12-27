@@ -177,7 +177,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "topBarShowSeconds", "topBarHideOnFullscreen", "launchAtLogin", "theme", "organizeStorageDir",
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
-                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "indexDrives", "indexExcludedDirs", "leftToolOrder", "newWindowTrigger",
+                "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "indexDrives", "indexExcludedDirs", "leftToolOrder", "rightStackOrder", "newWindowTrigger",
                 "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
@@ -259,6 +259,17 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                     }
                 }
                 cfg.settings.leftToolOrder = std::move(clean);
+            }
+            if (s.contains("rightStackOrder") && s["rightStackOrder"].is_array()) {
+                std::vector<std::string> cleanRight;
+                for (const auto& el : s["rightStackOrder"]) {
+                    if (!el.is_string()) continue;
+                    const std::string v = el.get<std::string>();
+                    if (!v.empty() && std::find(cleanRight.begin(), cleanRight.end(), v) == cleanRight.end()) {
+                        cleanRight.push_back(v);
+                    }
+                }
+                cfg.settings.rightStackOrder = std::move(cleanRight);
             }
             ReadField(s, "newWindowTrigger", cfg.settings.newWindowTrigger);
             ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
@@ -353,6 +364,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"indexDrives", config.settings.indexDrives},
         {"indexExcludedDirs", config.settings.indexExcludedDirs},
         {"leftToolOrder", config.settings.leftToolOrder},
+        {"rightStackOrder", config.settings.rightStackOrder},
         {"newWindowTrigger", config.settings.newWindowTrigger},
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
         {"dragReorderEnabled", config.settings.dragReorderEnabled},

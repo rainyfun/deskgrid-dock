@@ -57,6 +57,7 @@ struct AppSettings {
     std::vector<std::string> indexDrives;
     std::vector<std::string> indexExcludedDirs;
     std::vector<std::string> leftToolOrder = {"spotlight", "organizer", "settings"};
+    std::vector<std::string> rightStackOrder;
     std::string newWindowTrigger = "middle-or-shift";
     bool hoverSwitcherEnabled = true;
     bool dragReorderEnabled = true;

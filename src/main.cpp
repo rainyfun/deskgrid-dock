@@ -640,6 +640,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     auto syncFromDock = [&]() {
         cfg.items = dock.CurrentItems();
         cfg.settings.leftToolOrder = dock.LeftToolOrder();
+        cfg.settings.rightStackOrder = dock.RightStackOrder();
     };
 
     auto openSettings = [&]() {
