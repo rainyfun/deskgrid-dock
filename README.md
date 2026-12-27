@@ -219,7 +219,7 @@ powershell -ExecutionPolicy Bypass -File packaging/Build-ReleaseZip.ps1
 
 ## 已知限制
 
-- **Dock 右键「新建窗口」**：其行为等同于再次启动该应用（不附带命令行参数），因此仅对天然支持多开的应用有效。默认单实例的应用（如 Notepad++、VS Code、Chrome / Edge、Firefox）会把请求转交给已有窗口，表现为无反应或仅切换到旧窗口；本身禁止多开的应用同样无法新建窗口。
+- **Dock 右键「新建窗口」**：并非所有应用都支持多开。该功能依赖应用自身是否允许同时运行多个窗口或实例，不支持多开的应用无法通过它新建窗口。
 - **首次使用状态**：全新环境下收纳分组为空，Dock 仅有默认的「此电脑」；若检测到旧版配置目录 `%APPDATA%\deskgrid-dock`，会沿用其中的 Dock 内容。
 
 ---
