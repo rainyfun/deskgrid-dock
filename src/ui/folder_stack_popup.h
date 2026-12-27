@@ -51,8 +51,11 @@ public:
 
     bool IsVisible() const { return visible_; }
     bool IsInSelfOleDrag() const { return oleDragging_; }
+    bool IsPinned() const { return pinned_; }
     void SetDropHover(bool hovering);
+    void UpdateDropHover(bool hovering, POINT screenPt);
     void HandleDroppedFiles(const std::vector<std::wstring>& paths);
+    void HandleDroppedFiles(const std::vector<std::wstring>& paths, POINT screenPt, bool shiftDown, bool ctrlDown);
 
     bool RenderPreview(
         HINSTANCE hInstance,
@@ -106,6 +109,14 @@ private:
         int index = -1;
     };
 
+    struct PendingDropOp {
+        std::wstring srcPath;
+        std::wstring targetDir;
+        std::wstring fileName;
+        bool isMove = false;
+        bool isDir = false;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -117,6 +128,10 @@ private:
     void PositionWindow(POINT anchorPx, float scale);
     void Render(bool updateWindow = true);
     void ShowItemContextMenu(size_t idx, POINT screenPt);
+    int HitTestDropFolderIndex(POINT screenPt) const;
+    bool ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename);
+    void ResolveCurrentConflict(int action);
+    bool IsConflictActive() const { return !pendingConflicts_.empty(); }
 
     void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind, const std::wstring& extBadge);
     static FileKind ClassifyPath(const std::wstring& name, bool isDir);
@@ -138,6 +153,12 @@ private:
     bool oleDragging_ = false;
     bool dropHover_ = false;
     bool dropRegistered_ = false;
+    bool pinned_ = false;
+    bool waitingDeactivateCheck_ = false;
+    int dropTargetFolderIndex_ = -1;
+    POINT deactivateDownPt_{};
+    ULONGLONG dropJustFinishedMs_ = 0;
+    std::vector<PendingDropOp> pendingConflicts_;
     SortMode sortMode_ = SortMode::Modified; // user-locked: modified
 
     size_t hubFolderCount_ = 0;
@@ -167,6 +188,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIconTag_;
 
     // User-locked geometry tokens from folder-stack-studio/tokens.json
+    static constexpr UINT_PTR kTimerDeactivateCheck = 301;
     static constexpr float kShadowPad = 18.0f;
     static constexpr float kPopW = 440.0f;
     static constexpr float kRadius = 25.0f;

@@ -98,6 +98,7 @@ public:
     void HandleDroppedFilesOnFolderHub(const std::vector<std::wstring>& paths);
     void HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths, int insertIdx = -1);
     void ToggleOrganizerPopup();
+    void OpenFolderHubPopup(bool toggleIfVisible);
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
     const std::vector<std::string>& LeftToolOrder() const { return config_.settings.leftToolOrder; }
@@ -283,6 +284,7 @@ private:
     static constexpr UINT_PTR kTimerPoll = 2;
     static constexpr UINT_PTR kTimerFgCheck = 3;
     static constexpr UINT_PTR kTimerSwitcher = 4;
+    static constexpr UINT_PTR kTimerSpringFolder = 204;
     static constexpr UINT kTrayCallbackMsg = WM_APP + 42;
     static constexpr UINT kTrayIconId = 1001;
 

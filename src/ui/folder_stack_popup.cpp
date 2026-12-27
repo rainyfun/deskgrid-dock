@@ -114,7 +114,7 @@ public:
         return static_cast<ULONG>(c);
     }
 
-    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
         if (!pdwEffect) return E_POINTER;
         cachedEffect_ = DROPEFFECT_NONE;
         if (!popup_ || popup_->IsInSelfOleDrag() || !pDataObj) {
@@ -137,38 +137,46 @@ public:
                     DragQueryFileW(hDrop, 0, first.data(), len + 1);
                     cachedEffect_ = DesktopOrganizer::IsPathOnDesktop(first)
                         ? DROPEFFECT_MOVE
-                        : DROPEFFECT_LINK;
+                        : DROPEFFECT_COPY;
                 }
                 GlobalUnlock(stg.hGlobal);
             }
             ReleaseStgMedium(&stg);
         }
         *pdwEffect = cachedEffect_;
-        popup_->SetDropHover(cachedEffect_ != DROPEFFECT_NONE);
+        popup_->UpdateDropHover(cachedEffect_ != DROPEFFECT_NONE, POINT{pt.x, pt.y});
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
         if (!pdwEffect) return E_POINTER;
         if (!popup_ || popup_->IsInSelfOleDrag()) {
             *pdwEffect = DROPEFFECT_NONE;
             return S_OK;
         }
-        *pdwEffect = cachedEffect_;
+        DWORD eff = cachedEffect_;
+        if (eff != DROPEFFECT_NONE) {
+            if ((grfKeyState & MK_CONTROL) != 0) eff = DROPEFFECT_COPY;
+            else if ((grfKeyState & MK_SHIFT) != 0) eff = DROPEFFECT_MOVE;
+        }
+        *pdwEffect = eff;
+        popup_->UpdateDropHover(eff != DROPEFFECT_NONE, POINT{pt.x, pt.y});
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         cachedEffect_ = DROPEFFECT_NONE;
-        if (popup_) popup_->SetDropHover(false);
+        if (popup_) popup_->UpdateDropHover(false, POINT{});
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
         if (!pdwEffect) return E_POINTER;
         *pdwEffect = DROPEFFECT_NONE;
         if (!popup_ || popup_->IsInSelfOleDrag() || !pDataObj) return S_OK;
-        popup_->SetDropHover(false);
+        const bool shiftDown = (grfKeyState & MK_SHIFT) != 0;
+        const bool ctrlDown = (grfKeyState & MK_CONTROL) != 0;
+        popup_->UpdateDropHover(false, POINT{});
 
         FORMATETC fmt{};
         fmt.cfFormat = CF_HDROP;
@@ -191,8 +199,8 @@ public:
                 }
                 GlobalUnlock(stg.hGlobal);
                 if (!paths.empty()) {
-                    *pdwEffect = cachedEffect_ != DROPEFFECT_NONE ? cachedEffect_ : DROPEFFECT_LINK;
-                    popup_->HandleDroppedFiles(paths);
+                    *pdwEffect = ctrlDown ? DROPEFFECT_COPY : (shiftDown ? DROPEFFECT_MOVE : (cachedEffect_ != DROPEFFECT_NONE ? cachedEffect_ : DROPEFFECT_COPY));
+                    popup_->HandleDroppedFiles(paths, POINT{pt.x, pt.y}, shiftDown, ctrlDown);
                 }
             }
             ReleaseStgMedium(&stg);
@@ -540,15 +548,99 @@ void FolderStackPopup::RefreshIfVisible() {
 }
 
 void FolderStackPopup::SetDropHover(bool hovering) {
-    if (dropHover_ == hovering) return;
+    UpdateDropHover(hovering, POINT{});
+}
+
+void FolderStackPopup::UpdateDropHover(bool hovering, POINT screenPt) {
+    const int hitFolder = hovering ? HitTestDropFolderIndex(screenPt) : -1;
+    if (dropHover_ == hovering && dropTargetFolderIndex_ == hitFolder) return;
     dropHover_ = hovering;
+    dropTargetFolderIndex_ = hitFolder;
     if (created_ && visible_) Render(true);
 }
 
-void FolderStackPopup::HandleDroppedFiles(const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return;
-    if (callbacks_.onDropFiles) {
-        callbacks_.onDropFiles(paths);
+int FolderStackPopup::HitTestDropFolderIndex(POINT screenPt) const {
+    if (!created_ || !surface_.Handle()) return -1;
+    POINT pt = screenPt;
+    ScreenToClient(surface_.Handle(), &pt);
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const float dx = static_cast<float>(pt.x) / scale;
+    const float dy = static_cast<float>(pt.y) / scale;
+    for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+        if (it->id == "item" && PtInRectF(it->rect, dx, dy) &&
+            it->index >= 0 && static_cast<size_t>(it->index) < entries_.size()) {
+            const auto& e = entries_[static_cast<size_t>(it->index)];
+            if (e.isDir && !e.openDirPath.empty()) {
+                return it->index;
+            }
+        }
+    }
+    return -1;
+}
+
+bool FolderStackPopup::ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename) {
+    std::error_code ec;
+    const std::filesystem::path src(op.srcPath);
+    const std::filesystem::path dstDir(op.targetDir);
+    if (!std::filesystem::exists(src, ec) || !std::filesystem::is_directory(dstDir, ec)) {
+        return false;
+    }
+
+    std::filesystem::path dst = dstDir / op.fileName;
+    if (autoRename && std::filesystem::exists(dst, ec)) {
+        const std::filesystem::path base(op.fileName);
+        const std::wstring stem = op.isDir ? base.filename().wstring() : base.stem().wstring();
+        const std::wstring ext = op.isDir ? L"" : base.extension().wstring();
+        for (int n = 2; n < 500; ++n) {
+            const auto cand = dstDir / (stem + L" (" + std::to_wstring(n) + L")" + ext);
+            if (!std::filesystem::exists(cand, ec)) {
+                dst = cand;
+                break;
+            }
+        }
+    }
+
+    // Check if source and destination resolve to the exact same path
+    if (ToLowerW(src.wstring()) == ToLowerW(dst.wstring())) {
+        return true;
+    }
+
+    if (replaceExisting && std::filesystem::exists(dst, ec)) {
+        std::filesystem::remove_all(dst, ec);
+    }
+
+    bool ok = false;
+    if (op.isMove) {
+        if (!op.isDir) {
+            ok = (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != FALSE);
+        } else {
+            ok = (MoveFileW(src.c_str(), dst.c_str()) != FALSE);
+            if (!ok) {
+                std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+                if (!ec) {
+                    std::filesystem::remove_all(src, ec);
+                    ok = !ec;
+                }
+            }
+        }
+        if (ok && DesktopOrganizer::IsPathOnDesktop(op.srcPath)) {
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, DesktopOrganizer::UserDesktopDir().c_str(), nullptr);
+        }
+    } else {
+        std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+        ok = !ec;
+    }
+    return ok;
+}
+
+void FolderStackPopup::ResolveCurrentConflict(int action) {
+    if (pendingConflicts_.empty()) return;
+    const PendingDropOp op = pendingConflicts_.front();
+    pendingConflicts_.erase(pendingConflicts_.begin());
+    if (action == 1) {
+        ExecuteFileOp(op, /*replaceExisting=*/true, /*autoRename=*/false);
+    } else if (action == 2) {
+        ExecuteFileOp(op, /*replaceExisting=*/false, /*autoRename=*/true);
     }
     if (created_ && visible_) {
         LoadCurrentDirectory();
@@ -558,8 +650,69 @@ void FolderStackPopup::HandleDroppedFiles(const std::vector<std::wstring>& paths
     }
 }
 
+void FolderStackPopup::HandleDroppedFiles(const std::vector<std::wstring>& paths) {
+    HandleDroppedFiles(paths, POINT{}, false, false);
+}
+
+void FolderStackPopup::HandleDroppedFiles(const std::vector<std::wstring>& paths, POINT screenPt, bool shiftDown, bool ctrlDown) {
+    if (paths.empty()) return;
+    dropJustFinishedMs_ = GetTickCount64();
+
+    std::wstring targetDir;
+    const int hitFolder = HitTestDropFolderIndex(screenPt);
+    if (hitFolder >= 0 && static_cast<size_t>(hitFolder) < entries_.size() && !entries_[static_cast<size_t>(hitFolder)].openDirPath.empty()) {
+        targetDir = entries_[static_cast<size_t>(hitFolder)].openDirPath;
+    } else if (!navStack_.empty() && !navStack_.back().isHubRoot && !navStack_.back().path.empty()) {
+        targetDir = navStack_.back().path;
+    }
+
+    if (targetDir.empty()) {
+        if (callbacks_.onDropFiles) {
+            callbacks_.onDropFiles(paths);
+        }
+    } else {
+        std::error_code ec;
+        const std::wstring targetLower = ToLowerW(targetDir);
+        for (const auto& srcPath : paths) {
+            const std::filesystem::path src(srcPath);
+            if (!std::filesystem::exists(src, ec)) continue;
+            const std::wstring srcLower = ToLowerW(src.wstring());
+            // Prevent dropping a folder onto itself or into its own descendant
+            if (srcLower == targetLower) continue;
+            if (targetLower.size() > srcLower.size() &&
+                targetLower.compare(0, srcLower.size(), srcLower) == 0 &&
+                (targetLower[srcLower.size()] == L'\\' || targetLower[srcLower.size()] == L'/')) {
+                continue;
+            }
+            const bool fromDesktop = DesktopOrganizer::IsPathOnDesktop(srcPath);
+            const bool isMove = ctrlDown ? false : (shiftDown ? true : fromDesktop);
+            const std::wstring fname = src.filename().wstring();
+            const std::filesystem::path dst = std::filesystem::path(targetDir) / fname;
+            PendingDropOp op{srcPath, targetDir, fname, isMove, std::filesystem::is_directory(src, ec)};
+            if (std::filesystem::exists(dst, ec) && ToLowerW(dst.wstring()) != srcLower) {
+                pendingConflicts_.push_back(std::move(op));
+            } else {
+                ExecuteFileOp(op, /*replaceExisting=*/false, /*autoRename=*/false);
+            }
+        }
+    }
+
+    if (created_ && visible_) {
+        LoadCurrentDirectory();
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+        PositionWindow(lastAnchorPx_, scale);
+        Render(true);
+        if (IsConflictActive()) {
+            SetForegroundWindow(surface_.Handle());
+            SetFocus(surface_.Handle());
+        }
+    }
+}
+
 void FolderStackPopup::Hide() {
     if (!created_ || !visible_) return;
+    KillTimer(surface_.Handle(), kTimerDeactivateCheck);
+    waitingDeactivateCheck_ = false;
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
@@ -567,12 +720,20 @@ void FolderStackPopup::Hide() {
     hoverIndex_ = -1;
     pressItemIndex_ = -1;
     dropHover_ = false;
+    dropTargetFolderIndex_ = -1;
+    pendingConflicts_.clear();
 }
 
 void FolderStackPopup::Destroy() {
     visible_ = false;
     dropHover_ = false;
+    dropTargetFolderIndex_ = -1;
     pressItemIndex_ = -1;
+    waitingDeactivateCheck_ = false;
+    pendingConflicts_.clear();
+    if (created_ && surface_.Handle()) {
+        KillTimer(surface_.Handle(), kTimerDeactivateCheck);
+    }
     if (dropTarget_) {
         static_cast<FolderHubDropTarget*>(dropTarget_.Get())->Detach();
     }
@@ -756,8 +917,41 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ && !menuOpen_ && !oleDragging_) {
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                if (!visible_ || previewMode_ || menuOpen_ || oleDragging_ || pinned_ || IsConflictActive() || dropHover_) {
+                    return 0;
+                }
+                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                    GetCursorPos(&deactivateDownPt_);
+                    waitingDeactivateCheck_ = true;
+                    SetTimer(hwnd, kTimerDeactivateCheck, 50, nullptr);
+                    return 0;
+                }
                 Hide();
+                return 0;
+            } else {
+                KillTimer(hwnd, kTimerDeactivateCheck);
+                waitingDeactivateCheck_ = false;
+            }
+            break;
+        case WM_TIMER:
+            if (wParam == kTimerDeactivateCheck) {
+                if (!visible_ || pinned_ || oleDragging_ || IsConflictActive()) {
+                    KillTimer(hwnd, kTimerDeactivateCheck);
+                    waitingDeactivateCheck_ = false;
+                    return 0;
+                }
+                if (dropHover_ || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                    return 0;
+                }
+                KillTimer(hwnd, kTimerDeactivateCheck);
+                waitingDeactivateCheck_ = false;
+                if (GetTickCount64() - dropJustFinishedMs_ < 500ULL) {
+                    return 0;
+                }
+                if (GetForegroundWindow() != hwnd) {
+                    Hide();
+                }
                 return 0;
             }
             break;
@@ -766,10 +960,14 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
+                if (IsConflictActive()) {
+                    ResolveCurrentConflict(0);
+                    return 0;
+                }
                 Hide();
                 return 0;
             }
-            if (wParam == VK_BACK && navStack_.size() > 1) {
+            if (wParam == VK_BACK && !IsConflictActive() && navStack_.size() > 1) {
                 navStack_.pop_back();
                 LoadCurrentDirectory();
                 PositionWindow(lastAnchorPx_, scale);
@@ -872,6 +1070,14 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
                 if (!PtInRectF(it->rect, dx, dy)) continue;
+                if (it->id == "conflict_replace") { ResolveCurrentConflict(1); return 0; }
+                if (it->id == "conflict_rename")  { ResolveCurrentConflict(2); return 0; }
+                if (it->id == "conflict_cancel")  { ResolveCurrentConflict(0); return 0; }
+                if (it->id == "pin") {
+                    pinned_ = !pinned_;
+                    Render(true);
+                    return 0;
+                }
                 if (it->id == "back" && navStack_.size() > 1) {
                     navStack_.pop_back();
                     LoadCurrentDirectory();
@@ -1159,18 +1365,18 @@ void FolderStackPopup::Render(bool updateWindow) {
         const std::wstring curTitle = navStack_.empty() ? L"文件夹" : navStack_.back().title;
         brush_->SetColor(fg);
         rt->DrawTextW(curTitle.c_str(), static_cast<UINT32>(curTitle.size()), fontTitle_.Get(),
-                      D2D1::RectF(tx, hdr.top, hdr.right - 190.0f, hdr.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                      D2D1::RectF(tx, hdr.top, hdr.right - 218.0f, hdr.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         wchar_t cntBuf[32]{};
         swprintf_s(cntBuf, L"%zu 项", entries_.size());
-        const D2D1_RECT_F badgeRc = D2D1::RectF(hdr.right - 182.0f, hdr.top + 13.0f, hdr.right - 134.0f, hdr.top + 33.0f);
+        const D2D1_RECT_F badgeRc = D2D1::RectF(hdr.right - 210.0f, hdr.top + 13.0f, hdr.right - 162.0f, hdr.top + 33.0f);
         brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.06f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 10.0f, 10.0f), brush_.Get());
         brush_->SetColor(muted);
         rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontBadge_.Get(), badgeRc, brush_.Get());
 
         // Sort toggle pill
-        const D2D1_RECT_F sortRc = D2D1::RectF(hdr.right - 126.0f, hdr.top + 11.0f, hdr.right - 72.0f, hdr.top + 35.0f);
+        const D2D1_RECT_F sortRc = D2D1::RectF(hdr.right - 154.0f, hdr.top + 11.0f, hdr.right - 100.0f, hdr.top + 35.0f);
         const bool hSort = (hoverId_ == "sort");
         brush_->SetColor(hSort ? AccentBlue(0.14f) : (isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(255, 255, 255, 0.72f)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(sortRc, 7.0f, 7.0f), brush_.Get());
@@ -1182,7 +1388,7 @@ void FolderStackPopup::Render(bool updateWindow) {
         hits_.push_back({"sort", sortRc, -1});
 
         // Grid / List segmented buttons
-        const D2D1_RECT_F segBg = D2D1::RectF(hdr.right - 64.0f, hdr.top + 11.0f, hdr.right - 14.0f, hdr.top + 35.0f);
+        const D2D1_RECT_F segBg = D2D1::RectF(hdr.right - 92.0f, hdr.top + 11.0f, hdr.right - 42.0f, hdr.top + 35.0f);
         brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(segBg, 7.0f, 7.0f), brush_.Get());
 
@@ -1206,6 +1412,28 @@ void FolderStackPopup::Render(bool updateWindow) {
         hits_.push_back({"view_grid", gBtn, -1});
         hits_.push_back({"view_list", lBtn, -1});
 
+        // Pin toggle button (keep Folder Hub open during batch organizing)
+        const D2D1_RECT_F pinRc = D2D1::RectF(hdr.right - 38.0f, hdr.top + 11.0f, hdr.right - 14.0f, hdr.top + 35.0f);
+        const bool hPin = (hoverId_ == "pin");
+        if (pinned_) {
+            brush_->SetColor(AccentBlue());
+        } else if (hPin) {
+            brush_->SetColor(AccentBlue(0.16f));
+        } else {
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
+        }
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pinRc, 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(pinned_ ? D2D1::ColorF(1, 1, 1, 0.98f) : (hPin ? AccentBlue() : muted));
+        const float px = (pinRc.left + pinRc.right) * 0.5f;
+        const float py = (pinRc.top + pinRc.bottom) * 0.5f;
+        // Crisp minimalist pushpin glyph
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px - 3.6f, py - 5.2f, px + 3.6f, py - 3.4f), 0.8f, 0.8f), brush_.Get());
+        rt->DrawLine(D2D1::Point2F(px - 2.3f, py - 3.4f), D2D1::Point2F(px - 3.0f, py + 0.6f), brush_.Get(), 1.3f);
+        rt->DrawLine(D2D1::Point2F(px + 2.3f, py - 3.4f), D2D1::Point2F(px + 3.0f, py + 0.6f), brush_.Get(), 1.3f);
+        rt->DrawLine(D2D1::Point2F(px - 4.6f, py + 0.8f), D2D1::Point2F(px + 4.6f, py + 0.8f), brush_.Get(), 1.5f);
+        rt->DrawLine(D2D1::Point2F(px, py + 1.0f), D2D1::Point2F(px, py + 5.6f), brush_.Get(), 1.4f);
+        hits_.push_back({"pin", pinRc, -1});
+
         brush_->SetColor(sep);
         rt->DrawLine(D2D1::Point2F(card.left, hdr.bottom - 0.5f), D2D1::Point2F(card.right, hdr.bottom - 0.5f), brush_.Get(), 1.0f);
 
@@ -1226,7 +1454,13 @@ void FolderStackPopup::Render(bool updateWindow) {
                 const D2D1_RECT_F row = D2D1::RectF(body.left + 10.0f, y0, body.right - 10.0f, y0 + 34.0f);
                 if (row.bottom < body.top || row.top > body.bottom) continue;
                 const bool hov = (hoverId_ == "item" && hoverIndex_ == static_cast<int>(i));
-                if (hov) {
+                const bool isDropTarget = (dropHover_ && dropTargetFolderIndex_ == static_cast<int>(i));
+                if (isDropTarget) {
+                    brush_->SetColor(AccentBlue(isDark_ ? 0.34f : 0.22f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get());
+                    brush_->SetColor(AccentBlue(0.85f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get(), 1.6f);
+                } else if (hov) {
                     brush_->SetColor(AccentBlue(isDark_ ? 0.24f : 0.12f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get());
                 }
@@ -1255,7 +1489,13 @@ void FolderStackPopup::Render(bool updateWindow) {
                 const D2D1_RECT_F cell = D2D1::RectF(x0, y0, x0 + cellW, y0 + cellH);
                 if (cell.bottom < body.top || cell.top > body.bottom) continue;
                 const bool hov = (hoverId_ == "item" && hoverIndex_ == static_cast<int>(i));
-                if (hov) {
+                const bool isDropTarget = (dropHover_ && dropTargetFolderIndex_ == static_cast<int>(i));
+                if (isDropTarget) {
+                    brush_->SetColor(AccentBlue(isDark_ ? 0.34f : 0.22f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(cell, 12.0f, 12.0f), brush_.Get());
+                    brush_->SetColor(AccentBlue(0.88f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(cell, 12.0f, 12.0f), brush_.Get(), 1.8f);
+                } else if (hov) {
                     brush_->SetColor(AccentBlue(isDark_ ? 0.24f : 0.12f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(cell, 12.0f, 12.0f), brush_.Get());
                 }
@@ -1309,6 +1549,60 @@ void FolderStackPopup::Render(bool updateWindow) {
         rt->DrawTextW(openLbl, static_cast<UINT32>(wcslen(openLbl)), fontFooterBtn_.Get(),
                       D2D1::RectF(openBtn.left + 4.0f, openBtn.top, openBtn.right - 4.0f, openBtn.bottom), brush_.Get());
         hits_.push_back({"open_dir", openBtn, -1});
+
+        // Inline Liquid Glass same-name conflict dialog (replaces native MessageBoxW)
+        if (IsConflictActive()) {
+            hits_.clear();
+            brush_->SetColor(Rgba(15, 23, 42, isDark_ ? 0.56f : 0.30f));
+            rt->FillRectangle(card, brush_.Get());
+
+            const float cw = 340.0f;
+            const float ch = 148.0f;
+            const float cx0 = (card.left + card.right - cw) * 0.5f;
+            const float cy0 = (card.top + card.bottom - ch) * 0.5f;
+            const D2D1_RECT_F dlg = D2D1::RectF(cx0, cy0, cx0 + cw, cy0 + ch);
+
+            brush_->SetColor(isDark_ ? Rgba(30, 38, 54, 0.96f) : Rgba(255, 255, 255, 0.96f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(dlg, 16.0f, 16.0f), brush_.Get());
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(dlg, 16.0f, 16.0f), brush_.Get(), 1.0f);
+
+            const auto& op = pendingConflicts_.front();
+            const wchar_t* dTitle = op.isDir ? L"发现同名文件夹" : L"发现同名文件";
+            brush_->SetColor(fg);
+            rt->DrawTextW(dTitle, static_cast<UINT32>(wcslen(dTitle)), fontTitle_.Get(),
+                          D2D1::RectF(dlg.left + 18.0f, dlg.top + 14.0f, dlg.right - 18.0f, dlg.top + 40.0f),
+                          brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            const std::wstring dBody = L"「" + op.fileName + L"」已存在于目标文件夹中，请选择处理方式：";
+            brush_->SetColor(muted);
+            rt->DrawTextW(dBody.c_str(), static_cast<UINT32>(dBody.size()), fontEmpty_.Get(),
+                          D2D1::RectF(dlg.left + 18.0f, dlg.top + 42.0f, dlg.right - 18.0f, dlg.top + 92.0f),
+                          brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            const D2D1_RECT_F bReplace = D2D1::RectF(dlg.left + 18.0f, dlg.bottom - 44.0f, dlg.left + 126.0f, dlg.bottom - 14.0f);
+            const D2D1_RECT_F bRename  = D2D1::RectF(dlg.left + 136.0f, dlg.bottom - 44.0f, dlg.left + 236.0f, dlg.bottom - 14.0f);
+            const D2D1_RECT_F bCancel  = D2D1::RectF(dlg.left + 246.0f, dlg.bottom - 44.0f, dlg.right - 18.0f, dlg.bottom - 14.0f);
+
+            brush_->SetColor(hoverId_ == "conflict_replace" ? Rgba(0, 108, 232) : AccentBlue());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(bReplace, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+            rt->DrawTextW(L"替换原文件", 5, fontBadge_.Get(), bReplace, brush_.Get());
+
+            brush_->SetColor(hoverId_ == "conflict_rename" ? AccentBlue(0.18f) : (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.07f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(bRename, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(fg);
+            rt->DrawTextW(L"保留两者", 4, fontBadge_.Get(), bRename, brush_.Get());
+
+            brush_->SetColor(hoverId_ == "conflict_cancel" ? (isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.12f)) : (isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.04f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(bCancel, 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(muted);
+            rt->DrawTextW(L"取消", 2, fontBadge_.Get(), bCancel, brush_.Get());
+
+            hits_.push_back({"conflict_replace", bReplace, -1});
+            hits_.push_back({"conflict_rename", bRename, -1});
+            hits_.push_back({"conflict_cancel", bCancel, -1});
+        }
 
         rt->PopLayer();
     }

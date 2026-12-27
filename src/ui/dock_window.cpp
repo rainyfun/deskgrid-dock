@@ -2467,6 +2467,17 @@ void DockWindow::SetDropZoneHover(DockDropZone zone, int insertIdx) {
     const bool f = (zone == DockDropZone::FolderHub);
     const bool a = (zone == DockDropZone::AppZone);
     const int effIdx = a ? insertIdx : -1;
+    if (zone != DockDropZone::None) {
+        autoHideRevealed_ = true;
+        autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, GetTickCount64() + 1200ULL);
+    }
+    if (f) {
+        if (surface_.Handle() && (!folderStackPopup_ || !folderStackPopup_->IsVisible()) && !folderHubDragHover_) {
+            SetTimer(surface_.Handle(), kTimerSpringFolder, 350, nullptr);
+        }
+    } else if (surface_.Handle() && folderHubDragHover_) {
+        KillTimer(surface_.Handle(), kTimerSpringFolder);
+    }
     if (trashDragHover_ != t || organizerDragHover_ != o || folderHubDragHover_ != f || dockZoneDragHover_ != a || externalDragInsertIdx_ != effIdx) {
         trashDragHover_ = t;
         organizerDragHover_ = o;
@@ -2485,6 +2496,61 @@ void DockWindow::SetTrashDragHover(bool hovering) {
 
 bool DockWindow::IsInSelfOleDrag() const {
     return inSelfOleDrag_ || (folderStackPopup_ && folderStackPopup_->IsInSelfOleDrag());
+}
+
+void DockWindow::OpenFolderHubPopup(bool toggleIfVisible) {
+    if (folderHubIndex_ < 0 || folderHubIndex_ >= static_cast<int>(slots_.size())) return;
+    if (!folderStackPopup_) {
+        folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
+    }
+    if (!toggleIfVisible && folderStackPopup_->IsVisible()) {
+        return;
+    }
+    const RECT shelf = ComputeDockShelfScreenRect();
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    const auto divs = DividerIndices();
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& st : slots_) curSizes.push_back(st.currentSize);
+    const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+    POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(folderHubIndex_)] * scale)), 0};
+    ClientToScreen(surface_.Handle(), &anchor);
+    anchor.y = shelf.top;
+
+    FolderStackCallbacks fCbs;
+    fCbs.getPinnedItems = [this]() {
+        std::vector<HubPinnedItem> out;
+        for (const auto& it : config_.items) {
+            if (it.id == "explorer") continue;
+            const std::wstring wp = AppLauncher::Utf8ToWide(it.path);
+            const std::wstring dir = ResolveFolderTargetPath(wp);
+            if (it.type == "folder" || it.type == "file" || !dir.empty()) {
+                out.push_back({it.id, AppLauncher::Utf8ToWide(it.name), wp, dir, !dir.empty() || it.type == "folder"});
+            }
+        }
+        return out;
+    };
+    fCbs.onRemovePinnedItem = [this](const std::string& pinnedId) {
+        config_.items.erase(
+            std::remove_if(config_.items.begin(), config_.items.end(),
+                           [&](const DockItem& it) { return it.id == pinnedId; }),
+            config_.items.end());
+        SaveNativeConfig();
+    };
+    fCbs.onEntriesChanged = [this]() {
+        if (organizerPopup_ && organizerPopup_->IsVisible()) organizerPopup_->RefreshEntries(true);
+        RenderFrame(true);
+    };
+    fCbs.getStorageDir = [this]() {
+        return DesktopOrganizer::ResolveStorageDir(config_.settings.organizeStorageDir).wstring();
+    };
+    fCbs.onDropFiles = [this](const std::vector<std::wstring>& paths) {
+        HandleDroppedFilesOnFolderHub(paths);
+    };
+
+    folderStackPopup_->ToggleOrShowHub(hInstance_, anchor, isDark_, std::move(fCbs));
+    RenderFrame(true);
 }
 
 void DockWindow::HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths) {
@@ -3210,7 +3276,8 @@ void DockWindow::OnForegroundCheckTick() {
 
         POINT curPt{};
         GetCursorPos(&curPt);
-        const int edgeBandPx = static_cast<int>(std::ceil(6.0f * scale));
+        const bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const int edgeBandPx = static_cast<int>(std::ceil((lbtnDown ? 24.0f : 6.0f) * scale));
         const bool inBottomEdge =
             (curPt.x >= mi.rcMonitor.left && curPt.x <= mi.rcMonitor.right &&
              curPt.y >= mi.rcMonitor.bottom - edgeBandPx);
@@ -3224,17 +3291,20 @@ void DockWindow::OnForegroundCheckTick() {
              curPt.y >= shelfRc.top - padTop && curPt.y <= mi.rcMonitor.bottom);
         const bool onDockArea =
             !hiddenByFullscreen_ && (IsCursorInActiveDockRect(dx, dy) || inShelfCorridor);
+        const bool dragHoverAny =
+            trashDragHover_ || organizerDragHover_ || folderHubDragHover_ || dockZoneDragHover_;
+        const bool hubVisible =
+            (folderStackPopup_ && folderStackPopup_->IsVisible());
         const bool busyUi =
             (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt)) ||
             (organizerPopup_ && organizerPopup_->IsVisible()) ||
-            (folderStackPopup_ && folderStackPopup_->IsVisible()) ||
-            trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || folderHubDragHover_ || dockZoneDragHover_;
+            hubVisible || trayMenuOpen_ || dragHoverAny;
 
         const bool adjustingSettings = (isAdjustingSettings_ && isAdjustingSettings_());
 
-        if (inBottomEdge || adjustingSettings) {
+        if (inBottomEdge || adjustingSettings || dragHoverAny || (lbtnDown && inShelfCorridor) || hubVisible) {
             autoHideRevealed_ = true;
-            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + (adjustingSettings ? 1500ULL : 700ULL));
+            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + (adjustingSettings ? 1500ULL : 1200ULL));
         } else if (autoHideRevealed_ && (onDockArea || busyUi)) {
             autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 450);
         } else if (autoHideRevealed_ && now >= autoHideHoldUntil_) {
@@ -4018,54 +4088,7 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     }
 
     if (slot.isFolderHub) {
-        if (!folderStackPopup_) {
-            folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
-        }
-        const RECT shelf = ComputeDockShelfScreenRect();
-        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
-        const double winDipW = static_cast<double>(surface_.Width()) / scale;
-        const auto divs = DividerIndices();
-        std::vector<double> curSizes;
-        curSizes.reserve(slots_.size());
-        for (const auto& st : slots_) curSizes.push_back(st.currentSize);
-        const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
-        POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(idx)] * scale)), 0};
-        ClientToScreen(surface_.Handle(), &anchor);
-        anchor.y = shelf.top;
-
-        FolderStackCallbacks fCbs;
-        fCbs.getPinnedItems = [this]() {
-            std::vector<HubPinnedItem> out;
-            for (const auto& it : config_.items) {
-                if (it.id == "explorer") continue;
-                const std::wstring wp = AppLauncher::Utf8ToWide(it.path);
-                const std::wstring dir = ResolveFolderTargetPath(wp);
-                if (it.type == "folder" || it.type == "file" || !dir.empty()) {
-                    out.push_back({it.id, AppLauncher::Utf8ToWide(it.name), wp, dir, !dir.empty() || it.type == "folder"});
-                }
-            }
-            return out;
-        };
-        fCbs.onRemovePinnedItem = [this](const std::string& pinnedId) {
-            config_.items.erase(
-                std::remove_if(config_.items.begin(), config_.items.end(),
-                               [&](const DockItem& it) { return it.id == pinnedId; }),
-                config_.items.end());
-            SaveNativeConfig();
-        };
-        fCbs.onEntriesChanged = [this]() {
-            if (organizerPopup_ && organizerPopup_->IsVisible()) organizerPopup_->RefreshEntries(true);
-            RenderFrame(true);
-        };
-        fCbs.getStorageDir = [this]() {
-            return DesktopOrganizer::ResolveStorageDir(config_.settings.organizeStorageDir).wstring();
-        };
-        fCbs.onDropFiles = [this](const std::vector<std::wstring>& paths) {
-            HandleDroppedFilesOnFolderHub(paths);
-        };
-
-        folderStackPopup_->ToggleOrShowHub(hInstance_, anchor, isDark_, std::move(fCbs));
-        RenderFrame(true);
+        OpenFolderHubPopup(/*toggleIfVisible=*/true);
         return;
     }
 
@@ -4427,6 +4450,11 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                         KillTimer(hwnd, kTimerSwitcher);
                     }
                 }
+            } else if (wParam == kTimerSpringFolder) {
+                KillTimer(hwnd, kTimerSpringFolder);
+                if (folderHubDragHover_ && (!folderStackPopup_ || !folderStackPopup_->IsVisible())) {
+                    OpenFolderHubPopup(/*toggleIfVisible=*/false);
+                }
             }
             return 0;
         case WM_DPICHANGED:
@@ -4470,6 +4498,7 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             KillTimer(hwnd, kTimerPoll);
             KillTimer(hwnd, kTimerFgCheck);
             KillTimer(hwnd, kTimerSwitcher);
+            KillTimer(hwnd, kTimerSpringFolder);
             if (dropTarget_) {
                 RevokeDragDrop(hwnd);
                 static_cast<DockDropTarget*>(dropTarget_)->Detach();
