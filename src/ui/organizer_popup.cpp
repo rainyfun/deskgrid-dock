@@ -694,7 +694,12 @@ void OrganizerPopup::ToggleAt(
 
 void OrganizerPopup::RefreshEntries(bool repaint) {
     if (!previewMode_) {
-        allEntries_ = DesktopOrganizer::Instance().Entries();
+        allEntries_.clear();
+        for (const auto& e : DesktopOrganizer::Instance().Entries()) {
+            if (e.category == OrganizeCategory::App) {
+                allEntries_.push_back(e);
+            }
+        }
         customGroups_ = DesktopOrganizer::Instance().CustomGroups();
         if (!activeCustomGroup_.empty() &&
             std::find(customGroups_.begin(), customGroups_.end(), activeCustomGroup_) == customGroups_.end()) {

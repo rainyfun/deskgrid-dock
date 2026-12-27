@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
+#include <unordered_set>
+
+#include "sys/desktop_organizer.h"
+#include "sys/icon_loader.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -18,9 +22,9 @@ inline D2D1_COLOR_F Rgba(int r, int g, int b, float a = 1.0f) {
     return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
 }
 
-inline D2D1_COLOR_F Accent(float a = 1.0f) {
-    // User-locked accent: #6366F1
-    return Rgba(99, 102, 241, a);
+inline D2D1_COLOR_F AccentBlue(float a = 1.0f) {
+    // Classic normal macOS system blue (#007AFF)
+    return Rgba(0, 122, 255, a);
 }
 
 inline bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
@@ -30,6 +34,25 @@ inline bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
 std::wstring ToLowerW(std::wstring s) {
     for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
     return s;
+}
+
+std::wstring ResolveDirFromPath(const std::wstring& rawPath) {
+    if (rawPath.empty()) return {};
+    const std::wstring p = IconLoader::ResolveExistingOrFallbackPath(rawPath);
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return p;
+    }
+    if (p.size() >= 4 && _wcsicmp(p.c_str() + p.size() - 4, L".lnk") == 0) {
+        const std::wstring target = IconLoader::ResolveShortcutTarget(p);
+        if (!target.empty()) {
+            const DWORD tAttrs = GetFileAttributesW(target.c_str());
+            if (tAttrs != INVALID_FILE_ATTRIBUTES && (tAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return target;
+            }
+        }
+    }
+    return {};
 }
 
 void FillGradRect(
@@ -50,6 +73,15 @@ void FillGradRect(
         if (radius > 0.0f) rt->FillRoundedRectangle(D2D1::RoundedRect(rc, radius, radius), gb.Get());
         else rt->FillRectangle(rc, gb.Get());
     }
+}
+
+std::wstring StripShortcutSuffix(std::wstring s) {
+    const wchar_t* suf = L" - 快捷方式";
+    const size_t n = wcslen(suf);
+    if (s.size() > n && s.compare(s.size() - n, n, suf) == 0) {
+        s.resize(s.size() - n);
+    }
+    return s;
 }
 
 } // namespace
@@ -130,7 +162,79 @@ std::wstring FolderStackPopup::FormatFileTimeShort(const FILETIME& ft) {
 void FolderStackPopup::LoadCurrentDirectory() {
     entries_.clear();
     scrollY_ = 0.0f;
+    hubFolderCount_ = 0;
+    hubFileCount_ = 0;
     if (navStack_.empty()) return;
+
+    if (navStack_.back().isHubRoot) {
+        std::unordered_set<std::wstring> seen;
+        auto fillMeta = [](StackEntry& e, const std::wstring& pathForStat) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(pathForStat.c_str(), GetFileExInfoStandard, &fad)) {
+                ULARGE_INTEGER uli{};
+                uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                e.mtimeFiletime = uli.QuadPart;
+                e.timeLabel = FormatFileTimeShort(fad.ftLastWriteTime);
+                if (!e.isDir) {
+                    const uint64_t bytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                    e.sizeLabel = FormatFileSize(bytes);
+                }
+            }
+            if (e.isDir) e.sizeLabel = L"文件夹";
+            else if (e.sizeLabel.empty()) e.sizeLabel = L"文件";
+        };
+
+        // 1. All archived folders & documents from DesktopOrganizer
+        for (const auto& org : DesktopOrganizer::Instance().Entries()) {
+            if (org.category != OrganizeCategory::Folder && org.category != OrganizeCategory::Document) {
+                continue;
+            }
+            const std::wstring effectivePath = IconLoader::ResolveExistingOrFallbackPath(org.archivedPath);
+            const std::wstring resolvedDir = ResolveDirFromPath(effectivePath);
+            const bool isDir = (org.category == OrganizeCategory::Folder) || !resolvedDir.empty();
+            const std::wstring key = ToLowerW(!resolvedDir.empty() ? resolvedDir : effectivePath);
+            if (!seen.insert(key).second) continue;
+
+            StackEntry e;
+            e.name = StripShortcutSuffix(org.displayName);
+            e.fullPath = effectivePath;
+            e.openDirPath = resolvedDir;
+            e.isDir = isDir;
+            e.kind = ClassifyPath(isDir ? e.name : effectivePath, isDir);
+            e.organizerEntryId = org.id;
+            fillMeta(e, !resolvedDir.empty() ? resolvedDir : effectivePath);
+            if (e.isDir) ++hubFolderCount_;
+            else ++hubFileCount_;
+            entries_.push_back(std::move(e));
+        }
+
+        // 2. All manually pinned folders/files from Dock config
+        if (callbacks_.getPinnedItems) {
+            for (const auto& pin : callbacks_.getPinnedItems()) {
+                const std::wstring effectivePath = IconLoader::ResolveExistingOrFallbackPath(pin.path);
+                const std::wstring resolvedDir = !pin.resolvedDir.empty() ? pin.resolvedDir : ResolveDirFromPath(effectivePath);
+                const bool isDir = pin.isDir || !resolvedDir.empty();
+                const std::wstring key = ToLowerW(!resolvedDir.empty() ? resolvedDir : effectivePath);
+                if (!seen.insert(key).second) continue;
+
+                StackEntry e;
+                e.name = StripShortcutSuffix(pin.name);
+                e.fullPath = effectivePath;
+                e.openDirPath = resolvedDir;
+                e.isDir = isDir;
+                e.kind = ClassifyPath(isDir ? e.name : effectivePath, isDir);
+                e.pinnedItemId = pin.id;
+                fillMeta(e, !resolvedDir.empty() ? resolvedDir : effectivePath);
+                if (e.isDir) ++hubFolderCount_;
+                else ++hubFileCount_;
+                entries_.push_back(std::move(e));
+            }
+        }
+
+        SortEntries();
+        return;
+    }
 
     std::wstring dir = navStack_.back().path;
     while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
@@ -155,6 +259,7 @@ void FolderStackPopup::LoadCurrentDirectory() {
         StackEntry e;
         e.name = name;
         e.fullPath = (dir.back() == L'\\') ? (dir + name) : (dir + L"\\" + name);
+        e.openDirPath = isDir ? e.fullPath : L"";
         e.isDir = isDir;
         e.kind = ClassifyPath(name, isDir);
         ULARGE_INTEGER uli{};
@@ -189,14 +294,14 @@ void FolderStackPopup::SortEntries() {
 void FolderStackPopup::ComputeWindowBounds(float* outContentH) {
     float contentH = 0.0f;
     if (entries_.empty()) {
-        contentH = 112.0f;
+        contentH = 124.0f;
     } else if (listView_) {
         contentH = static_cast<float>(entries_.size()) * 36.0f + 16.0f;
     } else {
         const int rows = (static_cast<int>(entries_.size()) + kColumns - 1) / kColumns;
         contentH = static_cast<float>(rows) * 86.0f + 18.0f;
     }
-    const float bodyH = std::clamp(contentH, 108.0f, kMaxBodyH);
+    const float bodyH = std::clamp(contentH, 118.0f, kMaxBodyH);
     maxScrollY_ = (std::max)(0.0f, contentH - bodyH);
     scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
     if (outContentH) *outContentH = bodyH;
@@ -230,13 +335,12 @@ void FolderStackPopup::PositionWindow(POINT anchorPx, float scale) {
     surface_.SetBounds(x, y, pxW, pxH);
 }
 
-void FolderStackPopup::ToggleOrShow(
+void FolderStackPopup::ToggleOrShowHub(
     HINSTANCE hInstance,
-    const std::wstring& folderPath,
-    const std::wstring& title,
     POINT anchorBottomCenterPx,
-    bool isDark) {
-    if (visible_ && _wcsicmp(rootPath_.c_str(), folderPath.c_str()) == 0) {
+    bool isDark,
+    FolderStackCallbacks callbacks) {
+    if (visible_) {
         Hide();
         return;
     }
@@ -244,10 +348,10 @@ void FolderStackPopup::ToggleOrShow(
     hInstance_ = hInstance;
     isDark_ = isDark;
     previewMode_ = false;
-    rootPath_ = folderPath;
+    callbacks_ = std::move(callbacks);
     lastAnchorPx_ = anchorBottomCenterPx;
     navStack_.clear();
-    navStack_.push_back({folderPath, title});
+    navStack_.push_back({L"", L"文件夹", true});
     LoadCurrentDirectory();
 
     HMONITOR mon = MonitorFromPoint(anchorBottomCenterPx, MONITOR_DEFAULTTOPRIMARY);
@@ -258,7 +362,7 @@ void FolderStackPopup::ToggleOrShow(
         if (FAILED(surface_.Create(
                 ctx_, hInstance_,
                 L"DeskGridNativeV2_FolderStack",
-                L"DeskGrid 文件夹栈",
+                L"DeskGrid 文件夹",
                 anchorBottomCenterPx.x, anchorBottomCenterPx.y, 480, 340,
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 &FolderStackPopup::WndProc,
@@ -277,6 +381,14 @@ void FolderStackPopup::ToggleOrShow(
     SetForegroundWindow(surface_.Handle());
     SetFocus(surface_.Handle());
     visible_ = true;
+}
+
+void FolderStackPopup::RefreshIfVisible() {
+    if (!created_ || !visible_ || previewMode_) return;
+    LoadCurrentDirectory();
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    PositionWindow(lastAnchorPx_, scale);
+    Render(true);
 }
 
 void FolderStackPopup::Hide() {
@@ -308,17 +420,18 @@ bool FolderStackPopup::RenderPreview(HINSTANCE hInstance, bool isDark, const std
     previewMode_ = true;
     listView_ = false;
     sortMode_ = SortMode::Modified;
-    rootPath_ = L"C:\\Users\\admin\\Downloads";
-    navStack_ = {{rootPath_, L"下载"}};
+    hubFolderCount_ = 2;
+    hubFileCount_ = 6;
+    navStack_ = {{L"", L"文件夹", true}};
     entries_ = {
-        {L"设计素材包", L"", L"文件夹", L"今天 00:45", FileKind::Folder, true, 10},
-        {L"Q4 复盘报告终版.pdf", L"", L"2.4 MB", L"今天 00:20", FileKind::Pdf, false, 9},
-        {L"DeskGrid-Setup.zip", L"", L"8.6 MB", L"昨天", FileKind::Archive, false, 8},
-        {L"财务预算表_2027.xlsx", L"", L"412 KB", L"昨天", FileKind::Sheet, false, 7},
-        {L"接口设计规范.docx", L"", L"186 KB", L"昨天", FileKind::Doc, false, 6},
-        {L"会议白板截图.png", L"", L"1.3 MB", L"12-24", FileKind::Image, false, 5},
-        {L"开发日志汇总.md", L"", L"28 KB", L"12-23", FileKind::Code, false, 4},
-        {L"产品演示文稿.pptx", L"", L"6.1 MB", L"12-22", FileKind::Slide, false, 3},
+        {L"Development", L"", L"", L"文件夹", L"今天 00:45", FileKind::Folder, true, 10, "", ""},
+        {L"设计素材包", L"", L"", L"文件夹", L"今天 00:30", FileKind::Folder, true, 9, "", ""},
+        {L"Q4 复盘报告终版.pdf", L"", L"", L"2.4 MB", L"今天 00:20", FileKind::Pdf, false, 8, "", ""},
+        {L"DeskGrid-Setup.zip", L"", L"", L"8.6 MB", L"昨天", FileKind::Archive, false, 7, "", ""},
+        {L"财务预算表_2027.xlsx", L"", L"", L"412 KB", L"昨天", FileKind::Sheet, false, 6, "", ""},
+        {L"接口设计规范.docx", L"", L"", L"186 KB", L"昨天", FileKind::Doc, false, 5, "", ""},
+        {L"会议白板截图.png", L"", L"", L"1.3 MB", L"12-24", FileKind::Image, false, 4, "", ""},
+        {L"开发日志汇总.md", L"", L"", L"28 KB", L"12-23", FileKind::Code, false, 3, "", ""},
     };
 
     float bodyH = 180.0f;
@@ -380,7 +493,7 @@ void FolderStackPopup::EnsureResources() {
     mk(fontListMeta_, L"Segoe UI", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false, false);
     mk(fontFooterPath_, L"Segoe UI", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
     mk(fontFooterBtn_, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, false, false);
-    mk(fontEmpty_, L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false, false);
+    mk(fontEmpty_, L"Segoe UI", 11.8f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true, false);
     mk(fontIconTag_, L"Segoe UI", 9.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false, false);
 }
 
@@ -397,11 +510,71 @@ void FolderStackPopup::ReleaseResources() {
     fontIconTag_.Reset();
 }
 
+void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
+    if (idx >= entries_.size() || !surface_.Handle()) return;
+    const StackEntry item = entries_[idx];
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    constexpr UINT kCmdOpen = 1;
+    constexpr UINT kCmdLocate = 2;
+    constexpr UINT kCmdRestore = 3;
+    constexpr UINT kCmdRemove = 4;
+
+    AppendMenuW(menu, MF_STRING, kCmdOpen, item.isDir ? L"浏览文件夹" : L"打开文件");
+    AppendMenuW(menu, MF_STRING, kCmdLocate, L"在资源管理器中定位");
+    if (!item.organizerEntryId.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdRestore, L"还原到桌面");
+    } else if (!item.pinnedItemId.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdRemove, L"从文件夹中移出");
+    }
+
+    menuOpen_ = true;
+    SetForegroundWindow(surface_.Handle());
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, surface_.Handle(), nullptr);
+    PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    menuOpen_ = false;
+
+    if (cmd == kCmdOpen) {
+        if (item.isDir && !item.openDirPath.empty()) {
+            navStack_.push_back({item.openDirPath, item.name, false});
+            LoadCurrentDirectory();
+            PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+            Render(true);
+        } else if (!item.fullPath.empty()) {
+            Hide();
+            ShellExecuteW(nullptr, L"open", item.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (cmd == kCmdLocate) {
+        const std::wstring target = !item.openDirPath.empty() ? item.openDirPath : item.fullPath;
+        Hide();
+        if (!target.empty()) {
+            const std::wstring arg = L"/select,\"" + target + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+    } else if (cmd == kCmdRestore && !item.organizerEntryId.empty()) {
+        DesktopOrganizer::Instance().RestoreEntryById(item.organizerEntryId);
+        if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
+        LoadCurrentDirectory();
+        PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+        Render(true);
+    } else if (cmd == kCmdRemove && !item.pinnedItemId.empty()) {
+        if (callbacks_.onRemovePinnedItem) callbacks_.onRemovePinnedItem(item.pinnedItemId);
+        LoadCurrentDirectory();
+        PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+        Render(true);
+    }
+}
+
 LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_) {
+            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ && !menuOpen_) {
                 Hide();
                 return 0;
             }
@@ -491,19 +664,25 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     return 0;
                 }
                 if (it->id == "open_dir" && !navStack_.empty()) {
-                    const std::wstring dir = navStack_.back().path;
+                    const std::wstring dir = navStack_.back().isHubRoot
+                        ? (callbacks_.getStorageDir ? callbacks_.getStorageDir() : L"")
+                        : navStack_.back().path;
                     Hide();
-                    ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    if (!dir.empty()) {
+                        std::error_code ec;
+                        std::filesystem::create_directories(dir, ec);
+                        ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
                     return 0;
                 }
                 if (it->id == "item" && it->index >= 0 && static_cast<size_t>(it->index) < entries_.size()) {
                     const StackEntry e = entries_[static_cast<size_t>(it->index)];
-                    if (e.isDir && !previewMode_) {
-                        navStack_.push_back({e.fullPath, e.name});
+                    if (e.isDir && !previewMode_ && !e.openDirPath.empty()) {
+                        navStack_.push_back({e.openDirPath, e.name, false});
                         LoadCurrentDirectory();
                         PositionWindow(lastAnchorPx_, scale);
                         Render(true);
-                    } else if (!previewMode_) {
+                    } else if (!previewMode_ && !e.fullPath.empty()) {
                         Hide();
                         ShellExecuteW(nullptr, L"open", e.fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     }
@@ -518,12 +697,9 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
                 if (it->id == "item" && PtInRectF(it->rect, dx, dy) &&
                     it->index >= 0 && static_cast<size_t>(it->index) < entries_.size()) {
-                    const std::wstring p = entries_[static_cast<size_t>(it->index)].fullPath;
-                    Hide();
-                    if (!p.empty()) {
-                        const std::wstring arg = L"/select,\"" + p + L"\"";
-                        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
-                    }
+                    POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+                    ClientToScreen(hwnd, &sp);
+                    ShowItemContextMenu(static_cast<size_t>(it->index), sp);
                     return 0;
                 }
             }
@@ -542,18 +718,18 @@ void FolderStackPopup::DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT
     const float cy = (rc.top + rc.bottom) * 0.5f;
 
     if (kind == FileKind::Folder) {
-        // Custom macOS Sequoia indigo-blue layered folder (NOT native yellow Windows icon)
+        // Classic normal macOS soft sky-to-azure blue folder (no purple/electric tint!)
         const D2D1_RECT_F tab = D2D1::RectF(rc.left + w * 0.06f, rc.top + h * 0.16f, rc.left + w * 0.44f, rc.top + h * 0.36f);
-        brush_->SetColor(Rgba(79, 70, 229, 0.96f));
+        brush_->SetColor(Rgba(24, 132, 224, 0.98f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(tab, h * 0.08f, h * 0.08f), brush_.Get());
 
         const D2D1_RECT_F back = D2D1::RectF(rc.left + w * 0.06f, rc.top + h * 0.24f, rc.right - w * 0.06f, rc.bottom - h * 0.10f);
-        FillGradRect(rt, back, h * 0.13f, Rgba(129, 140, 248), Rgba(79, 70, 229));
+        FillGradRect(rt, back, h * 0.13f, Rgba(74, 178, 250), Rgba(24, 132, 224));
 
         const D2D1_RECT_F front = D2D1::RectF(rc.left + w * 0.06f, rc.top + h * 0.34f, rc.right - w * 0.06f, rc.bottom - h * 0.10f);
-        FillGradRect(rt, front, h * 0.12f, Rgba(165, 180, 252, 0.96f), Rgba(99, 102, 241, 0.98f));
+        FillGradRect(rt, front, h * 0.12f, Rgba(124, 206, 255, 0.98f), Rgba(46, 152, 240, 0.99f));
 
-        brush_->SetColor(Rgba(255, 255, 255, 0.45f));
+        brush_->SetColor(Rgba(255, 255, 255, 0.52f));
         rt->DrawLine(D2D1::Point2F(front.left + w * 0.10f, front.top + 1.0f),
                      D2D1::Point2F(front.right - w * 0.10f, front.top + 1.0f), brush_.Get(), 1.0f);
         return;
@@ -635,12 +811,12 @@ void FolderStackPopup::Render(bool updateWindow) {
     const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
     const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.90f) : Rgba(100, 116, 139, 0.92f);
     const D2D1_COLOR_F sep = isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.07f);
+    const bool isHub = !navStack_.empty() && navStack_.back().isHubRoot;
 
     ComPtr<ID2D1RoundedRectangleGeometry> geo;
     if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(card, kRadius, kRadius), &geo))) {
         rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get()), nullptr);
 
-        // User-locked frosted body opacity: 0.85
         brush_->SetColor(isDark_ ? Rgba(26, 31, 44, kBgOpacity) : Rgba(250, 252, 255, kBgOpacity));
         rt->FillRectangle(card, brush_.Get());
 
@@ -650,9 +826,9 @@ void FolderStackPopup::Render(bool updateWindow) {
         if (navStack_.size() > 1) {
             const D2D1_RECT_F backRc = D2D1::RectF(tx - 2.0f, hdr.top + 11.0f, tx + 22.0f, hdr.top + 35.0f);
             const bool hBack = (hoverId_ == "back");
-            brush_->SetColor(hBack ? Accent(0.18f) : (isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.06f)));
+            brush_->SetColor(hBack ? AccentBlue(0.18f) : (isDark_ ? Rgba(255, 255, 255, 0.09f) : Rgba(15, 23, 42, 0.06f)));
             rt->FillRoundedRectangle(D2D1::RoundedRect(backRc, 7.0f, 7.0f), brush_.Get());
-            brush_->SetColor(hBack ? Accent() : fg);
+            brush_->SetColor(hBack ? AccentBlue() : fg);
             const float bx = (backRc.left + backRc.right) * 0.5f, by = (backRc.top + backRc.bottom) * 0.5f;
             rt->DrawLine(D2D1::Point2F(bx + 2.5f, by - 4.5f), D2D1::Point2F(bx - 2.5f, by), brush_.Get(), 1.8f);
             rt->DrawLine(D2D1::Point2F(bx - 2.5f, by), D2D1::Point2F(bx + 2.5f, by + 4.5f), brush_.Get(), 1.8f);
@@ -676,11 +852,11 @@ void FolderStackPopup::Render(bool updateWindow) {
         // Sort toggle pill
         const D2D1_RECT_F sortRc = D2D1::RectF(hdr.right - 126.0f, hdr.top + 11.0f, hdr.right - 72.0f, hdr.top + 35.0f);
         const bool hSort = (hoverId_ == "sort");
-        brush_->SetColor(hSort ? Accent(0.14f) : (isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(255, 255, 255, 0.72f)));
+        brush_->SetColor(hSort ? AccentBlue(0.14f) : (isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(255, 255, 255, 0.72f)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(sortRc, 7.0f, 7.0f), brush_.Get());
-        brush_->SetColor(hSort ? Accent(0.45f) : sep);
+        brush_->SetColor(hSort ? AccentBlue(0.45f) : sep);
         rt->DrawRoundedRectangle(D2D1::RoundedRect(sortRc, 7.0f, 7.0f), brush_.Get(), 1.0f);
-        brush_->SetColor(hSort ? Accent() : fg);
+        brush_->SetColor(hSort ? AccentBlue() : fg);
         const wchar_t* sortLbl = (sortMode_ == SortMode::Modified) ? L"按时间" : L"按名称";
         rt->DrawTextW(sortLbl, static_cast<UINT32>(wcslen(sortLbl)), fontBadge_.Get(), sortRc, brush_.Get());
         hits_.push_back({"sort", sortRc, -1});
@@ -692,21 +868,16 @@ void FolderStackPopup::Render(bool updateWindow) {
 
         const D2D1_RECT_F gBtn = D2D1::RectF(segBg.left + 2.0f, segBg.top + 2.0f, segBg.left + 24.0f, segBg.bottom - 2.0f);
         const D2D1_RECT_F lBtn = D2D1::RectF(segBg.left + 26.0f, segBg.top + 2.0f, segBg.right - 2.0f, segBg.bottom - 2.0f);
-        if (!listView_) {
-            brush_->SetColor(Accent());
-            rt->FillRoundedRectangle(D2D1::RoundedRect(gBtn, 5.5f, 5.5f), brush_.Get());
-        } else {
-            brush_->SetColor(Accent());
-            rt->FillRoundedRectangle(D2D1::RoundedRect(lBtn, 5.5f, 5.5f), brush_.Get());
-        }
-        // Grid icon
+        brush_->SetColor(AccentBlue());
+        rt->FillRoundedRectangle(D2D1::RoundedRect(!listView_ ? gBtn : lBtn, 5.5f, 5.5f), brush_.Get());
+
         brush_->SetColor(!listView_ ? D2D1::ColorF(1, 1, 1, 1) : muted);
         const float gx = (gBtn.left + gBtn.right) * 0.5f, gy = (gBtn.top + gBtn.bottom) * 0.5f;
         rt->DrawRectangle(D2D1::RectF(gx - 4.5f, gy - 4.5f, gx - 1.0f, gy - 1.0f), brush_.Get(), 1.2f);
         rt->DrawRectangle(D2D1::RectF(gx + 1.0f, gy - 4.5f, gx + 4.5f, gy - 1.0f), brush_.Get(), 1.2f);
         rt->DrawRectangle(D2D1::RectF(gx - 4.5f, gy + 1.0f, gx - 1.0f, gy + 4.5f), brush_.Get(), 1.2f);
         rt->DrawRectangle(D2D1::RectF(gx + 1.0f, gy + 1.0f, gx + 4.5f, gy + 4.5f), brush_.Get(), 1.2f);
-        // List icon
+
         brush_->SetColor(listView_ ? D2D1::ColorF(1, 1, 1, 1) : muted);
         const float lx = (lBtn.left + lBtn.right) * 0.5f, ly = (lBtn.top + lBtn.bottom) * 0.5f;
         rt->DrawLine(D2D1::Point2F(lx - 4.5f, ly - 3.5f), D2D1::Point2F(lx + 4.5f, ly - 3.5f), brush_.Get(), 1.4f);
@@ -718,14 +889,17 @@ void FolderStackPopup::Render(bool updateWindow) {
         brush_->SetColor(sep);
         rt->DrawLine(D2D1::Point2F(card.left, hdr.bottom - 0.5f), D2D1::Point2F(card.right, hdr.bottom - 0.5f), brush_.Get(), 1.0f);
 
-        // Body (clipped for smooth wheel scrolling)
+        // Body
         const D2D1_RECT_F body = D2D1::RectF(card.left, hdr.bottom, card.right, hdr.bottom + bodyH);
         rt->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         if (entries_.empty()) {
             brush_->SetColor(muted);
-            const wchar_t* emptyTxt = L"此文件夹为空";
-            rt->DrawTextW(emptyTxt, static_cast<UINT32>(wcslen(emptyTxt)), fontEmpty_.Get(), body, brush_.Get());
+            const wchar_t* emptyTxt = isHub
+                ? L"暂无归集的文件夹或文档\n拖入文件夹/文件到 Dock，或点击收纳箱一键收纳后自动归集到这里"
+                : L"此文件夹为空";
+            rt->DrawTextW(emptyTxt, static_cast<UINT32>(wcslen(emptyTxt)), fontEmpty_.Get(),
+                          D2D1::RectF(body.left + 26.0f, body.top, body.right - 26.0f, body.bottom), brush_.Get());
         } else if (listView_) {
             for (size_t i = 0; i < entries_.size(); ++i) {
                 const float y0 = body.top + 8.0f + static_cast<float>(i) * 36.0f - scrollY_;
@@ -733,14 +907,16 @@ void FolderStackPopup::Render(bool updateWindow) {
                 if (row.bottom < body.top || row.top > body.bottom) continue;
                 const bool hov = (hoverId_ == "item" && hoverIndex_ == static_cast<int>(i));
                 if (hov) {
-                    brush_->SetColor(Accent(isDark_ ? 0.24f : 0.12f));
+                    brush_->SetColor(AccentBlue(isDark_ ? 0.24f : 0.12f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get());
                 }
                 DrawFileKindIcon(rt, D2D1::RectF(row.left + 6.0f, row.top + 5.0f, row.left + 30.0f, row.bottom - 5.0f), entries_[i].kind);
                 brush_->SetColor(fg);
                 rt->DrawTextW(entries_[i].name.c_str(), static_cast<UINT32>(entries_[i].name.size()), fontListName_.Get(),
                               D2D1::RectF(row.left + 38.0f, row.top, row.right - 118.0f, row.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                const std::wstring meta = entries_[i].sizeLabel + L" · " + entries_[i].timeLabel;
+                const std::wstring meta = entries_[i].timeLabel.empty()
+                    ? entries_[i].sizeLabel
+                    : (entries_[i].sizeLabel + L" · " + entries_[i].timeLabel);
                 brush_->SetColor(muted);
                 rt->DrawTextW(meta.c_str(), static_cast<UINT32>(meta.size()), fontListMeta_.Get(),
                               D2D1::RectF(row.right - 116.0f, row.top, row.right - 8.0f, row.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -760,7 +936,7 @@ void FolderStackPopup::Render(bool updateWindow) {
                 if (cell.bottom < body.top || cell.top > body.bottom) continue;
                 const bool hov = (hoverId_ == "item" && hoverIndex_ == static_cast<int>(i));
                 if (hov) {
-                    brush_->SetColor(Accent(isDark_ ? 0.24f : 0.12f));
+                    brush_->SetColor(AccentBlue(isDark_ ? 0.24f : 0.12f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(cell, 12.0f, 12.0f), brush_.Get());
                 }
                 const float icSz = 40.0f;
@@ -775,7 +951,7 @@ void FolderStackPopup::Render(bool updateWindow) {
         }
         rt->PopAxisAlignedClip();
 
-        // Subtle scrollbar indicator when scrollable
+        // Scrollbar
         if (maxScrollY_ > 0.5f) {
             const float trackTop = body.top + 6.0f;
             const float trackBot = body.bottom - 6.0f;
@@ -786,23 +962,30 @@ void FolderStackPopup::Render(bool updateWindow) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.right - 6.5f, thumbY, card.right - 3.0f, thumbY + thumbH), 2.0f, 2.0f), brush_.Get());
         }
 
-        // Footer (locked showFooterOpen: true)
+        // Footer
         const D2D1_RECT_F ftr = D2D1::RectF(card.left, body.bottom, card.right, card.bottom);
         brush_->SetColor(sep);
         rt->DrawLine(D2D1::Point2F(card.left, ftr.top + 0.5f), D2D1::Point2F(card.right, ftr.top + 0.5f), brush_.Get(), 1.0f);
-        const std::wstring curPath = navStack_.empty() ? rootPath_ : navStack_.back().path;
+
+        std::wstring footerLeft;
+        if (isHub) {
+            wchar_t fBuf[64]{};
+            swprintf_s(fBuf, L"汇总 %zu 个文件夹 · %zu 个文件", hubFolderCount_, hubFileCount_);
+            footerLeft = fBuf;
+        } else {
+            footerLeft = navStack_.back().path;
+        }
         brush_->SetColor(muted);
-        rt->DrawTextW(curPath.c_str(), static_cast<UINT32>(curPath.size()), fontFooterPath_.Get(),
+        rt->DrawTextW(footerLeft.c_str(), static_cast<UINT32>(footerLeft.size()), fontFooterPath_.Get(),
                       D2D1::RectF(ftr.left + 16.0f, ftr.top, ftr.right - 144.0f, ftr.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         const D2D1_RECT_F openBtn = D2D1::RectF(ftr.right - 138.0f, ftr.top + 6.0f, ftr.right - 14.0f, ftr.bottom - 6.0f);
-        const bool hOpen = (hoverId_ == "open_dir");
-        if (hOpen) {
-            brush_->SetColor(Accent(0.12f));
+        if (hoverId_ == "open_dir") {
+            brush_->SetColor(AccentBlue(0.12f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(openBtn, 7.0f, 7.0f), brush_.Get());
         }
-        brush_->SetColor(Accent());
-        const wchar_t* openLbl = L"在资源管理器中打开 ↗";
+        brush_->SetColor(AccentBlue());
+        const wchar_t* openLbl = isHub ? L"打开收纳目录 ↗" : L"在资源管理器中打开 ↗";
         rt->DrawTextW(openLbl, static_cast<UINT32>(wcslen(openLbl)), fontFooterBtn_.Get(),
                       D2D1::RectF(openBtn.left + 4.0f, openBtn.top, openBtn.right - 4.0f, openBtn.bottom), brush_.Get());
         hits_.push_back({"open_dir", openBtn, -1});

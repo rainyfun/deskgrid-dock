@@ -29,6 +29,7 @@ enum class DockDropZone {
     None,
     AppZone,
     Organizer,
+    FolderHub,
     Trash,
 };
 
@@ -94,6 +95,7 @@ public:
     void SetDropZoneHover(DockDropZone zone, int insertIdx = -1);
     void HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths);
     void HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths);
+    void HandleDroppedFilesOnFolderHub(const std::vector<std::wstring>& paths);
     void HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths, int insertIdx = -1);
     void ToggleOrganizerPopup();
     double LastBaseSize() const { return fittedBaseSize_; }
@@ -109,8 +111,9 @@ private:
         bool isSpotlight = false;
         bool isOrganizer = false;
         bool isSettings = false;
-        bool isFolderStack = false;
+        bool isFolderHub = false;
         bool isTrash = false;
+        int configItemIdx = -1;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         bool hasBitmap = false;
         double currentSize = magnify::BASE_SIZE;
@@ -172,15 +175,15 @@ private:
     std::unordered_map<std::string, RunningEntry> runningMap_;
 
     int appStartIndex_ = 3;    // first user app slot (after left tools)
-    int appEndIndex_ = 3;      // one past last user app slot (equals folderStartIndex_)
-    int folderStartIndex_ = 3; // first folder stack slot (separated from apps!)
-    int folderEndIndex_ = 3;   // one past last folder stack slot (equals Recycle Bin index)
+    int appEndIndex_ = 3;      // one past last user app slot (equals folderHubIndex_)
+    int folderHubIndex_ = 3;   // index of the single classic-blue Folder Hub icon
     std::vector<int> DividerIndices() const;
     bool IsLeftToolSlot(int slotIdx) const { return slotIdx >= 0 && slotIdx < appStartIndex_; }
     bool IsUserAppSlot(int slotIdx) const { return slotIdx >= appStartIndex_ && slotIdx < appEndIndex_; }
-    bool IsFolderSlot(int slotIdx) const { return slotIdx >= folderStartIndex_ && slotIdx < folderEndIndex_; }
     int UserAppIndex(int slotIdx) const { return slotIdx - appStartIndex_; }
-    static bool IsSystemSlot(const SlotState& s) { return s.isSpotlight || s.isOrganizer || s.isSettings || s.isTrash; }
+    static bool IsSystemSlot(const SlotState& s) {
+        return s.isSpotlight || s.isOrganizer || s.isSettings || s.isFolderHub || s.isTrash;
+    }
     double preferredIconSize_ = magnify::BASE_SIZE;
     double preferredMaxScale_ = magnify::MAX_SCALE;
     double maxSpanRatio_ = magnify::DOCK_MAX_SPAN_RATIO;
@@ -220,6 +223,7 @@ private:
     // Recycle Bin drag-hover glow & drop-in confirmation animation
     bool trashDragHover_ = false;
     bool organizerDragHover_ = false;
+    bool folderHubDragHover_ = false;
     bool dockZoneDragHover_ = false;
     int externalDragInsertIdx_ = -1;
     double trashHoverPhase_ = 0.0;

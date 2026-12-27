@@ -1184,6 +1184,8 @@ public:
                         dock_->HandleDroppedFilesOnTrash(paths);
                     } else if (zone == DockDropZone::Organizer) {
                         dock_->HandleDroppedFilesOnOrganizer(paths);
+                    } else if (zone == DockDropZone::FolderHub) {
+                        dock_->HandleDroppedFilesOnFolderHub(paths);
                     } else if (zone == DockDropZone::AppZone) {
                         dock_->HandleDroppedFilesOnDock(paths, insertIdx);
                     }
@@ -2064,11 +2066,12 @@ std::vector<int> DockWindow::DividerIndices() const {
     if (appStartIndex_ > 0 && appStartIndex_ < n) {
         divs.push_back(appStartIndex_);
     }
-    if (folderEndIndex_ > folderStartIndex_ && folderStartIndex_ > appStartIndex_ && folderStartIndex_ < n) {
-        divs.push_back(folderStartIndex_);
+    if (folderHubIndex_ > appStartIndex_ && folderHubIndex_ < n) {
+        divs.push_back(folderHubIndex_);
     }
-    if (folderEndIndex_ > appStartIndex_ && folderEndIndex_ < n) {
-        divs.push_back(folderEndIndex_);
+    const int trashIdx = folderHubIndex_ + 1;
+    if (trashIdx > folderHubIndex_ && trashIdx < n) {
+        divs.push_back(trashIdx);
     }
     return divs;
 }
@@ -2126,31 +2129,23 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         slots_.push_back(std::move(ts));
     }
 
-    // Partition config_.items stably into [Apps...] then [Folders...] so they stay neatly separated by a divider!
-    auto isFolderItem = [](const DockItem& it) -> bool {
+    // Zone 2 (Middle user-managed applications ONLY; folders & documents route into the single blue Folder Hub!)
+    auto isHubItem = [](const DockItem& it) -> bool {
         if (it.id == "explorer") return false;
-        if (it.type == "folder") return true;
+        if (it.type == "folder" || it.type == "file") return true;
         return !ResolveFolderTargetPath(AppLauncher::Utf8ToWide(it.path)).empty();
     };
-    std::stable_partition(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
-        return !isFolderItem(it);
-    });
-
-    // Zone 2 (Middle user-managed applications) + Zone 3 (Separated Folder Stacks)
     appStartIndex_ = static_cast<int>(slots_.size());
-    int appEnd = appStartIndex_;
-    for (const auto& it : config_.items) {
-        const bool isFolder = isFolderItem(it);
+    for (size_t ci = 0; ci < config_.items.size(); ++ci) {
+        const auto& it = config_.items[ci];
+        if (isHubItem(it)) continue;
         SlotState slot;
         slot.id = it.id;
         slot.displayName = AppLauncher::Utf8ToWide(it.name);
-        slot.isFolderStack = isFolder;
+        slot.configItemIdx = static_cast<int>(ci);
         slot.target.id = it.id;
         slot.target.launchPath = AppLauncher::Utf8ToWide(it.path);
-        if (isFolder) {
-            const std::wstring resolvedDir = ResolveFolderTargetPath(slot.target.launchPath);
-            slot.target.resolvedExePath = !resolvedDir.empty() ? resolvedDir : slot.target.launchPath;
-        } else if (it.id != "explorer") {
+        if (it.id != "explorer") {
             slot.target.launchPath = IconLoader::ResolveExistingOrFallbackPath(slot.target.launchPath);
             const std::wstring resolved = IconLoader::ResolveShortcutTarget(slot.target.launchPath);
             if (!resolved.empty()) {
@@ -2162,13 +2157,17 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         }
         items_.push_back(slot.target);
         slots_.push_back(std::move(slot));
-        if (!isFolder) {
-            ++appEnd;
-        }
     }
-    appEndIndex_ = appEnd;
-    folderStartIndex_ = appEnd;
-    folderEndIndex_ = static_cast<int>(slots_.size());
+    appEndIndex_ = static_cast<int>(slots_.size());
+
+    // Zone 3 (Single classic-blue Folder Hub gathering ALL folders & documents)
+    folderHubIndex_ = static_cast<int>(slots_.size());
+    SlotState hub;
+    hub.id = "__folder_hub__";
+    hub.displayName = L"文件夹";
+    hub.isFolderHub = true;
+    hub.target.id = "__folder_hub__";
+    slots_.push_back(std::move(hub));
 
     // Zone 4 (Right): 回收站
     SlotState trash;
@@ -2267,7 +2266,7 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
-        if (IsSystemSlot(slot) || slot.isFolderStack) continue; // custom vector-rendered macOS icons
+        if (IsSystemSlot(slot)) continue; // custom vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
         UploadBitmapForSlot(slot, px);
@@ -2446,6 +2445,7 @@ DockDropZone DockWindow::ClassifyDropZone(POINT screenPt, int* outInsertIdx) con
     if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
         if (slots_[static_cast<size_t>(idx)].isTrash) return DockDropZone::Trash;
         if (slots_[static_cast<size_t>(idx)].isOrganizer) return DockDropZone::Organizer;
+        if (slots_[static_cast<size_t>(idx)].isFolderHub) return DockDropZone::FolderHub;
         if (!slots_[static_cast<size_t>(idx)].isSettings && !slots_[static_cast<size_t>(idx)].isSpotlight) {
             if (outInsertIdx) *outInsertIdx = computeInsertIdx();
             return DockDropZone::AppZone;
@@ -2464,11 +2464,13 @@ DockDropZone DockWindow::ClassifyDropZone(POINT screenPt, int* outInsertIdx) con
 void DockWindow::SetDropZoneHover(DockDropZone zone, int insertIdx) {
     const bool t = (zone == DockDropZone::Trash);
     const bool o = (zone == DockDropZone::Organizer);
+    const bool f = (zone == DockDropZone::FolderHub);
     const bool a = (zone == DockDropZone::AppZone);
     const int effIdx = a ? insertIdx : -1;
-    if (trashDragHover_ != t || organizerDragHover_ != o || dockZoneDragHover_ != a || externalDragInsertIdx_ != effIdx) {
+    if (trashDragHover_ != t || organizerDragHover_ != o || folderHubDragHover_ != f || dockZoneDragHover_ != a || externalDragInsertIdx_ != effIdx) {
         trashDragHover_ = t;
         organizerDragHover_ = o;
+        folderHubDragHover_ = f;
         dockZoneDragHover_ = a;
         externalDragInsertIdx_ = effIdx;
         forceRedraw_ = true;
@@ -2483,20 +2485,26 @@ void DockWindow::SetTrashDragHover(bool hovering) {
 
 void DockWindow::HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
-    int archived = 0;
+    int archivedApps = 0;
+    int archivedHub = 0;
     for (const auto& p : paths) {
         OrganizedEntry entry;
         if (DesktopOrganizer::Instance().ArchiveSinglePath(
                 p, config_.settings.organizeStorageDir, /*pinToDock=*/false, entry)) {
-            ++archived;
+            if (entry.category == OrganizeCategory::App) ++archivedApps;
+            else ++archivedHub;
         }
     }
-    if (archived > 0) {
+    if (archivedApps > 0 || archivedHub > 0) {
         if (organizerPopup_ && organizerPopup_->IsVisible()) {
             organizerPopup_->RefreshEntries(true);
         }
+        if (folderStackPopup_ && folderStackPopup_->IsVisible()) {
+            folderStackPopup_->RefreshIfVisible();
+        }
         for (auto& s : slots_) {
-            if (s.isOrganizer) { s.bounceVel = -6.8; break; }
+            if (archivedApps > 0 && s.isOrganizer) s.bounceVel = -6.8;
+            if (archivedHub > 0 && s.isFolderHub) s.bounceVel = -6.8;
         }
         forceRedraw_ = true;
         animRunning_ = true;
@@ -2504,12 +2512,68 @@ void DockWindow::HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& 
     }
 }
 
+void DockWindow::HandleDroppedFilesOnFolderHub(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    bool configChanged = false;
+    bool orgChanged = false;
+    for (const auto& p : paths) {
+        if (DesktopOrganizer::IsPathOnDesktop(p)) {
+            OrganizedEntry entry;
+            if (DesktopOrganizer::Instance().ArchiveSinglePath(
+                    p, config_.settings.organizeStorageDir, /*pinToDock=*/false, entry)) {
+                orgChanged = true;
+                continue;
+            }
+        }
+        const std::wstring resolvedDir = ResolveFolderTargetPath(p);
+        const bool isDir = !resolvedDir.empty();
+        std::filesystem::path fp(p);
+        std::wstring displayName = isDir ? fp.filename().wstring() : fp.stem().wstring();
+        const bool alreadyPinned = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+            return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), p.c_str()) == 0;
+        });
+        if (!alreadyPinned) {
+            DockItem item;
+            item.id = (isDir ? "folder_" : "file_") + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
+            item.type = isDir ? "folder" : "file";
+            item.name = AppLauncher::WideToUtf8(displayName);
+            item.path = AppLauncher::WideToUtf8(p);
+            config_.items.push_back(std::move(item));
+            configChanged = true;
+        }
+    }
+    if (configChanged) {
+        SaveNativeConfig();
+    }
+    if (orgChanged && organizerPopup_ && organizerPopup_->IsVisible()) {
+        organizerPopup_->RefreshEntries(true);
+    }
+    if (folderStackPopup_ && folderStackPopup_->IsVisible()) {
+        folderStackPopup_->RefreshIfVisible();
+    }
+    for (auto& s : slots_) {
+        if (s.isFolderHub) { s.bounceVel = -6.8; break; }
+    }
+    forceRedraw_ = true;
+    animRunning_ = true;
+    RenderFrame(true);
+}
+
 void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths, int insertIdx) {
     if (paths.empty()) return;
+    std::vector<std::wstring> hubPaths;
     bool changed = false;
-    int pos = (insertIdx >= 0) ? std::clamp(insertIdx, 0, static_cast<int>(config_.items.size()))
-                               : static_cast<int>(config_.items.size());
+    int appCount = (std::max)(0, appEndIndex_ - appStartIndex_);
+    int insertAppPos = (insertIdx >= 0) ? std::clamp(insertIdx, 0, appCount) : appCount;
     for (const auto& p : paths) {
+        const std::wstring resolvedDir = ResolveFolderTargetPath(p);
+        const bool isDir = !resolvedDir.empty();
+        const auto cat = DesktopOrganizer::ClassifyPath(p);
+        // Route ALL folders and documents cleanly into the single blue Folder Hub!
+        if (isDir || cat != OrganizeCategory::App) {
+            hubPaths.push_back(p);
+            continue;
+        }
         std::wstring finalPath = p;
         std::wstring displayName;
         if (DesktopOrganizer::IsPathOnDesktop(p)) {
@@ -2522,11 +2586,9 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         } else if (DesktopOrganizer::Instance().FindByArchivedPath(p)) {
             DesktopOrganizer::Instance().SetPinnedStateForPath(p, true);
         }
-        const std::wstring resolvedDir = ResolveFolderTargetPath(finalPath);
-        const bool isDir = !resolvedDir.empty();
         if (displayName.empty()) {
             std::filesystem::path fp(finalPath);
-            displayName = isDir ? fp.filename().wstring() : fp.stem().wstring();
+            displayName = fp.stem().wstring();
         }
         const std::string utf8Path = AppLauncher::WideToUtf8(finalPath);
         const bool alreadyPinned = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
@@ -2534,15 +2596,25 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
         });
         if (!alreadyPinned) {
             DockItem item;
-            item.id = (isDir ? "folder_" : "custom_") + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
-            item.type = isDir ? "folder" : "app";
+            item.id = "custom_" + std::to_string(GetTickCount64() & 0xFFFFFF) + "_" + std::to_string(config_.items.size());
+            item.type = "app";
             item.name = AppLauncher::WideToUtf8(displayName);
             item.path = utf8Path;
-            pos = std::clamp(pos, 0, static_cast<int>(config_.items.size()));
-            config_.items.insert(config_.items.begin() + pos, std::move(item));
-            ++pos;
+            int rawPos = static_cast<int>(config_.items.size());
+            if (insertAppPos < appCount) {
+                const int slotIdx = appStartIndex_ + insertAppPos;
+                if (slotIdx >= appStartIndex_ && slotIdx < appEndIndex_ && slots_[static_cast<size_t>(slotIdx)].configItemIdx >= 0) {
+                    rawPos = slots_[static_cast<size_t>(slotIdx)].configItemIdx;
+                }
+            }
+            rawPos = std::clamp(rawPos, 0, static_cast<int>(config_.items.size()));
+            config_.items.insert(config_.items.begin() + rawPos, std::move(item));
+            ++insertAppPos;
             changed = true;
         }
+    }
+    if (!hubPaths.empty()) {
+        HandleDroppedFilesOnFolderHub(hubPaths);
     }
     if (changed) {
         SaveNativeConfig();
@@ -3152,7 +3224,7 @@ void DockWindow::OnForegroundCheckTick() {
             (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt)) ||
             (organizerPopup_ && organizerPopup_->IsVisible()) ||
             (folderStackPopup_ && folderStackPopup_->IsVisible()) ||
-            trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || dockZoneDragHover_;
+            trayMenuOpen_ || trashDragHover_ || organizerDragHover_ || folderHubDragHover_ || dockZoneDragHover_;
 
         const bool adjustingSettings = (isAdjustingSettings_ && isAdjustingSettings_());
 
@@ -3517,9 +3589,8 @@ void DockWindow::OnMouseMove(int px, int py) {
             }
         }
         const bool draggingLeft = IsLeftToolSlot(dragSlotIndex_);
-        const bool draggingFolder = IsFolderSlot(dragSlotIndex_);
-        const int zoneStart = draggingLeft ? 0 : (draggingFolder ? folderStartIndex_ : appStartIndex_);
-        const int zoneEnd = draggingLeft ? appStartIndex_ : (draggingFolder ? folderEndIndex_ : appEndIndex_);
+        const int zoneStart = draggingLeft ? 0 : appStartIndex_;
+        const int zoneEnd = draggingLeft ? appStartIndex_ : appEndIndex_;
         if (draggingSlot_ && (zoneEnd - zoneStart) > 1) {
             const double winDipW = static_cast<double>(surface_.Width()) / scale;
             const double centerX = winDipW * 0.5;
@@ -3566,7 +3637,26 @@ void DockWindow::OnMouseMove(int px, int py) {
                     }
                 } else {
                     moveElem(items_, UserAppIndex(from), UserAppIndex(to));
-                    moveElem(config_.items, UserAppIndex(from), UserAppIndex(to));
+                    // Rebuild config_.items preserving hub folder/file records!
+                    std::vector<DockItem> reordered;
+                    reordered.reserve(config_.items.size());
+                    for (int sIdx = appStartIndex_; sIdx < appEndIndex_; ++sIdx) {
+                        const int cIdx = slots_[static_cast<size_t>(sIdx)].configItemIdx;
+                        if (cIdx >= 0 && static_cast<size_t>(cIdx) < config_.items.size()) {
+                            reordered.push_back(config_.items[static_cast<size_t>(cIdx)]);
+                        }
+                    }
+                    for (const auto& ci : config_.items) {
+                        if (ci.type == "folder" || ci.type == "file" ||
+                            (ci.id != "explorer" && !ResolveFolderTargetPath(AppLauncher::Utf8ToWide(ci.path)).empty())) {
+                            reordered.push_back(ci);
+                        }
+                    }
+                    config_.items = std::move(reordered);
+                    int nextCi = 0;
+                    for (int sIdx = appStartIndex_; sIdx < appEndIndex_; ++sIdx) {
+                        slots_[static_cast<size_t>(sIdx)].configItemIdx = nextCi++;
+                    }
                 }
 
                 // Map each displaced neighbor back to its pre-move visual position.
@@ -3923,7 +4013,7 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
-    if (slot.isFolderStack) {
+    if (slot.isFolderHub) {
         if (!folderStackPopup_) {
             folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
         }
@@ -3938,8 +4028,36 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(idx)] * scale)), 0};
         ClientToScreen(surface_.Handle(), &anchor);
         anchor.y = shelf.top;
-        const std::wstring dirPath = !slot.target.resolvedExePath.empty() ? slot.target.resolvedExePath : slot.target.launchPath;
-        folderStackPopup_->ToggleOrShow(hInstance_, dirPath, slot.displayName, anchor, isDark_);
+
+        FolderStackCallbacks fCbs;
+        fCbs.getPinnedItems = [this]() {
+            std::vector<HubPinnedItem> out;
+            for (const auto& it : config_.items) {
+                if (it.id == "explorer") continue;
+                const std::wstring wp = AppLauncher::Utf8ToWide(it.path);
+                const std::wstring dir = ResolveFolderTargetPath(wp);
+                if (it.type == "folder" || it.type == "file" || !dir.empty()) {
+                    out.push_back({it.id, AppLauncher::Utf8ToWide(it.name), wp, dir, !dir.empty() || it.type == "folder"});
+                }
+            }
+            return out;
+        };
+        fCbs.onRemovePinnedItem = [this](const std::string& pinnedId) {
+            config_.items.erase(
+                std::remove_if(config_.items.begin(), config_.items.end(),
+                               [&](const DockItem& it) { return it.id == pinnedId; }),
+                config_.items.end());
+            SaveNativeConfig();
+        };
+        fCbs.onEntriesChanged = [this]() {
+            if (organizerPopup_ && organizerPopup_->IsVisible()) organizerPopup_->RefreshEntries(true);
+            RenderFrame(true);
+        };
+        fCbs.getStorageDir = [this]() {
+            return DesktopOrganizer::ResolveStorageDir(config_.settings.organizeStorageDir).wstring();
+        };
+
+        folderStackPopup_->ToggleOrShowHub(hInstance_, anchor, isDark_, std::move(fCbs));
         RenderFrame(true);
         return;
     }
@@ -4024,7 +4142,8 @@ void DockWindow::OnRightButtonUp(int px, int py) {
 
     if (slots_[static_cast<size_t>(idx)].isSpotlight ||
         slots_[static_cast<size_t>(idx)].isOrganizer ||
-        slots_[static_cast<size_t>(idx)].isSettings) {
+        slots_[static_cast<size_t>(idx)].isSettings ||
+        slots_[static_cast<size_t>(idx)].isFolderHub) {
         pressSlotIndex_ = -1;
         return;
     }
@@ -4047,8 +4166,7 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const std::wstring slotName = slots_[static_cast<size_t>(idx)].displayName;
     const DockItemTarget slotTarget = slots_[static_cast<size_t>(idx)].target;
     const bool isExplorer = (slotId == "explorer");
-    const bool isFolder = slots_[static_cast<size_t>(idx)].isFolderStack;
-    const bool canNewWindow = (!isExplorer && !isFolder && runningMap_.find(slotId) != runningMap_.end());
+    const bool canNewWindow = (!isExplorer && runningMap_.find(slotId) != runningMap_.end());
 
     POINT screenPt{px, py};
     ClientToScreen(surface_.Handle(), &screenPt);
@@ -4070,18 +4188,18 @@ void DockWindow::OnRightButtonUp(int px, int py) {
         if (ShowDockRenameModal(ctx_, hInstance_, isDark_, slotName, newName)) {
             while (!newName.empty() && newName.front() == L' ') newName.erase(newName.begin());
             while (!newName.empty() && newName.back() == L' ') newName.pop_back();
-            const int appIdx = UserAppIndex(idx);
-            if (!newName.empty() && (IsUserAppSlot(idx) || IsFolderSlot(idx)) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
+            const int cfgIdx = slots_[static_cast<size_t>(idx)].configItemIdx;
+            if (!newName.empty() && IsUserAppSlot(idx) && cfgIdx >= 0 && static_cast<size_t>(cfgIdx) < config_.items.size()) {
                 slots_[static_cast<size_t>(idx)].displayName = newName;
-                config_.items[static_cast<size_t>(appIdx)].name = AppLauncher::WideToUtf8(newName);
+                config_.items[static_cast<size_t>(cfgIdx)].name = AppLauncher::WideToUtf8(newName);
                 SaveNativeConfig();
                 RenderFrame(true);
             }
         }
     } else if (act == kDockActRemove) {
-        const int appIdx = UserAppIndex(idx);
-        if (!isExplorer && (IsUserAppSlot(idx) || IsFolderSlot(idx)) && appIdx >= 0 && static_cast<size_t>(appIdx) < config_.items.size()) {
-            config_.items.erase(config_.items.begin() + appIdx);
+        const int cfgIdx = slots_[static_cast<size_t>(idx)].configItemIdx;
+        if (!isExplorer && IsUserAppSlot(idx) && cfgIdx >= 0 && static_cast<size_t>(cfgIdx) < config_.items.size()) {
+            config_.items.erase(config_.items.begin() + cfgIdx);
             SaveNativeConfig();
             ReloadConfig(config_);
             GetCursorPos(&hoverSuppressCursorPt_);
@@ -4438,12 +4556,21 @@ void DockWindow::DrawDockShelf(ID2D1DCRenderTarget* rt, float shelfLeft, float s
 }
 
 void DockWindow::DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, const std::wstring& name, bool isOpen) {
+    (void)name;
     const float w = rect.right - rect.left;
     const float h = rect.bottom - rect.top;
     const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
 
-    // Soft drop shadow beneath folder silhouette
-    solidBrush_->SetColor(ColorFromRgba(15, 23, 42, isDark_ ? 0.34f : 0.16f));
+    if (folderHubDragHover_) {
+        solidBrush_->SetColor(ColorFromRgba(0, 122, 255, isDark_ ? 0.34f : 0.22f));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), w * 0.68f, h * 0.68f), solidBrush_.Get());
+        solidBrush_->SetColor(ColorFromRgba(56, 189, 248, 0.92f));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), w * 0.62f, h * 0.62f), solidBrush_.Get(), 2.1f);
+    }
+
+    // Soft drop shadow beneath classic macOS folder silhouette
+    solidBrush_->SetColor(ColorFromRgba(15, 23, 42, isDark_ ? 0.34f : 0.15f));
     rt->FillRoundedRectangle(
         D2D1::RoundedRect(
             D2D1::RectF(rect.left + w * 0.08f, rect.bottom - h * 0.14f,
@@ -4451,20 +4578,19 @@ void DockWindow::DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_
             h * 0.05f, h * 0.05f),
         solidBrush_.Get());
 
-    // Back folder tab (macOS Sequoia indigo-blue layered palette)
+    // Classic normal macOS soft sky-to-azure blue (NO purple / electric tint!)
     const D2D1_RECT_F tab = D2D1::RectF(
         rect.left + w * 0.05f, rect.top + h * 0.14f,
         rect.left + w * 0.44f, rect.top + h * 0.36f);
-    solidBrush_->SetColor(ColorFromRgba(67, 56, 202, 0.98f));
+    solidBrush_->SetColor(ColorFromRgba(24, 132, 224, 0.98f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(tab, h * 0.09f, h * 0.09f), solidBrush_.Get());
 
-    // Back body
     const D2D1_RECT_F back = D2D1::RectF(
         rect.left + w * 0.05f, rect.top + h * 0.23f,
         rect.right - w * 0.05f, rect.bottom - h * 0.10f);
     D2D1_GRADIENT_STOP bkStops[2] = {
-        {0.0f, ColorFromRgba(99, 102, 241, 1.0f)},
-        {1.0f, ColorFromRgba(67, 56, 202, 1.0f)},
+        {0.0f, ColorFromRgba(74, 178, 250, 1.0f)},
+        {1.0f, ColorFromRgba(24, 132, 224, 1.0f)},
     };
     ComPtr<ID2D1GradientStopCollection> bkSc;
     if (SUCCEEDED(rt->CreateGradientStopCollection(bkStops, 2, &bkSc)) && bkSc) {
@@ -4476,21 +4602,21 @@ void DockWindow::DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_
         }
     }
 
-    // Subtle peeking paper edge inside folder
+    // Subtle peeking white paper edge
     const D2D1_RECT_F paper = D2D1::RectF(
         rect.left + w * 0.14f, rect.top + h * 0.27f,
         rect.right - w * 0.14f, rect.top + h * 0.40f);
-    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, isOpen ? 0.95f : 0.72f));
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, isOpen ? 0.95f : 0.78f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(paper, h * 0.05f, h * 0.05f), solidBrush_.Get());
 
-    // Front frosted pocket (lifted/tilted feel when open)
+    // Front frosted sky-blue pocket
     const float frontTopRatio = isOpen ? 0.37f : 0.33f;
     const D2D1_RECT_F front = D2D1::RectF(
         rect.left + w * 0.05f, rect.top + h * frontTopRatio,
         rect.right - w * 0.05f, rect.bottom - h * 0.10f);
     D2D1_GRADIENT_STOP frStops[2] = {
-        {0.0f, ColorFromRgba(129, 140, 248, 0.98f)},
-        {1.0f, ColorFromRgba(79, 70, 229, 0.99f)},
+        {0.0f, ColorFromRgba(124, 206, 255, 0.98f)},
+        {1.0f, ColorFromRgba(46, 152, 240, 0.99f)},
     };
     ComPtr<ID2D1GradientStopCollection> frSc;
     if (SUCCEEDED(rt->CreateGradientStopCollection(frStops, 2, &frSc)) && frSc) {
@@ -4502,38 +4628,19 @@ void DockWindow::DrawFolderStackVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_
         }
     }
 
-    // Crisp top specular rim on front pocket
-    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.46f));
+    // Crisp top specular highlight
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.56f));
     rt->DrawLine(
         D2D1::Point2F(front.left + w * 0.09f, front.top + 1.0f),
         D2D1::Point2F(front.right - w * 0.09f, front.top + 1.0f),
         solidBrush_.Get(), 1.1f);
 
-    // Subtle smart center glyph embossed in crisp white
-    std::wstring lo = name;
-    for (auto& ch : lo) ch = static_cast<wchar_t>(::towlower(ch));
+    // Subtle embossed stacked-lines emblem inside the single Folder Hub
     const float gcy = (front.top + front.bottom) * 0.5f + h * 0.01f;
-    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.88f));
+    solidBrush_->SetColor(ColorFromRgba(255, 255, 255, 0.86f));
     const float st = (std::max)(1.6f, w * 0.044f);
-    if (lo.find(L"下载") != std::wstring::npos || lo.find(L"download") != std::wstring::npos) {
-        rt->DrawLine(D2D1::Point2F(cx, gcy - h * 0.10f), D2D1::Point2F(cx, gcy + h * 0.08f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.09f, gcy + h * 0.01f), D2D1::Point2F(cx, gcy + h * 0.09f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx + w * 0.09f, gcy + h * 0.01f), D2D1::Point2F(cx, gcy + h * 0.09f), solidBrush_.Get(), st);
-    } else if (lo.find(L"图") != std::wstring::npos || lo.find(L"photo") != std::wstring::npos ||
-               lo.find(L"pic") != std::wstring::npos || lo.find(L"img") != std::wstring::npos) {
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - w * 0.07f, gcy - h * 0.05f), w * 0.038f, w * 0.038f), solidBrush_.Get());
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy + h * 0.08f), D2D1::Point2F(cx - w * 0.02f, gcy - h * 0.01f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.02f, gcy - h * 0.01f), D2D1::Point2F(cx + w * 0.04f, gcy + h * 0.04f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx + w * 0.04f, gcy + h * 0.04f), D2D1::Point2F(cx + w * 0.12f, gcy - h * 0.03f), solidBrush_.Get(), st);
-    } else if (lo.find(L"文档") != std::wstring::npos || lo.find(L"doc") != std::wstring::npos ||
-               lo.find(L"项目") != std::wstring::npos || lo.find(L"work") != std::wstring::npos) {
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy - h * 0.04f), D2D1::Point2F(cx + w * 0.12f, gcy - h * 0.04f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.12f, gcy + h * 0.04f), D2D1::Point2F(cx + w * 0.06f, gcy + h * 0.04f), solidBrush_.Get(), st);
-    } else {
-        // Clean minimal stack lines
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.11f, gcy - h * 0.03f), D2D1::Point2F(cx + w * 0.11f, gcy - h * 0.03f), solidBrush_.Get(), st);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.08f, gcy + h * 0.045f), D2D1::Point2F(cx + w * 0.08f, gcy + h * 0.045f), solidBrush_.Get(), st);
-    }
+    rt->DrawLine(D2D1::Point2F(cx - w * 0.14f, gcy - h * 0.04f), D2D1::Point2F(cx + w * 0.14f, gcy - h * 0.04f), solidBrush_.Get(), st);
+    rt->DrawLine(D2D1::Point2F(cx - w * 0.10f, gcy + h * 0.04f), D2D1::Point2F(cx + w * 0.10f, gcy + h * 0.04f), solidBrush_.Get(), st);
 }
 
 void DockWindow::DrawRecycleBinVector(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rect, bool isEmpty) {
@@ -5046,7 +5153,7 @@ bool DockWindow::RenderFrame(bool updateWindow) {
                 D2D1::RoundedRect(D2D1::RectF(ux(17.6f), uy(26.7f), ux(30.4f), uy(29.5f)), us(1.4f), us(1.4f)),
                 solidBrush_.Get());
 
-            const size_t orgCount = DesktopOrganizer::Instance().Entries().size();
+            const size_t orgCount = DesktopOrganizer::Instance().CountByCategory(OrganizeCategory::App);
             if (orgCount > 0) {
                 wchar_t bTxt[16]{};
                 swprintf_s(bTxt, orgCount > 99 ? L"99+" : L"%zu", orgCount);
@@ -5123,14 +5230,12 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get());
             solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.30f) : ColorFromRgba(70, 78, 92, 0.40f));
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get(), 0.9f);
-        } else if (s.isFolderStack) {
-            const std::wstring dirPath = !s.target.resolvedExePath.empty() ? s.target.resolvedExePath : s.target.launchPath;
-            const bool isOpen = (folderStackPopup_ && folderStackPopup_->IsVisible() &&
-                                 _wcsicmp(folderStackPopup_->ActiveRootPath().c_str(), dirPath.c_str()) == 0);
+        } else if (s.isFolderHub) {
+            const bool isOpen = (folderStackPopup_ && folderStackPopup_->IsVisible());
             DrawFolderStackVector(rt, iconRect, s.displayName, isOpen);
             if (isOpen && !isDraggedTop) {
                 const float dotY = shelfBottom - 6.0f;
-                solidBrush_->SetColor(ColorFromRgba(99, 102, 241, 1.0f));
+                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, 1.0f));
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, dotY), 2.5f, 2.5f), solidBrush_.Get());
             }
         } else if (s.hasBitmap && s.bitmap) {

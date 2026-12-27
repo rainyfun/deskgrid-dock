@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,21 @@
 #include "gfx/layered_surface.h"
 
 namespace dg {
+
+struct HubPinnedItem {
+    std::string id;
+    std::wstring name;
+    std::wstring path;
+    std::wstring resolvedDir;
+    bool isDir = false;
+};
+
+struct FolderStackCallbacks {
+    std::function<std::vector<HubPinnedItem>()> getPinnedItems;
+    std::function<void(const std::string& pinnedId)> onRemovePinnedItem;
+    std::function<void()> onEntriesChanged;
+    std::function<std::wstring()> getStorageDir;
+};
 
 class FolderStackPopup {
 public:
@@ -20,19 +36,18 @@ public:
     FolderStackPopup(const FolderStackPopup&) = delete;
     FolderStackPopup& operator=(const FolderStackPopup&) = delete;
 
-    void ToggleOrShow(
+    void ToggleOrShowHub(
         HINSTANCE hInstance,
-        const std::wstring& folderPath,
-        const std::wstring& title,
         POINT anchorBottomCenterPx,
-        bool isDark);
+        bool isDark,
+        FolderStackCallbacks callbacks);
 
+    void RefreshIfVisible();
     void Hide();
     void Destroy();
     void UpdateTheme(bool isDark);
 
     bool IsVisible() const { return visible_; }
-    const std::wstring& ActiveRootPath() const { return rootPath_; }
 
     bool RenderPreview(
         HINSTANCE hInstance,
@@ -63,16 +78,20 @@ private:
     struct StackEntry {
         std::wstring name;
         std::wstring fullPath;
+        std::wstring openDirPath;
         std::wstring sizeLabel;
         std::wstring timeLabel;
         FileKind kind = FileKind::Generic;
         bool isDir = false;
         uint64_t mtimeFiletime = 0;
+        std::string organizerEntryId;
+        std::string pinnedItemId;
     };
 
     struct NavFrame {
         std::wstring path;
         std::wstring title;
+        bool isHubRoot = false;
     };
 
     struct HitRect {
@@ -91,6 +110,7 @@ private:
     void ComputeWindowBounds(float* outContentH);
     void PositionWindow(POINT anchorPx, float scale);
     void Render(bool updateWindow = true);
+    void ShowItemContextMenu(size_t idx, POINT screenPt);
 
     void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind);
     static FileKind ClassifyPath(const std::wstring& name, bool isDir);
@@ -100,15 +120,18 @@ private:
     D2DContext& ctx_;
     LayeredSurface surface_;
     HINSTANCE hInstance_ = nullptr;
+    FolderStackCallbacks callbacks_;
 
     bool created_ = false;
     bool visible_ = false;
     bool isDark_ = false;
     bool previewMode_ = false;
-    bool listView_ = false; // default locked token: grid
-    SortMode sortMode_ = SortMode::Modified; // default locked token: modified
+    bool listView_ = false; // user-locked: grid
+    bool menuOpen_ = false;
+    SortMode sortMode_ = SortMode::Modified; // user-locked: modified
 
-    std::wstring rootPath_;
+    size_t hubFolderCount_ = 0;
+    size_t hubFileCount_ = 0;
     std::vector<NavFrame> navStack_;
     std::vector<StackEntry> entries_;
     std::vector<HitRect> hits_;
@@ -129,7 +152,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontEmpty_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontIconTag_;
 
-    // Locked user tokens from folder-stack-studio/tokens.json
+    // User-locked geometry tokens from folder-stack-studio/tokens.json
     static constexpr float kShadowPad = 18.0f;
     static constexpr float kPopW = 440.0f;
     static constexpr float kRadius = 25.0f;
