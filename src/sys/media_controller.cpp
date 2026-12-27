@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <audiopolicy.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
 #include <psapi.h>
@@ -305,6 +306,54 @@ AppAudioSessionMatch QueryOrModifyAppAudioVolume(
     return res;
 }
 
+float SampleLiveAudioPeak(const std::wstring& targetStem) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return 0.0f;
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) {
+        return 0.0f;
+    }
+    float bestPeak = 0.0f;
+    if (!targetStem.empty()) {
+        ComPtr<IAudioSessionManager2> mgr;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_INPROC_SERVER, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) && mgr) {
+            ComPtr<IAudioSessionEnumerator> sessions;
+            if (SUCCEEDED(mgr->GetSessionEnumerator(&sessions)) && sessions) {
+                int count = 0;
+                sessions->GetCount(&count);
+                for (int i = 0; i < count; ++i) {
+                    ComPtr<IAudioSessionControl> ctrl;
+                    if (FAILED(sessions->GetSession(i, &ctrl)) || !ctrl) continue;
+                    ComPtr<IAudioSessionControl2> ctrl2;
+                    if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+                    DWORD pid = 0;
+                    if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0) continue;
+                    if (!MatchesSourceExe(ProcessExeStem(pid), targetStem)) continue;
+                    ComPtr<IAudioMeterInformation> meter;
+                    if (SUCCEEDED(ctrl.As(&meter)) && meter) {
+                        float p = 0.0f;
+                        if (SUCCEEDED(meter->GetPeakValue(&p)) && p > bestPeak) {
+                            bestPeak = p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (bestPeak < 0.002f) {
+        ComPtr<IAudioMeterInformation> epMeter;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_INPROC_SERVER, nullptr, reinterpret_cast<void**>(epMeter.GetAddressOf()))) && epMeter) {
+            float p = 0.0f;
+            if (SUCCEEDED(epMeter->GetPeakValue(&p))) {
+                bestPeak = p;
+            }
+        }
+    }
+    return std::clamp(bestPeak, 0.0f, 1.0f);
+}
+
 struct FindAppWndCtx {
     std::wstring targetStem;
     HWND bestHwnd = nullptr;
@@ -441,17 +490,29 @@ void MediaController::WorkerLoop() {
     std::vector<uint8_t> cachedArtBgra;
     uint8_t cachedR = 14, cachedG = 165, cachedB = 233;
     std::wstring lastTrackKey;
+    double cachedStartSec = 0.0;
+    std::wstring cachedExeStem;
+    bool wasPlaying = false;
+    ULONGLONG nextFullPollAt = 0;
 
     while (running_.load()) {
         std::deque<PendingCmd> localCmds;
         {
+            const DWORD waitMs = wasPlaying ? 45 : 600;
             std::unique_lock<std::mutex> lk(cmdMutex_);
-            cmdCv_.wait_for(lk, std::chrono::milliseconds(650), [&]() {
+            cmdCv_.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() {
                 return !running_.load() || !cmds_.empty();
             });
             if (!running_.load()) break;
             localCmds.swap(cmds_);
         }
+
+        const ULONGLONG nowTick = GetTickCount64();
+        if (wasPlaying && localCmds.empty() && nowTick < nextFullPollAt) {
+            liveAudioPeak_.store(SampleLiveAudioPeak(cachedExeStem), std::memory_order_relaxed);
+            continue;
+        }
+        nextFullPollAt = nowTick + 620ULL;
 
         if (!manager) {
             try {
@@ -466,6 +527,10 @@ void MediaController::WorkerLoop() {
             const auto sessions = manager.GetSessions();
             const int sessionCount = static_cast<int>(sessions.Size());
             if (sessionCount <= 0) {
+                wasPlaying = false;
+                cachedExeStem.clear();
+                cachedStartSec = 0.0;
+                liveAudioPeak_.store(0.0f, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lk(mutex_);
                 snapshot_ = MediaSnapshot{};
                 lastSourceExeStem_.clear();
@@ -538,7 +603,7 @@ void MediaController::WorkerLoop() {
                             active.TrySkipPreviousAsync().get();
                             break;
                         case PendingCmd::Kind::Seek: {
-                            const int64_t ticks = static_cast<int64_t>(std::llround((std::max)(0.0, c.value) * 10000000.0));
+                            const int64_t ticks = static_cast<int64_t>(std::llround((cachedStartSec + (std::max)(0.0, c.value)) * 10000000.0));
                             active.TryChangePlaybackPositionAsync(ticks).get();
                             break;
                         }
@@ -575,8 +640,11 @@ void MediaController::WorkerLoop() {
                 const double startSec = std::chrono::duration<double>(tl.StartTime()).count();
                 const double endSec = std::chrono::duration<double>(tl.EndTime()).count();
                 const double posSec = std::chrono::duration<double>(tl.Position()).count();
+                cachedStartSec = startSec;
                 snap.durationSec = (std::max)(0.0, endSec - startSec);
                 snap.positionSec = std::clamp(posSec - startSec, 0.0, snap.durationSec > 0.0 ? snap.durationSec : posSec);
+            } else {
+                cachedStartSec = 0.0;
             }
 
             const auto props = active.TryGetMediaPropertiesAsync().get();
@@ -635,6 +703,10 @@ void MediaController::WorkerLoop() {
             snap.hasAppVolume = audioMatch.found;
             snap.appVolume = audioMatch.volume;
             snap.appMuted = audioMatch.muted;
+
+            cachedExeStem = exeStem;
+            wasPlaying = snap.isPlaying;
+            liveAudioPeak_.store(snap.isPlaying ? SampleLiveAudioPeak(exeStem) : 0.0f, std::memory_order_relaxed);
 
             {
                 std::lock_guard<std::mutex> lk(mutex_);

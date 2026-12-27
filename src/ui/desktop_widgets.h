@@ -92,6 +92,8 @@ private:
         bool created = false;
         bool hovering = false;
         bool dragging = false;
+        int scrubMode = 0; // 0=none, 1=media-seek, 2=media-vol
+        D2D1_RECT_F scrubRect{};
         POINT dragStartCursor{};
         POINT dragStartWin{};
         std::vector<HitRect> hits;
@@ -192,8 +194,12 @@ private:
     std::string noteTheme_ = "amber";
     std::wstring noteUpdatedStr_ = L"刚刚更新";
 
-    // SMTC Media artwork cache
+    // SMTC Media artwork cache & live audio rhythm state
     MediaSnapshot mediaSnap_{};
+    ULONGLONG seekHoldUntil_ = 0;
+    float mediaVisPhase_ = 0.0f;
+    float mediaVisEnergy_ = 0.0f;
+    float mediaVisBars_[20]{};
     uint64_t cachedArtworkHash_ = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> cachedArtworkBmp_;
     ID2D1DCRenderTarget* cachedArtworkRt_ = nullptr;
@@ -243,6 +249,7 @@ private:
     static constexpr float kRadiusDip = 20.0f;
     static constexpr UINT_PTR kTimerTick = 1;
     static constexpr UINT_PTR kTimerTodoTip = 2;
+    static constexpr UINT_PTR kTimerMediaAnim = 3;
     static constexpr UINT kWmWeatherDone = WM_APP + 211;
 };
 

@@ -58,6 +58,7 @@ public:
     void SetAppVolume(float volume01);
     void ToggleAppMute();
     bool ActivateSourceApp();
+    float GetLiveAudioPeak() const { return liveAudioPeak_.load(std::memory_order_relaxed); }
 
 private:
     MediaController() = default;
@@ -84,6 +85,7 @@ private:
     std::condition_variable cmdCv_;
     std::deque<PendingCmd> cmds_;
     std::atomic<bool> running_{false};
+    std::atomic<float> liveAudioPeak_{0.0f};
     std::thread worker_;
     int preferredSessionIdx_ = 0;
 };
