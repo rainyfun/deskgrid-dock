@@ -29,6 +29,7 @@ add_library(deskgrid_core STATIC
     src/sys/calendar_weather.cpp
     src/sys/desktop_organizer.cpp
     src/sys/file_index.cpp
+    src/sys/media_controller.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
     src/ui/drag_ghost.cpp
@@ -67,6 +68,7 @@ target_link_libraries(deskgrid_core PUBLIC
     powrprof
     wlanapi
     winhttp
+    windowsapp
 )
 
 add_executable(deskgrid_native WIN32

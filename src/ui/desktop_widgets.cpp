@@ -696,6 +696,292 @@ bool ShowAddTodoModal(D2DContext& ctx, HINSTANCE hInstance, bool isDark, float d
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-line Pure-D2D Liquid Glass Sticky Note Editor Modal (IME-safe)
+// ---------------------------------------------------------------------------
+
+struct NoteEditorState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    std::wstring text;
+    std::string theme = "amber";
+    bool isDark = false;
+    bool accepted = false;
+    bool done = false;
+    bool caretVisible = true;
+    int hoverBtn = 0; // 1 = cancel, 2 = save
+    D2D1_RECT_F inputRc{};
+    D2D1_RECT_F cancelRc{};
+    D2D1_RECT_F saveRc{};
+    ComPtr<ID2D1SolidColorBrush> br;
+    ComPtr<IDWriteTextFormat> fTitle;
+    ComPtr<IDWriteTextFormat> fHint;
+    ComPtr<IDWriteTextFormat> fBody;
+    ComPtr<IDWriteTextFormat> fBtn;
+
+    mutable bool syncingIme = false;
+
+    D2D1_POINT_2F CaretDipPos() const {
+        const float baseX = inputRc.left + 12.0f;
+        const float baseY = inputRc.top + 10.0f;
+        if (!ctx || !ctx->DWriteFactory() || !fBody || text.empty()) {
+            return D2D1::Point2F(baseX, baseY + 2.0f);
+        }
+        const float boxW = (std::max)(40.0f, inputRc.right - inputRc.left - 24.0f);
+        const float boxH = (std::max)(40.0f, inputRc.bottom - inputRc.top - 20.0f);
+        ComPtr<IDWriteTextLayout> tl;
+        if (FAILED(ctx->DWriteFactory()->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), fBody.Get(), boxW, boxH, &tl)) || !tl) {
+            return D2D1::Point2F(baseX, baseY + 2.0f);
+        }
+        FLOAT px = 0.0f, py = 0.0f;
+        DWRITE_HIT_TEST_METRICS htm{};
+        tl->HitTestTextPosition(static_cast<UINT32>(text.size()), FALSE, &px, &py, &htm);
+        const float maxX = inputRc.right - 14.0f;
+        const float maxY = inputRc.bottom - 26.0f;
+        return D2D1::Point2F((std::min)(baseX + px, maxX), (std::min)(baseY + py + 2.0f, maxY));
+    }
+
+    void SyncImePos(HWND hwnd) const {
+        if (!hwnd || syncingIme) return;
+        syncingIme = true;
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) { syncingIme = false; return; }
+        const float scale = surface.Scale() > 0.0f ? surface.Scale() : 1.0f;
+        const D2D1_POINT_2F cp = CaretDipPos();
+        const int pxX = static_cast<int>(std::lround(cp.x * scale));
+        const int pxTop = static_cast<int>(std::lround(cp.y * scale));
+        const int pxBot = static_cast<int>(std::lround((cp.y + 18.0f) * scale));
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = POINT{pxX, pxTop};
+        ImmSetCompositionWindow(himc, &cf);
+        CANDIDATEFORM cand{};
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos = POINT{pxX, pxBot};
+        cand.rcArea = RECT{pxX, pxTop, pxX + 2, pxBot};
+        ImmSetCandidateWindow(himc, &cand);
+        ImmReleaseContext(hwnd, himc);
+        syncingIme = false;
+    }
+};
+
+LRESULT CALLBACK NoteEditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* st = reinterpret_cast<NoteEditorState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+
+    auto paint = [&]() {
+        if (!st->surface.RenderTarget()) return;
+        if (!st->br) st->surface.RenderTarget()->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &st->br);
+        auto mk = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha, bool wrap = false) {
+            if (out) return;
+            st->ctx->DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                                       DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+            if (out) {
+                out->SetTextAlignment(ha);
+                out->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                out->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        };
+        mk(st->fTitle, 14.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+        mk(st->fHint, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        mk(st->fBody, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        mk(st->fBtn, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        ID2D1DCRenderTarget* rt = st->surface.BeginDraw();
+        if (!rt) return;
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        const float w = 380.0f, h = 256.0f;
+        const D2D1_RECT_F card = D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f);
+        st->br->SetColor(st->isDark ? Rgba(26, 31, 44, 0.96f) : Rgba(250, 252, 255, 0.97f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 16.0f, 16.0f), st->br.Get());
+        st->br->SetColor(st->isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.12f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 16.0f, 16.0f), st->br.Get(), 1.0f);
+
+        st->br->SetColor(st->isDark ? Rgba(248, 250, 252) : Rgba(15, 23, 42));
+        rt->DrawTextW(L"编辑速记便签", 6, st->fTitle.Get(), D2D1::RectF(18.0f, 14.0f, 180.0f, 40.0f), st->br.Get());
+        st->br->SetColor(st->isDark ? Rgba(148, 163, 184) : Rgba(100, 116, 139));
+        rt->DrawTextW(L"Enter 换行 · Ctrl+Enter 保存", 24, st->fHint.Get(), D2D1::RectF(160.0f, 16.0f, w - 18.0f, 38.0f), st->br.Get());
+
+        st->inputRc = D2D1::RectF(16.0f, 46.0f, w - 16.0f, h - 58.0f);
+        st->br->SetColor(st->isDark ? Rgba(15, 23, 42, 0.72f) : Rgba(255, 255, 255, 0.95f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(st->inputRc, 10.0f, 10.0f), st->br.Get());
+        st->br->SetColor(Rgba(0, 122, 255, 0.72f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(st->inputRc, 10.0f, 10.0f), st->br.Get(), 1.2f);
+
+        const D2D1_RECT_F textRc = D2D1::RectF(st->inputRc.left + 12.0f, st->inputRc.top + 10.0f, st->inputRc.right - 12.0f, st->inputRc.bottom - 10.0f);
+        if (!st->text.empty()) {
+            st->br->SetColor(st->isDark ? Rgba(241, 245, 249) : Rgba(15, 23, 42));
+            rt->DrawTextW(st->text.c_str(), static_cast<UINT32>(st->text.size()), st->fBody.Get(), textRc, st->br.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            st->br->SetColor(st->isDark ? Rgba(148, 163, 184, 0.72f) : Rgba(100, 116, 139, 0.72f));
+            rt->DrawTextW(L"在此输入随手记…", 8, st->fBody.Get(), textRc, st->br.Get());
+        }
+        if (st->caretVisible) {
+            const D2D1_POINT_2F cp = st->CaretDipPos();
+            st->br->SetColor(Rgba(0, 122, 255, 1.0f));
+            rt->DrawLine(cp, D2D1::Point2F(cp.x, cp.y + 15.0f), st->br.Get(), 1.6f);
+        }
+
+        st->saveRc = D2D1::RectF(w - 94.0f, h - 44.0f, w - 16.0f, h - 14.0f);
+        st->cancelRc = D2D1::RectF(w - 180.0f, h - 44.0f, w - 102.0f, h - 14.0f);
+        st->br->SetColor(st->hoverBtn == 1 ? (st->isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.11f))
+                                           : (st->isDark ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(st->cancelRc, 8.0f, 8.0f), st->br.Get());
+        st->br->SetColor(st->isDark ? Rgba(226, 232, 240) : Rgba(51, 65, 85));
+        rt->DrawTextW(L"取消", 2, st->fBtn.Get(), st->cancelRc, st->br.Get());
+
+        st->br->SetColor(st->hoverBtn == 2 ? Rgba(0, 108, 230) : Rgba(0, 122, 255));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(st->saveRc, 8.0f, 8.0f), st->br.Get());
+        st->br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        rt->DrawTextW(L"保存", 2, st->fBtn.Get(), st->saveRc, st->br.Get());
+
+        st->surface.EndDrawAndPresent(true);
+        st->SyncImePos(hwnd);
+    };
+
+    switch (msg) {
+        case WM_CREATE:
+            SetTimer(hwnd, 1, 520, nullptr);
+            return 0;
+        case WM_TIMER:
+            if (wParam == 1) { st->caretVisible = !st->caretVisible; paint(); }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            paint();
+            return 0;
+        }
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+            st->SyncImePos(hwnd);
+            break;
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            if (ch == L'\r' || ch == L'\n') {
+                if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                    st->accepted = true;
+                    st->done = true;
+                    return 0;
+                }
+                if (st->text.size() < 400) {
+                    st->text.push_back(L'\n');
+                }
+            } else if (ch == L'\b') {
+                if (!st->text.empty()) st->text.pop_back();
+            } else if (ch >= 0x20 && st->text.size() < 400) {
+                st->text.push_back(ch);
+            }
+            st->caretVisible = true;
+            paint();
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->done = true; return 0; }
+            if (wParam == VK_RETURN && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                st->accepted = true;
+                st->done = true;
+                return 0;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            const int h = PtInRectF(st->cancelRc, dx, dy) ? 1 : (PtInRectF(st->saveRc, dx, dy) ? 2 : 0);
+            if (h != st->hoverBtn) { st->hoverBtn = h; paint(); }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (PtInRectF(st->saveRc, dx, dy)) { st->accepted = true; st->done = true; }
+            else if (PtInRectF(st->cancelRc, dx, dy)) { st->done = true; }
+            return 0;
+        }
+        case WM_CLOSE:
+            st->done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ShowNoteEditorModal(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    bool isDark,
+    float dpi,
+    const std::string& theme,
+    const std::wstring& initialText,
+    std::wstring& outText) {
+    NoteEditorState st;
+    st.ctx = &ctx;
+    st.text = initialText;
+    st.theme = theme;
+    st.isDark = isDark;
+    const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
+    const int pxW = static_cast<int>(std::ceil(380.0f * scale));
+    const int pxH = static_cast<int>(std::ceil(256.0f * scale));
+    const RECT wa = GetPrimaryWorkArea();
+    const int x = (wa.left + wa.right - pxW) / 2;
+    const int y = (wa.top + wa.bottom - pxH) / 2;
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_WidgetNoteEditor",
+            L"编辑速记便签",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &NoteEditorWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(dpi);
+    ShowWindow(st.surface.Handle(), SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    st.SyncImePos(st.surface.Handle());
+    PostMessageW(st.surface.Handle(), WM_PAINT, 0, 0);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(st.surface.Handle(), 1);
+    st.surface.Destroy();
+    if (st.accepted) {
+        outText = st.text;
+        return true;
+    }
+    return false;
+}
+
+std::wstring FormatMediaTime(double sec) {
+    const int s = (std::max)(0, static_cast<int>(std::floor(sec)));
+    wchar_t buf[24]{};
+    swprintf_s(buf, L"%d:%02d", s / 60, s % 60);
+    return buf;
+}
+
+std::wstring NowTimeShort() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[24]{};
+    swprintf_s(buf, L"%02d:%02d 更新", st.wHour, st.wMinute);
+    return buf;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -707,6 +993,8 @@ DesktopWidgetsManager::DesktopWidgetsManager(D2DContext& ctx) : ctx_(ctx) {
     cards_[1].kind = WidgetKind::Weather; cards_[1].key = "weather"; cards_[1].owner = this;
     cards_[2].kind = WidgetKind::Monitor; cards_[2].key = "monitor"; cards_[2].owner = this;
     cards_[3].kind = WidgetKind::Todo;    cards_[3].key = "todo";    cards_[3].owner = this;
+    cards_[4].kind = WidgetKind::Note;    cards_[4].key = "note";    cards_[4].owner = this;
+    cards_[5].kind = WidgetKind::Media;   cards_[5].key = "media";   cards_[5].owner = this;
     cpuHistory_.assign(60, 0);
 }
 
@@ -737,21 +1025,25 @@ D2D1_SIZE_F DesktopWidgetsManager::SizeDipFor(WidgetSize sz) {
 void DesktopWidgetsManager::LoadState() {
     hasSavedPositions_ = false;
     todos_.clear();
+    bool cardLoaded[6]{};
+    bool hadTodosKey = false;
+    bool hadNoteKey = false;
     const std::filesystem::path fp(StateFilePath());
     std::ifstream in(fp, std::ios::binary);
-    bool hadTodosKey = false;
     if (in.is_open()) {
         try {
             json root;
             in >> root;
             if (root.contains("cards") && root["cards"].is_object()) {
-                for (auto& c : cards_) {
+                for (int i = 0; i < 6; ++i) {
+                    auto& c = cards_[i];
                     if (root["cards"].contains(c.key) && root["cards"][c.key].is_object()) {
                         const auto& jc = root["cards"][c.key];
                         c.enabled = jc.value("enabled", true);
-                        c.size = StrToSize(jc.value("size", "S"));
+                        c.size = StrToSize(jc.value("size", i >= 4 ? "M" : "S"));
                         c.x = jc.value("x", 0);
                         c.y = jc.value("y", 0);
+                        cardLoaded[i] = true;
                         hasSavedPositions_ = true;
                     }
                 }
@@ -767,6 +1059,17 @@ void DesktopWidgetsManager::LoadState() {
                     }
                 }
             }
+            if (root.contains("note") && root["note"].is_object()) {
+                hadNoteKey = true;
+                const auto& jn = root["note"];
+                noteText_ = AppLauncher::Utf8ToWide(jn.value("text", ""));
+                noteTheme_ = jn.value("theme", "amber");
+                if (noteTheme_ != "amber" && noteTheme_ != "white" && noteTheme_ != "mint" && noteTheme_ != "sky") {
+                    noteTheme_ = "amber";
+                }
+                const std::string upd = jn.value("updated", "");
+                noteUpdatedStr_ = upd.empty() ? L"刚刚更新" : AppLauncher::Utf8ToWide(upd);
+            }
         } catch (...) {
         }
     }
@@ -776,6 +1079,27 @@ void DesktopWidgetsManager::LoadState() {
             {L"右键菜单可添加待办事项", false},
             {L"设置顶栏天气位置后同步", false},
         };
+    }
+    if (!hadNoteKey) {
+        noteText_ = L"点击正文即可编辑随手记\n• 点击右上圆点切换便签色\n• Ctrl+Enter 快速保存";
+        noteTheme_ = "amber";
+        noteUpdatedStr_ = L"刚刚更新";
+    }
+    // Seamlessly initialize newly added Note & Media cards for existing 4-card state files.
+    if (hasSavedPositions_) {
+        const RECT wa = GetPrimaryWorkArea();
+        const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
+        const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
+        const BentoGrid grid(wa, scale, kUnitDip, kGapDip);
+        const int baseCol = (std::max)(0, grid.cols - 2);
+        if (!cardLoaded[4]) {
+            const POINT p = grid.CellToPos(baseCol, (std::min)(grid.rows - 1, 2));
+            cards_[4].enabled = true; cards_[4].size = WidgetSize::M; cards_[4].x = p.x; cards_[4].y = p.y;
+        }
+        if (!cardLoaded[5]) {
+            const POINT p = grid.CellToPos(baseCol, (std::min)(grid.rows - 1, 3));
+            cards_[5].enabled = true; cards_[5].size = WidgetSize::M; cards_[5].x = p.x; cards_[5].y = p.y;
+        }
     }
 }
 
@@ -796,7 +1120,17 @@ void DesktopWidgetsManager::SaveState() const {
     for (const auto& t : todos_) {
         todosJson.push_back({{"text", AppLauncher::WideToUtf8(t.text)}, {"done", t.done}});
     }
-    json root = {{"version", 1}, {"cards", std::move(cardsJson)}, {"todos", std::move(todosJson)}};
+    json noteJson = {
+        {"text", AppLauncher::WideToUtf8(noteText_)},
+        {"theme", noteTheme_},
+        {"updated", AppLauncher::WideToUtf8(noteUpdatedStr_)},
+    };
+    json root = {
+        {"version", 2},
+        {"cards", std::move(cardsJson)},
+        {"todos", std::move(todosJson)},
+        {"note", std::move(noteJson)},
+    };
     std::ofstream out(fp, std::ios::binary | std::ios::trunc);
     if (out.is_open()) {
         const std::string text = root.dump(2);
@@ -850,6 +1184,15 @@ void DesktopWidgetsManager::ApplyDefaultLayout() {
     cards_[1].size = WidgetSize::S; cards_[1].enabled = true; cards_[1].x = p1.x; cards_[1].y = p1.y;
     cards_[2].size = WidgetSize::S; cards_[2].enabled = true; cards_[2].x = p2.x; cards_[2].y = p2.y;
     cards_[3].size = WidgetSize::S; cards_[3].enabled = true; cards_[3].x = p3.x; cards_[3].y = p3.y;
+
+    const bool hasVerticalRoom = (bestRow + 3 < grid.rows);
+    const int nCol = hasVerticalRoom ? bestCol : (bestCol >= 2 ? bestCol - 2 : bestCol);
+    const int nRow = hasVerticalRoom ? bestRow + 2 : bestRow;
+    const int mRow = hasVerticalRoom ? bestRow + 3 : (std::min)(grid.rows - 1, bestRow + 1);
+    const POINT p4 = grid.CellToPos(nCol, nRow);
+    const POINT p5 = grid.CellToPos(nCol, mRow);
+    cards_[4].size = WidgetSize::M; cards_[4].enabled = true; cards_[4].x = p4.x; cards_[4].y = p4.y;
+    cards_[5].size = WidgetSize::M; cards_[5].enabled = true; cards_[5].x = p5.x; cards_[5].y = p5.y;
 }
 
 void DesktopWidgetsManager::ResetDefaultPositions() {
@@ -874,7 +1217,7 @@ void DesktopWidgetsManager::OnDisplayOrDpiChanged() {
     handlingDisplayChange_ = true;
     HideTodoTooltip();
     int firstEnabled = -1;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (cards_[i].enabled) {
             CreateOrUpdateCardWindow(cards_[i]);
             if (firstEnabled < 0) firstEnabled = i;
@@ -896,13 +1239,13 @@ void DesktopWidgetsManager::OnDisplayOrDpiChanged() {
 
 bool DesktopWidgetsManager::IsCardEnabled(WidgetKind kind) const {
     const size_t idx = static_cast<size_t>(kind);
-    if (idx >= 4) return false;
+    if (idx >= 6) return false;
     return cards_[idx].enabled;
 }
 
 void DesktopWidgetsManager::SetCardEnabled(WidgetKind kind, bool enabled) {
     const size_t idx = static_cast<size_t>(kind);
-    if (idx >= 4) return;
+    if (idx >= 6) return;
     WidgetCard& c = cards_[idx];
     if (c.enabled == enabled && (!enabled_ || (enabled == c.created))) return;
     c.enabled = enabled;
@@ -910,6 +1253,10 @@ void DesktopWidgetsManager::SetCardEnabled(WidgetKind kind, bool enabled) {
         if (c.enabled) {
             if (c.kind == WidgetKind::Weather) RefreshWeatherState(false);
             if (c.kind == WidgetKind::Monitor) SampleMonitorMetrics();
+            if (c.kind == WidgetKind::Media) {
+                MediaController::Instance().Start();
+                mediaSnap_ = MediaController::Instance().GetSnapshot();
+            }
             CreateOrUpdateCardWindow(c);
             ResolveOverlap(c);
             RenderCard(c, true);
@@ -975,6 +1322,8 @@ bool DesktopWidgetsManager::Initialize(
     RefreshWeatherState(false);
 
     if (enabled_) {
+        MediaController::Instance().Start();
+        mediaSnap_ = MediaController::Instance().GetSnapshot();
         for (auto& c : cards_) {
             if (c.enabled) {
                 CreateOrUpdateCardWindow(c);
@@ -995,6 +1344,10 @@ bool DesktopWidgetsManager::Initialize(
 
 void DesktopWidgetsManager::Destroy() {
     if (!initialized_) return;
+    MediaController::Instance().Stop();
+    cachedArtworkBmp_.Reset();
+    cachedArtworkHash_ = 0;
+    cachedArtworkRt_ = nullptr;
     if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
         KillTimer(tickHostHwnd_, kTimerTick);
     }
@@ -1011,6 +1364,8 @@ void DesktopWidgetsManager::SetEnabled(bool enabled) {
     if (enabled_ == enabled) return;
     enabled_ = enabled;
     if (enabled_) {
+        MediaController::Instance().Start();
+        mediaSnap_ = MediaController::Instance().GetSnapshot();
         RefreshWeatherState(false);
         SampleMonitorMetrics();
         for (auto& c : cards_) {
@@ -1022,6 +1377,7 @@ void DesktopWidgetsManager::SetEnabled(bool enabled) {
         EnsureTickTimer();
         EnforceDesktopIconExclusion(true);
     } else {
+        MediaController::Instance().Stop();
         if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
             KillTimer(tickHostHwnd_, kTimerTick);
         }
@@ -1507,15 +1863,20 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             if (wParam == kTimerTick && hwnd == tickHostHwnd_) {
                 ++tickCounter_;
                 SampleMonitorMetrics();
+                mediaSnap_ = MediaController::Instance().GetSnapshot();
                 if (tickCounter_ % 600 == 0) {
                     RefreshWeatherState(true);
                 }
+                bool anyDragging = false;
+                for (const auto& c : cards_) {
+                    if (c.dragging) { anyDragging = true; break; }
+                }
                 for (auto& c : cards_) {
-                    if (c.created && c.enabled) {
+                    if (c.created && c.enabled && !c.dragging) {
                         RenderCard(c, true);
                     }
                 }
-                if (tickCounter_ % 2 == 0) {
+                if (!anyDragging && tickCounter_ % 2 == 0) {
                     EnforceDesktopIconExclusion(false);
                 }
             } else if (wParam == kTimerTodoTip && card.kind == WidgetKind::Todo) {
@@ -1543,7 +1904,7 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 card.y = card.dragStartWin.y + (cur.y - card.dragStartCursor.y);
                 ClampCardToWorkArea(card);
                 card.surface.SyncPosition(card.x, card.y);
-                SetWindowPos(hwnd, HWND_BOTTOM, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, nullptr, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 return 0;
             }
             if (card.kind == WidgetKind::Todo) {
@@ -1587,6 +1948,19 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 HideTodoTooltip();
             }
             return 0;
+        case WM_MOUSEWHEEL: {
+            if (card.kind == WidgetKind::Media && mediaSnap_.hasSession && mediaSnap_.hasAppVolume) {
+                const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                const float step = (delta > 0) ? 0.05f : -0.05f;
+                const float nextV = std::clamp(mediaSnap_.appVolume + step, 0.0f, 1.0f);
+                mediaSnap_.appVolume = nextV;
+                if (nextV > 0.005f) mediaSnap_.appMuted = false;
+                MediaController::Instance().SetAppVolume(nextV);
+                RenderCard(card, true);
+                return 0;
+            }
+            break;
+        }
         case WM_LBUTTONDOWN: {
             if (card.kind == WidgetKind::Todo) {
                 KillTimer(hwnd, kTimerTodoTip);
@@ -1624,6 +1998,83 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     RenderCard(card, true);
                     return 0;
                 }
+                if (it->id == "note-dot") {
+                    static const char* kThemes[4] = {"amber", "white", "mint", "sky"};
+                    if (it->index >= 0 && it->index < 4) {
+                        noteTheme_ = kThemes[it->index];
+                        SaveState();
+                        RenderCard(card, true);
+                    }
+                    return 0;
+                }
+                if (it->id == "note-cycle") {
+                    static const char* kThemes[4] = {"amber", "white", "mint", "sky"};
+                    int cur = 0;
+                    for (int i = 0; i < 4; ++i) if (noteTheme_ == kThemes[i]) cur = i;
+                    noteTheme_ = kThemes[(cur + 1) % 4];
+                    SaveState();
+                    RenderCard(card, true);
+                    return 0;
+                }
+                if (it->id == "note-edit") {
+                    std::wstring nextText;
+                    if (ShowNoteEditorModal(ctx_, hInstance_, isDark_, card.surface.Dpi(), noteTheme_, noteText_, nextText)) {
+                        noteText_ = std::move(nextText);
+                        noteUpdatedStr_ = NowTimeShort();
+                        SaveState();
+                        RenderCard(card, true);
+                    }
+                    return 0;
+                }
+                if (it->id == "media-source") {
+                    if (mediaSnap_.sessionCount >= 2) {
+                        MediaController::Instance().CycleSession();
+                    } else {
+                        MediaController::Instance().ActivateSourceApp();
+                    }
+                    return 0;
+                }
+                if (it->id == "media-jump") {
+                    MediaController::Instance().ActivateSourceApp();
+                    return 0;
+                }
+                if (it->id == "media-prev") {
+                    MediaController::Instance().PrevTrack();
+                    return 0;
+                }
+                if (it->id == "media-toggle") {
+                    mediaSnap_.isPlaying = !mediaSnap_.isPlaying;
+                    MediaController::Instance().TogglePlayPause();
+                    RenderCard(card, true);
+                    return 0;
+                }
+                if (it->id == "media-next") {
+                    MediaController::Instance().NextTrack();
+                    return 0;
+                }
+                if (it->id == "media-seek" && mediaSnap_.durationSec > 0.5) {
+                    const float rw = (std::max)(1.0f, it->rect.right - it->rect.left);
+                    const double ratio = std::clamp(static_cast<double>(dx - it->rect.left) / rw, 0.0, 1.0);
+                    mediaSnap_.positionSec = ratio * mediaSnap_.durationSec;
+                    MediaController::Instance().SeekTo(mediaSnap_.positionSec);
+                    RenderCard(card, true);
+                    return 0;
+                }
+                if (it->id == "media-mute") {
+                    mediaSnap_.appMuted = !mediaSnap_.appMuted;
+                    MediaController::Instance().ToggleAppMute();
+                    RenderCard(card, true);
+                    return 0;
+                }
+                if (it->id == "media-vol") {
+                    const float rw = (std::max)(1.0f, it->rect.right - it->rect.left);
+                    const float v = std::clamp((dx - it->rect.left) / rw, 0.0f, 1.0f);
+                    mediaSnap_.appVolume = v;
+                    if (v > 0.005f) mediaSnap_.appMuted = false;
+                    MediaController::Instance().SetAppVolume(v);
+                    RenderCard(card, true);
+                    return 0;
+                }
             }
             card.dragging = true;
             GetCursorPos(&card.dragStartCursor);
@@ -1636,6 +2087,7 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 card.dragging = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
                 ResolveOverlap(card);
+                SetWindowPos(hwnd, HWND_BOTTOM, card.x, card.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 EnforceDesktopIconExclusion(true);
                 SaveState();
             }
@@ -1678,6 +2130,22 @@ void DesktopWidgetsManager::ShowCardContextMenu(WidgetCard& card, POINT screenPt
         items.push_back({21, L"清除已完成"});
         items.push_back({22, L"清空全部待办", false, false, true});
         items.push_back({0, L"", true});
+    } else if (card.kind == WidgetKind::Note) {
+        items.push_back({40, L"编辑便签内容…"});
+        items.push_back({41, L"暖黄便签", false, noteTheme_ == "amber"});
+        items.push_back({42, L"霜白便签", false, noteTheme_ == "white"});
+        items.push_back({43, L"薄荷便签", false, noteTheme_ == "mint"});
+        items.push_back({44, L"晴蓝便签", false, noteTheme_ == "sky"});
+        items.push_back({45, L"清空便签内容", false, false, true});
+        items.push_back({0, L"", true});
+    } else if (card.kind == WidgetKind::Media) {
+        if (mediaSnap_.hasSession) {
+            items.push_back({50, L"打开播放来源应用"});
+            if (mediaSnap_.sessionCount >= 2) {
+                items.push_back({51, L"切换播放源"});
+            }
+            items.push_back({0, L"", true});
+        }
     }
     items.push_back({30, L"重置默认位置"});
     items.push_back({31, L"隐藏此组件", false, false, true});
@@ -1708,6 +2176,28 @@ void DesktopWidgetsManager::ShowCardContextMenu(WidgetCard& card, POINT screenPt
         todos_.clear();
         SaveState();
         RenderCard(card, true);
+    } else if (cmd == 40) {
+        std::wstring nextText;
+        if (ShowNoteEditorModal(ctx_, hInstance_, isDark_, card.surface.Dpi(), noteTheme_, noteText_, nextText)) {
+            noteText_ = std::move(nextText);
+            noteUpdatedStr_ = NowTimeShort();
+            SaveState();
+            RenderCard(card, true);
+        }
+    } else if (cmd >= 41 && cmd <= 44) {
+        static const char* kThemes[4] = {"amber", "white", "mint", "sky"};
+        noteTheme_ = kThemes[cmd - 41];
+        SaveState();
+        RenderCard(card, true);
+    } else if (cmd == 45) {
+        noteText_.clear();
+        noteUpdatedStr_ = NowTimeShort();
+        SaveState();
+        RenderCard(card, true);
+    } else if (cmd == 50) {
+        MediaController::Instance().ActivateSourceApp();
+    } else if (cmd == 51) {
+        MediaController::Instance().CycleSession();
     } else if (cmd == 30) {
         ResetDefaultPositions();
     } else if (cmd == 31) {
@@ -1751,6 +2241,23 @@ void DesktopWidgetsManager::EnsureFonts() {
     mk(fontValCenter_, 10.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     mk(fontValRight_, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
     mk(fontPill_, 9.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    mk(fontMediaTitle_, 13.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    mk(fontMediaTitleL_, 15.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    mk(fontMediaTitleCenter_, 12.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    mk(fontMediaArtistCenter_, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    auto mkWrap = [&](ComPtr<IDWriteTextFormat>& out, float sz) {
+        if (out) return;
+        dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                             DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+        if (out) {
+            out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            out->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+    };
+    mkWrap(fontNoteBody_, 12.5f);
+    mkWrap(fontNoteBodyS_, 11.5f);
+    mkWrap(fontNoteBodyL_, 13.5f);
 }
 
 void DesktopWidgetsManager::ReleaseFonts() {
@@ -1758,6 +2265,12 @@ void DesktopWidgetsManager::ReleaseFonts() {
     fontTitle_.Reset(); fontBody_.Reset(); fontBodyL_.Reset(); fontSmall_.Reset();
     fontTiny_.Reset(); fontTinyCenter_.Reset(); fontDayNum_.Reset(); fontDayTag_.Reset();
     fontValCenter_.Reset(); fontValRight_.Reset(); fontPill_.Reset();
+    fontNoteBody_.Reset(); fontNoteBodyS_.Reset(); fontNoteBodyL_.Reset();
+    fontMediaTitle_.Reset(); fontMediaTitleL_.Reset();
+    fontMediaTitleCenter_.Reset(); fontMediaArtistCenter_.Reset();
+    cachedArtworkBmp_.Reset();
+    cachedArtworkHash_ = 0;
+    cachedArtworkRt_ = nullptr;
 }
 
 void DesktopWidgetsManager::DrawCardChrome(
@@ -2370,11 +2883,464 @@ void DesktopWidgetsManager::DrawTodoContent(
                   D2D1::RectF(12.0f, h - 22.0f, w - 12.0f, h - 8.0f), br);
 }
 
+void DesktopWidgetsManager::EnsureMediaArtworkBitmap(WidgetCard& card, const MediaSnapshot& media) {
+    ID2D1DCRenderTarget* rt = card.surface.RenderTarget();
+    if (!rt) return;
+    if (media.artworkHash == 0 || media.artworkBgra.empty() || media.artworkW <= 0 || media.artworkH <= 0) {
+        if (cachedArtworkRt_ == rt) {
+            cachedArtworkBmp_.Reset();
+            cachedArtworkHash_ = 0;
+        }
+        return;
+    }
+    if (cachedArtworkBmp_ && cachedArtworkRt_ == rt && cachedArtworkHash_ == media.artworkHash) return;
+    cachedArtworkBmp_.Reset();
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (SUCCEEDED(rt->CreateBitmap(
+            D2D1::SizeU(static_cast<UINT32>(media.artworkW), static_cast<UINT32>(media.artworkH)),
+            media.artworkBgra.data(),
+            static_cast<UINT32>(media.artworkW * 4),
+            &props,
+            &cachedArtworkBmp_)) && cachedArtworkBmp_) {
+        cachedArtworkHash_ = media.artworkHash;
+        cachedArtworkRt_ = rt;
+    }
+}
+
+void DesktopWidgetsManager::DrawNoteContent(
+    ID2D1DCRenderTarget* rt,
+    ID2D1SolidColorBrush* br,
+    WidgetCard& card,
+    float w, float h) {
+    // Locked tokens: preset=sequoia-glass, noteTheme=amber, notePaperStyle=header-tint, noteShowMeta=true
+    D2D1_COLOR_F hdrTint = isDark_ ? Rgba(92, 66, 24, 0.72f) : Rgba(255, 243, 199, 0.78f);
+    D2D1_COLOR_F accentIcon = Rgba(217, 119, 6, 1.0f);
+    if (noteTheme_ == "white") {
+        hdrTint = isDark_ ? Rgba(42, 49, 64, 0.70f) : Rgba(241, 245, 249, 0.80f);
+        accentIcon = Rgba(100, 116, 139, 1.0f);
+    } else if (noteTheme_ == "mint") {
+        hdrTint = isDark_ ? Rgba(19, 78, 58, 0.72f) : Rgba(209, 250, 229, 0.80f);
+        accentIcon = Rgba(5, 150, 105, 1.0f);
+    } else if (noteTheme_ == "sky") {
+        hdrTint = isDark_ ? Rgba(23, 62, 92, 0.72f) : Rgba(224, 242, 254, 0.80f);
+        accentIcon = Rgba(2, 132, 199, 1.0f);
+    }
+
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+    const D2D1_COLOR_F sep = isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.07f);
+    const float hdrH = 36.0f;
+    const float metaH = 26.0f;
+
+    // Clipped header-tint band inside card rounded rect
+    ComPtr<ID2D1RoundedRectangleGeometry> geo;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), kRadiusDip, kRadiusDip), &geo)) && geo) {
+        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get()), nullptr);
+        br->SetColor(hdrTint);
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, hdrH), br);
+        br->SetColor(sep);
+        rt->DrawLine(D2D1::Point2F(0.0f, hdrH - 0.5f), D2D1::Point2F(w, hdrH - 0.5f), br, 1.0f);
+        rt->PopLayer();
+    }
+
+    // Minimal note document glyph
+    const D2D1_RECT_F docRc = D2D1::RectF(14.0f, 11.5f, 25.0f, 24.5f);
+    br->SetColor(accentIcon);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(docRc, 2.0f, 2.0f), br, 1.5f);
+    rt->DrawLine(D2D1::Point2F(16.8f, 16.0f), D2D1::Point2F(22.2f, 16.0f), br, 1.2f);
+    rt->DrawLine(D2D1::Point2F(16.8f, 19.8f), D2D1::Point2F(20.6f, 19.8f), br, 1.2f);
+
+    br->SetColor(fg);
+    rt->DrawTextW(L"速记便签", 4, fontTitle_.Get(), D2D1::RectF(31.0f, 8.0f, 120.0f, 28.0f), br);
+
+    // Color swatches
+    static const char* kKeys[4] = {"amber", "white", "mint", "sky"};
+    static const D2D1_COLOR_F kCols[4] = {
+        Rgba(251, 191, 36), Rgba(226, 232, 240), Rgba(52, 211, 153), Rgba(56, 189, 248)
+    };
+    if (card.size == WidgetSize::S) {
+        int curIdx = 0;
+        for (int i = 0; i < 4; ++i) if (noteTheme_ == kKeys[i]) curIdx = i;
+        const float cx = w - 20.0f, cy = hdrH * 0.5f;
+        br->SetColor(kCols[curIdx]);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.5f, 5.5f), br);
+        br->SetColor(Rgba(0, 122, 255, 0.90f));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.2f, 6.2f), br, 1.3f);
+        card.hits.push_back({"note-cycle", D2D1::RectF(cx - 10.0f, cy - 10.0f, cx + 10.0f, cy + 10.0f), curIdx});
+    } else {
+        float dx = w - 18.0f;
+        const float cy = hdrH * 0.5f;
+        for (int i = 3; i >= 0; --i) {
+            const bool active = (noteTheme_ == kKeys[i]);
+            br->SetColor(kCols[i]);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dx, cy), 5.2f, 5.2f), br);
+            if (active) {
+                br->SetColor(Rgba(0, 122, 255, 0.95f));
+                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dx, cy), 6.4f, 6.4f), br, 1.4f);
+            } else {
+                br->SetColor(isDark_ ? Rgba(255, 255, 255, 0.25f) : Rgba(15, 23, 42, 0.16f));
+                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dx, cy), 5.2f, 5.2f), br, 1.0f);
+            }
+            card.hits.push_back({"note-dot", D2D1::RectF(dx - 8.0f, cy - 10.0f, dx + 8.0f, cy + 10.0f), i});
+            dx -= 17.0f;
+        }
+    }
+
+    // Body text (clickable to open multi-line Note Editor modal)
+    const D2D1_RECT_F bodyRc = D2D1::RectF(14.0f, hdrH + 9.0f, w - 14.0f, h - metaH - 6.0f);
+    IDWriteTextFormat* bodyFmt = (card.size == WidgetSize::S) ? fontNoteBodyS_.Get()
+                               : (card.size == WidgetSize::L ? fontNoteBodyL_.Get() : fontNoteBody_.Get());
+    if (noteText_.empty()) {
+        br->SetColor(muted);
+        rt->DrawTextW(L"点击输入随手记…", 8, bodyFmt, bodyRc, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    } else {
+        br->SetColor(fg);
+        rt->DrawTextW(noteText_.c_str(), static_cast<UINT32>(noteText_.size()), bodyFmt, bodyRc, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    card.hits.push_back({"note-edit", D2D1::RectF(10.0f, hdrH + 2.0f, w - 10.0f, h - metaH - 2.0f), 0});
+
+    // Bottom meta strip (locked: noteShowMeta=true)
+    const float metaTop = h - metaH;
+    br->SetColor(sep);
+    rt->DrawLine(D2D1::Point2F(14.0f, metaTop + 0.5f), D2D1::Point2F(w - 14.0f, metaTop + 0.5f), br, 0.8f);
+    br->SetColor(muted);
+    rt->DrawTextW(noteUpdatedStr_.c_str(), static_cast<UINT32>(noteUpdatedStr_.size()), fontTiny_.Get(),
+                  D2D1::RectF(14.0f, metaTop + 2.0f, w * 0.65f, h - 4.0f), br);
+    wchar_t cntBuf[24]{};
+    swprintf_s(cntBuf, L"%zu 字", noteText_.size());
+    rt->DrawTextW(cntBuf, static_cast<UINT32>(wcslen(cntBuf)), fontValRight_.Get(),
+                  D2D1::RectF(w * 0.55f, metaTop + 2.0f, w - 14.0f, h - 4.0f), br);
+}
+
+void DesktopWidgetsManager::DrawMediaContent(
+    ID2D1DCRenderTarget* rt,
+    ID2D1SolidColorBrush* br,
+    WidgetCard& card,
+    float w, float h,
+    const MediaSnapshot& media) {
+    const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+    const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+    const D2D1_COLOR_F appleBlue = Rgba(0, 122, 255, 1.0f);
+    const D2D1_COLOR_F trackBg = isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.11f);
+    const D2D1_COLOR_F chipBg = isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.055f);
+    const D2D1_COLOR_F chipBorder = isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f);
+
+    // Locked ambient-tint glow derived from current album artwork accent RGB
+    if (media.hasSession) {
+        ComPtr<ID2D1RoundedRectangleGeometry> geo;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(
+                D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), kRadiusDip, kRadiusDip), &geo)) && geo) {
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get()), nullptr);
+            D2D1_GRADIENT_STOP stops[2] = {
+                {0.0f, Rgba(media.accentR, media.accentG, media.accentB, isDark_ ? 0.28f : 0.20f)},
+                {1.0f, Rgba(media.accentR, media.accentG, media.accentB, 0.0f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> sc;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
+                ComPtr<ID2D1LinearGradientBrush> gb;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(w * 0.85f, h * 0.85f)),
+                        sc.Get(), &gb)) && gb) {
+                    rt->FillRectangle(D2D1::RectF(0, 0, w, h), gb.Get());
+                }
+            }
+            rt->PopLayer();
+        }
+    }
+
+    if (!media.hasSession) {
+        const float cx = w * 0.5f, cy = h * 0.5f - (card.size == WidgetSize::S ? 12.0f : 14.0f);
+        const D2D1_RECT_F badge = D2D1::RectF(14.0f, 12.0f, 92.0f, 31.0f);
+        br->SetColor(chipBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 9.5f, 9.5f), br);
+        br->SetColor(chipBorder);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 9.5f, 9.5f), br, 0.8f);
+        br->SetColor(muted);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(23.0f, 21.5f), 2.8f, 2.8f), br);
+        rt->DrawTextW(L"媒体控制", 4, fontTiny_.Get(), D2D1::RectF(30.0f, 12.0f, 88.0f, 31.0f), br);
+
+        const D2D1_RECT_F ico = D2D1::RectF(cx - 21.0f, cy - 21.0f, cx + 21.0f, cy + 21.0f);
+        br->SetColor(chipBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(ico, 12.0f, 12.0f), br);
+        br->SetColor(chipBorder);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(ico, 12.0f, 12.0f), br, 0.9f);
+        // Clean music note glyph
+        br->SetColor(muted);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 5.5f, cy + 7.5f), 3.6f, 2.8f), br);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 6.5f, cy + 5.5f), 3.6f, 2.8f), br);
+        rt->DrawLine(D2D1::Point2F(cx - 2.3f, cy + 7.0f), D2D1::Point2F(cx - 2.3f, cy - 8.0f), br, 1.8f);
+        rt->DrawLine(D2D1::Point2F(cx + 9.7f, cy + 5.0f), D2D1::Point2F(cx + 9.7f, cy - 10.5f), br, 1.8f);
+        rt->DrawLine(D2D1::Point2F(cx - 2.3f, cy - 8.0f), D2D1::Point2F(cx + 9.7f, cy - 10.5f), br, 2.2f);
+
+        br->SetColor(fg);
+        fontMediaTitleCenter_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        rt->DrawTextW(L"当前未播放媒体", 7, fontMediaTitleCenter_.Get(),
+                      D2D1::RectF(14.0f, cy + 28.0f, w - 14.0f, cy + 48.0f), br);
+        fontMediaTitleCenter_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (card.size != WidgetSize::S) {
+            br->SetColor(muted);
+            const wchar_t* sub = L"打开音乐软件或网页视频后自动同步";
+            rt->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), fontMediaArtistCenter_.Get(),
+                          D2D1::RectF(16.0f, cy + 50.0f, w - 16.0f, cy + 68.0f), br);
+        }
+        return;
+    }
+
+    auto drawArtwork = [&](const D2D1_RECT_F& rc, float rad) {
+        br->SetColor(Rgba(0, 0, 0, isDark_ ? 0.34f : 0.16f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.left, rc.top + 3.0f, rc.right, rc.bottom + 4.0f), rad, rad), br);
+        ComPtr<ID2D1RoundedRectangleGeometry> artGeo;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(rc, rad, rad), &artGeo)) && artGeo) {
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), artGeo.Get()), nullptr);
+            if (cachedArtworkBmp_ && cachedArtworkHash_ == media.artworkHash && cachedArtworkRt_ == rt) {
+                rt->DrawBitmap(cachedArtworkBmp_.Get(), rc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                DrawRoundedGradient(
+                    rt, rc, 0.0f,
+                    Rgba(media.accentR, media.accentG, media.accentB, 1.0f),
+                    Rgba((std::max)(0, media.accentR - 45), (std::max)(0, media.accentG - 35), (std::min)(255, media.accentB + 45), 1.0f),
+                    true);
+                const float mx = (rc.left + rc.right) * 0.5f;
+                const float my = (rc.top + rc.bottom) * 0.5f;
+                const float s = (rc.right - rc.left) / 72.0f;
+                br->SetColor(Rgba(255, 255, 255, 0.88f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx - 6.0f * s, my + 8.0f * s), 4.2f * s, 3.3f * s), br);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx + 7.5f * s, my + 5.8f * s), 4.2f * s, 3.3f * s), br);
+                rt->DrawLine(D2D1::Point2F(mx - 2.3f * s, my + 7.5f * s), D2D1::Point2F(mx - 2.3f * s, my - 9.0f * s), br, 2.0f * s);
+                rt->DrawLine(D2D1::Point2F(mx + 11.2f * s, my + 5.2f * s), D2D1::Point2F(mx + 11.2f * s, my - 11.5f * s), br, 2.0f * s);
+                rt->DrawLine(D2D1::Point2F(mx - 2.3f * s, my - 9.0f * s), D2D1::Point2F(mx + 11.2f * s, my - 11.5f * s), br, 2.6f * s);
+            }
+            rt->PopLayer();
+        }
+        br->SetColor(Rgba(255, 255, 255, isDark_ ? 0.22f : 0.45f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), br, 0.85f);
+    };
+
+    auto drawEq = [&](float rx, float cy) {
+        const float hs[3] = {media.isPlaying ? 9.0f : 3.5f, media.isPlaying ? 12.0f : 3.5f, media.isPlaying ? 7.0f : 3.5f};
+        br->SetColor(appleBlue);
+        for (int i = 0; i < 3; ++i) {
+            const float x = rx - (2 - i) * 5.0f;
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 1.3f, cy + 5.5f - hs[i], x + 1.3f, cy + 5.5f), 1.3f, 1.3f), br);
+        }
+    };
+
+    auto drawTransport = [&](float cx, float cy, float priR, bool compact) {
+        const float gap = compact ? 30.0f : 38.0f;
+        const float prevX = cx - gap, nextX = cx + gap;
+        br->SetColor(fg);
+        // Prev icon
+        rt->FillRectangle(D2D1::RectF(prevX - 6.0f, cy - 5.5f, prevX - 4.0f, cy + 5.5f), br);
+        ComPtr<ID2D1PathGeometry> pGeo;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&pGeo)) && pGeo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(pGeo->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(prevX - 3.5f, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(prevX + 5.5f, cy - 5.5f));
+                sink->AddLine(D2D1::Point2F(prevX + 5.5f, cy + 5.5f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                rt->FillGeometry(pGeo.Get(), br);
+            }
+        }
+        // Primary circle Play/Pause
+        br->SetColor(appleBlue);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), priR, priR), br);
+        br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        if (media.isPlaying) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 4.8f, cy - 5.8f, cx - 1.5f, cy + 5.8f), 1.0f, 1.0f), br);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 1.5f, cy - 5.8f, cx + 4.8f, cy + 5.8f), 1.0f, 1.0f), br);
+        } else {
+            ComPtr<ID2D1PathGeometry> playGeo;
+            if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&playGeo)) && playGeo) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(playGeo->Open(&sink)) && sink) {
+                    sink->BeginFigure(D2D1::Point2F(cx - 3.8f, cy - 6.2f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(cx + 6.2f, cy));
+                    sink->AddLine(D2D1::Point2F(cx - 3.8f, cy + 6.2f));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    rt->FillGeometry(playGeo.Get(), br);
+                }
+            }
+        }
+        // Next icon
+        br->SetColor(fg);
+        rt->FillRectangle(D2D1::RectF(nextX + 4.0f, cy - 5.5f, nextX + 6.0f, cy + 5.5f), br);
+        ComPtr<ID2D1PathGeometry> nGeo;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&nGeo)) && nGeo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(nGeo->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(nextX + 3.5f, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(nextX - 5.5f, cy - 5.5f));
+                sink->AddLine(D2D1::Point2F(nextX - 5.5f, cy + 5.5f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                rt->FillGeometry(nGeo.Get(), br);
+            }
+        }
+        card.hits.push_back({"media-prev", D2D1::RectF(prevX - 13.0f, cy - 14.0f, prevX + 13.0f, cy + 14.0f), 0});
+        card.hits.push_back({"media-toggle", D2D1::RectF(cx - priR - 3.0f, cy - priR - 3.0f, cx + priR + 3.0f, cy + priR + 3.0f), 0});
+        card.hits.push_back({"media-next", D2D1::RectF(nextX - 13.0f, cy - 14.0f, nextX + 13.0f, cy + 14.0f), 0});
+    };
+
+    auto drawAppVolume = [&](float x0, float yCenter, float barW) {
+        const float iconX = x0 + 6.0f;
+        br->SetColor(media.appMuted ? Rgba(239, 68, 68, 0.92f) : muted);
+        // Tiny speaker glyph
+        rt->FillRectangle(D2D1::RectF(iconX - 4.8f, yCenter - 2.3f, iconX - 1.8f, yCenter + 2.3f), br);
+        ComPtr<ID2D1PathGeometry> sp;
+        if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&sp)) && sp) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(sp->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(iconX - 2.0f, yCenter - 2.2f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(iconX + 1.8f, yCenter - 5.0f));
+                sink->AddLine(D2D1::Point2F(iconX + 1.8f, yCenter + 5.0f));
+                sink->AddLine(D2D1::Point2F(iconX - 2.0f, yCenter + 2.2f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                rt->FillGeometry(sp.Get(), br);
+            }
+        }
+        if (media.appMuted) {
+            rt->DrawLine(D2D1::Point2F(iconX + 3.2f, yCenter - 3.0f), D2D1::Point2F(iconX + 7.2f, yCenter + 3.0f), br, 1.3f);
+            rt->DrawLine(D2D1::Point2F(iconX + 7.2f, yCenter - 3.0f), D2D1::Point2F(iconX + 3.2f, yCenter + 3.0f), br, 1.3f);
+        } else {
+            rt->DrawLine(D2D1::Point2F(iconX + 4.0f, yCenter - 2.4f), D2D1::Point2F(iconX + 4.0f, yCenter + 2.4f), br, 1.2f);
+        }
+        card.hits.push_back({"media-mute", D2D1::RectF(x0 - 2.0f, yCenter - 11.0f, x0 + 16.0f, yCenter + 11.0f), 0});
+
+        const float bx = x0 + 18.0f;
+        const float effVol = media.appMuted ? 0.0f : std::clamp(media.appVolume, 0.0f, 1.0f);
+        const D2D1_RECT_F trRc = D2D1::RectF(bx, yCenter - 2.0f, bx + barW, yCenter + 2.0f);
+        br->SetColor(trackBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(trRc, 2.0f, 2.0f), br);
+        if (effVol > 0.01f) {
+            br->SetColor(isDark_ ? Rgba(147, 197, 253, 0.92f) : Rgba(100, 116, 139, 0.78f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, yCenter - 2.0f, bx + barW * effVol, yCenter + 2.0f), 2.0f, 2.0f), br);
+        }
+        card.hits.push_back({"media-vol", D2D1::RectF(bx - 2.0f, yCenter - 10.0f, bx + barW + 2.0f, yCenter + 10.0f), 0});
+    };
+
+    const std::wstring titleText = media.title.empty() ? L"正在播放" : media.title;
+    const std::wstring artistText = media.artist.empty() ? media.sourceDisplayName : media.artist;
+    const double ratio = (media.durationSec > 0.5) ? std::clamp(media.positionSec / media.durationSec, 0.0, 1.0) : 0.0;
+
+    if (card.size == WidgetSize::S) {
+        drawArtwork(D2D1::RectF(14.0f, 14.0f, 66.0f, 66.0f), 10.0f);
+        card.hits.push_back({"media-jump", D2D1::RectF(14.0f, 14.0f, 66.0f, 66.0f), 0});
+        drawEq(w - 16.0f, 24.0f);
+        const std::wstring srcShort = media.sourceDisplayName;
+        br->SetColor(muted);
+        rt->DrawTextW(srcShort.c_str(), static_cast<UINT32>(srcShort.size()), fontTiny_.Get(),
+                      D2D1::RectF(74.0f, 40.0f, w - 12.0f, 58.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        card.hits.push_back({"media-source", D2D1::RectF(72.0f, 36.0f, w - 10.0f, 62.0f), 0});
+
+        br->SetColor(fg);
+        rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitleCenter_.Get(),
+                      D2D1::RectF(14.0f, 74.0f, w - 14.0f, 94.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        br->SetColor(muted);
+        rt->DrawTextW(artistText.c_str(), static_cast<UINT32>(artistText.size()), fontSmall_.Get(),
+                      D2D1::RectF(14.0f, 94.0f, w - 14.0f, 111.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        card.hits.push_back({"media-jump", D2D1::RectF(12.0f, 72.0f, w - 12.0f, 112.0f), 0});
+        drawTransport(w * 0.5f, 136.0f, 15.0f, true);
+        return;
+    }
+
+    // Header badge for M & L
+    std::wstring badgeTxt = media.sourceDisplayName;
+    if (media.sessionCount >= 2) badgeTxt += L" · " + std::to_wstring(media.sessionCount) + L"源";
+    const float badgeW = (std::min)(148.0f, (std::max)(74.0f, static_cast<float>(badgeTxt.size()) * 10.0f + 26.0f));
+    const D2D1_RECT_F badgeRc = D2D1::RectF(14.0f, 12.0f, 14.0f + badgeW, 31.0f);
+    br->SetColor(chipBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 9.5f, 9.5f), br);
+    br->SetColor(chipBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(badgeRc, 9.5f, 9.5f), br, 0.8f);
+    br->SetColor(media.isPlaying ? Rgba(16, 185, 129, 1.0f) : Rgba(148, 163, 184, 1.0f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(23.5f, 21.5f), 2.8f, 2.8f), br);
+    br->SetColor(muted);
+    rt->DrawTextW(badgeTxt.c_str(), static_cast<UINT32>(badgeTxt.size()), fontTiny_.Get(),
+                  D2D1::RectF(30.5f, 12.0f, badgeRc.right - 6.0f, 31.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    card.hits.push_back({"media-source", badgeRc, 0});
+    drawEq(w - 16.0f, 21.5f);
+
+    if (card.size == WidgetSize::L) {
+        const float artSz = 152.0f;
+        const float artL = (w - artSz) * 0.5f;
+        const D2D1_RECT_F artRc = D2D1::RectF(artL, 42.0f, artL + artSz, 42.0f + artSz);
+        drawArtwork(artRc, 16.0f);
+        card.hits.push_back({"media-jump", artRc, 0});
+
+        br->SetColor(fg);
+        rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitleL_.Get(),
+                      D2D1::RectF(18.0f, 202.0f, w - 18.0f, 224.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        br->SetColor(muted);
+        rt->DrawTextW(artistText.c_str(), static_cast<UINT32>(artistText.size()), fontMediaArtistCenter_.Get(),
+                      D2D1::RectF(20.0f, 224.0f, w - 20.0f, 242.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        card.hits.push_back({"media-jump", D2D1::RectF(18.0f, 200.0f, w - 18.0f, 244.0f), 0});
+
+        const D2D1_RECT_F pBar = D2D1::RectF(22.0f, 254.0f, w - 22.0f, 258.0f);
+        br->SetColor(trackBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pBar, 2.0f, 2.0f), br);
+        br->SetColor(appleBlue);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pBar.left, pBar.top, pBar.left + (pBar.right - pBar.left) * static_cast<float>(ratio), pBar.bottom), 2.0f, 2.0f), br);
+        card.hits.push_back({"media-seek", D2D1::RectF(pBar.left, pBar.top - 8.0f, pBar.right, pBar.bottom + 8.0f), 0});
+        const std::wstring tCur = FormatMediaTime(media.positionSec);
+        const std::wstring tDur = FormatMediaTime(media.durationSec);
+        br->SetColor(muted);
+        rt->DrawTextW(tCur.c_str(), static_cast<UINT32>(tCur.size()), fontTiny_.Get(), D2D1::RectF(22.0f, 260.0f, 80.0f, 274.0f), br);
+        rt->DrawTextW(tDur.c_str(), static_cast<UINT32>(tDur.size()), fontValRight_.Get(), D2D1::RectF(w - 80.0f, 260.0f, w - 22.0f, 274.0f), br);
+
+        drawTransport(w * 0.5f, 294.0f, 17.5f, false);
+        if (media.hasAppVolume) {
+            drawAppVolume(w * 0.5f - 62.0f, 328.0f, 106.0f);
+        }
+        return;
+    }
+
+    // M size (350 x 168 DIP)
+    const D2D1_RECT_F artRc = D2D1::RectF(14.0f, 39.0f, 88.0f, 113.0f);
+    drawArtwork(artRc, 12.0f);
+    card.hits.push_back({"media-jump", artRc, 0});
+
+    br->SetColor(fg);
+    rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitle_.Get(),
+                  D2D1::RectF(101.0f, 39.0f, w - 14.0f, 61.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    br->SetColor(muted);
+    rt->DrawTextW(artistText.c_str(), static_cast<UINT32>(artistText.size()), fontSmall_.Get(),
+                  D2D1::RectF(101.0f, 61.0f, w - 14.0f, 77.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    card.hits.push_back({"media-jump", D2D1::RectF(100.0f, 38.0f, w - 14.0f, 78.0f), 0});
+
+    drawTransport(146.0f, 97.0f, 15.5f, true);
+    if (media.hasAppVolume) {
+        drawAppVolume(236.0f, 97.0f, 78.0f);
+    }
+
+    // Locked: mediaShowProgress=true
+    const D2D1_RECT_F pBar = D2D1::RectF(14.0f, 128.0f, w - 14.0f, 132.0f);
+    br->SetColor(trackBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(pBar, 2.0f, 2.0f), br);
+    br->SetColor(appleBlue);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pBar.left, pBar.top, pBar.left + (pBar.right - pBar.left) * static_cast<float>(ratio), pBar.bottom), 2.0f, 2.0f), br);
+    card.hits.push_back({"media-seek", D2D1::RectF(pBar.left, pBar.top - 8.0f, pBar.right, pBar.bottom + 8.0f), 0});
+    const std::wstring tCur = FormatMediaTime(media.positionSec);
+    const std::wstring tDur = FormatMediaTime(media.durationSec);
+    br->SetColor(muted);
+    rt->DrawTextW(tCur.c_str(), static_cast<UINT32>(tCur.size()), fontTiny_.Get(), D2D1::RectF(14.0f, 136.0f, 74.0f, 152.0f), br);
+    rt->DrawTextW(tDur.c_str(), static_cast<UINT32>(tDur.size()), fontValRight_.Get(), D2D1::RectF(w - 74.0f, 136.0f, w - 14.0f, 152.0f), br);
+}
+
 void DesktopWidgetsManager::RenderCard(WidgetCard& card, bool updateWindow) {
     if (!card.surface.RenderTarget()) return;
     EnsureFonts();
     if (!card.brush) {
         card.surface.RenderTarget()->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &card.brush);
+    }
+    if (card.kind == WidgetKind::Media) {
+        EnsureMediaArtworkBitmap(card, mediaSnap_);
     }
     ID2D1DCRenderTarget* rt = card.surface.BeginDraw();
     if (!rt) return;
@@ -2393,6 +3359,8 @@ void DesktopWidgetsManager::RenderCard(WidgetCard& card, bool updateWindow) {
         case WidgetKind::Weather: DrawWeatherContent(rt, card.brush.Get(), card, w, h, weather_); break;
         case WidgetKind::Monitor: DrawMonitorContent(rt, card.brush.Get(), card, w, h, mon_); break;
         case WidgetKind::Todo:    DrawTodoContent(rt, card.brush.Get(), card, w, h); break;
+        case WidgetKind::Note:    DrawNoteContent(rt, card.brush.Get(), card, w, h); break;
+        case WidgetKind::Media:   DrawMediaContent(rt, card.brush.Get(), card, w, h, mediaSnap_); break;
     }
 
     card.surface.EndDrawAndPresent(updateWindow);
@@ -2445,7 +3413,29 @@ bool DesktopWidgetsManager::RenderPreviewShowcase(HINSTANCE hInstance, bool isDa
         {L"同步顶部天气位置", false},
     };
 
-    auto drawAt = [&](float x, float y, float w, float h, WidgetKind k, WidgetSize sz) {
+    noteText_ = L"今日待办：\n• 核对 Dock 分组抽屉秒切手感\n• 验收便签与媒体控制卡片样式\n• 晚间整理项目发布包";
+    noteTheme_ = "amber";
+    noteUpdatedStr_ = L"刚刚更新";
+
+    MediaSnapshot sampleMedia;
+    sampleMedia.hasSession = true;
+    sampleMedia.isPlaying = true;
+    sampleMedia.sessionCount = 2;
+    sampleMedia.title = L"夏夜海风与钢琴";
+    sampleMedia.artist = L"久石让 · 精选辑";
+    sampleMedia.sourceDisplayName = L"QQ音乐";
+    sampleMedia.positionSec = 104.0;
+    sampleMedia.durationSec = 248.0;
+    sampleMedia.hasAppVolume = true;
+    sampleMedia.appVolume = 0.72f;
+    sampleMedia.accentR = 14;
+    sampleMedia.accentG = 165;
+    sampleMedia.accentB = 233;
+
+    MediaSnapshot idleMedia;
+    idleMedia.hasSession = false;
+
+    auto drawAt = [&](float x, float y, float w, float h, WidgetKind k, WidgetSize sz, const MediaSnapshot* ms = nullptr) {
         WidgetCard tmp;
         tmp.kind = k;
         tmp.size = sz;
@@ -2455,24 +3445,17 @@ bool DesktopWidgetsManager::RenderPreviewShowcase(HINSTANCE hInstance, bool isDa
         else if (k == WidgetKind::Weather) DrawWeatherContent(rt, br.Get(), tmp, w, h, wx);
         else if (k == WidgetKind::Monitor) DrawMonitorContent(rt, br.Get(), tmp, w, h, mon);
         else if (k == WidgetKind::Todo) DrawTodoContent(rt, br.Get(), tmp, w, h);
+        else if (k == WidgetKind::Note) DrawNoteContent(rt, br.Get(), tmp, w, h);
+        else if (k == WidgetKind::Media) DrawMediaContent(rt, br.Get(), tmp, w, h, ms ? *ms : sampleMedia);
         rt->SetTransform(D2D1::Matrix3x2F::Identity());
     };
 
-    // Left: Clock (L) showing full month calendar with holidays & solar terms
-    drawAt(28.0f, 34.0f, 350.0f, 350.0f, WidgetKind::Clock, WidgetSize::L);
-    // Top-right: Weather (M)
-    drawAt(396.0f, 34.0f, 350.0f, 168.0f, WidgetKind::Weather, WidgetSize::M);
-    // Bottom-right: Monitor (M) - ZERO refresh rate
-    drawAt(396.0f, 216.0f, 350.0f, 168.0f, WidgetKind::Monitor, WidgetSize::M);
-    // Far-right: authentic 168px Todo (S) + Weather Unset privacy card (S)
-    drawAt(762.0f, 34.0f, 168.0f, 168.0f, WidgetKind::Todo, WidgetSize::S);
-    WeatherSnapshot wxUnset;
-    wxUnset.locationMode = LocationMode::Unset;
-    WidgetCard tmpW; tmpW.kind = WidgetKind::Weather; tmpW.size = WidgetSize::S;
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(762.0f, 216.0f));
-    DrawCardChrome(rt, br.Get(), D2D1::RectF(0, 0, 168.0f, 168.0f), isDark);
-    DrawWeatherContent(rt, br.Get(), tmpW, 168.0f, 168.0f, wxUnset);
-    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    // Showcase the 2 new locked v2 cards across L / M / S + idle state
+    drawAt(28.0f, 34.0f, 350.0f, 350.0f, WidgetKind::Media, WidgetSize::L, &sampleMedia);
+    drawAt(396.0f, 34.0f, 350.0f, 168.0f, WidgetKind::Note, WidgetSize::M);
+    drawAt(396.0f, 216.0f, 350.0f, 168.0f, WidgetKind::Media, WidgetSize::M, &sampleMedia);
+    drawAt(762.0f, 34.0f, 168.0f, 168.0f, WidgetKind::Note, WidgetSize::S);
+    drawAt(762.0f, 216.0f, 168.0f, 168.0f, WidgetKind::Media, WidgetSize::S, &idleMedia);
 
     surf.EndDrawAndPresent(false);
     const bool ok = SUCCEEDED(surf.SavePng(pngPath));

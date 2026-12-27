@@ -12,6 +12,7 @@
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
 #include "sys/calendar_weather.h"
+#include "sys/media_controller.h"
 
 namespace dg {
 
@@ -20,6 +21,8 @@ enum class WidgetKind {
     Weather = 1,
     Monitor = 2,
     Todo = 3,
+    Note = 4,
+    Media = 5,
 };
 
 enum class WidgetSize {
@@ -166,6 +169,9 @@ private:
     void DrawWeatherContent(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, WidgetCard& card, float w, float h, const WeatherSnapshot& wx);
     void DrawMonitorContent(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, WidgetCard& card, float w, float h, const MonitorSnapshot& mon);
     void DrawTodoContent(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, WidgetCard& card, float w, float h);
+    void DrawNoteContent(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, WidgetCard& card, float w, float h);
+    void DrawMediaContent(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, WidgetCard& card, float w, float h, const MediaSnapshot& media);
+    void EnsureMediaArtworkBitmap(WidgetCard& card, const MediaSnapshot& media);
 
     D2DContext& ctx_;
     HINSTANCE hInstance_ = nullptr;
@@ -178,8 +184,19 @@ private:
     int calYearOffset_ = 0;
     int calMonthOffset_ = 0;
 
-    WidgetCard cards_[4];
+    WidgetCard cards_[6];
     std::vector<WidgetTodoItem> todos_;
+
+    // Sticky Note state (persisted in widgets-state.json, default locked tokens: amber + header-tint)
+    std::wstring noteText_;
+    std::string noteTheme_ = "amber";
+    std::wstring noteUpdatedStr_ = L"刚刚更新";
+
+    // SMTC Media artwork cache
+    MediaSnapshot mediaSnap_{};
+    uint64_t cachedArtworkHash_ = 0;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> cachedArtworkBmp_;
+    ID2D1DCRenderTarget* cachedArtworkRt_ = nullptr;
 
     // 0.8s dwell full-text preview tooltip for truncated Todo items
     LayeredSurface todoTipSurface_;
@@ -213,6 +230,13 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontValCenter_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontValRight_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontPill_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontNoteBody_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontNoteBodyS_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontNoteBodyL_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMediaTitle_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMediaTitleL_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMediaTitleCenter_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fontMediaArtistCenter_;
 
     static constexpr float kUnitDip = 168.0f;
     static constexpr float kGapDip = 14.0f;
