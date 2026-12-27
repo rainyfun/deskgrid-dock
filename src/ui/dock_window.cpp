@@ -2979,6 +2979,10 @@ void DockWindow::ToggleOrganizerPopup(const std::string& initialGroup) {
     OrganizerPopupCallbacks cbs;
     cbs.onOrganizeAll = [this]() {
         if (DesktopOrganizer::Instance().OrganizeDesktopAll(config_.settings.organizeStorageDir) > 0) {
+            PinSnapshotEntries();
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
             forceRedraw_ = true;
             RenderFrame(true);
         }
@@ -2986,19 +2990,7 @@ void DockWindow::ToggleOrganizerPopup(const std::string& initialGroup) {
     cbs.onRestoreAll = [this]() {
         const auto entries = DesktopOrganizer::Instance().Entries();
         if (DesktopOrganizer::Instance().RestoreAllToDesktop() > 0) {
-            bool cfgChanged = false;
-            config_.items.erase(std::remove_if(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
-                const std::wstring ip = AppLauncher::Utf8ToWide(it.path);
-                for (const auto& e : entries) {
-                    if (_wcsicmp(ip.c_str(), e.archivedPath.c_str()) == 0) {
-                        cfgChanged = true;
-                        return true;
-                    }
-                }
-                return false;
-            }), config_.items.end());
-            if (cfgChanged) {
-                SaveNativeConfig();
+            if (PurgeOrganizedItems(entries)) {
                 ReloadConfig(config_);
             } else {
                 forceRedraw_ = true;
@@ -3274,6 +3266,54 @@ void DockWindow::ReportRenderDurationMs(double renderMs) {
 
 void DockWindow::SaveNativeConfig() {
     ConfigStore::SaveToPath(ConfigStore::DefaultNativeBackupConfigPath(), config_);
+}
+
+bool DockWindow::PurgeOrganizedItems(const std::vector<OrganizedEntry>& entries) {
+    auto norm = [](std::wstring s) {
+        for (auto& ch : s) {
+            if (ch == L'/') ch = L'\\';
+            ch = static_cast<wchar_t>(towlower(ch));
+        }
+        return s;
+    };
+    std::error_code ec;
+    const size_t before = config_.items.size();
+    config_.items.erase(std::remove_if(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+        const std::wstring ip = norm(AppLauncher::Utf8ToWide(it.path));
+        for (const auto& e : entries) {
+            if (it.id == "org_" + e.id) return true;
+            if (!e.archivedPath.empty() && ip == norm(e.archivedPath)) return true;
+        }
+        if (it.id.rfind("org_", 0) == 0 && !ip.empty() && !std::filesystem::exists(ip, ec)) return true;
+        return false;
+    }), config_.items.end());
+    const bool changed = config_.items.size() != before;
+    if (changed) SaveNativeConfig();
+    return changed;
+}
+
+void DockWindow::PinSnapshotEntries() {
+    const auto ids = DesktopOrganizer::Instance().TakeSnapshotPinnedIds();
+    bool changed = false;
+    for (const auto& id : ids) {
+        const auto* e = DesktopOrganizer::Instance().FindById(id);
+        if (!e) continue;
+        const bool exists = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+            return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), e->archivedPath.c_str()) == 0;
+        });
+        if (exists) continue;
+        DockItem item;
+        item.id = "org_" + e->id;
+        item.type = "app";
+        item.name = AppLauncher::WideToUtf8(e->displayName);
+        item.path = AppLauncher::WideToUtf8(e->archivedPath);
+        config_.items.push_back(std::move(item));
+        changed = true;
+    }
+    if (changed) {
+        SaveNativeConfig();
+        ReloadConfig(config_);
+    }
 }
 
 void DockWindow::StepFrame(double dtSeconds) {

@@ -106,6 +106,10 @@ public:
     const std::vector<std::string>& LeftToolOrder() const { return config_.settings.leftToolOrder; }
     const std::vector<std::string>& RightStackOrder() const { return config_.settings.rightStackOrder; }
     const std::vector<DockItem>& CurrentItems() const { return config_.items; }
+    // Remove Dock items that point at organized entries (by id or path) or at vanished "org_" files.
+    bool PurgeOrganizedItems(const std::vector<OrganizedEntry>& entries);
+    // Re-add Dock items for entries re-pinned from the remembered last-session snapshot.
+    void PinSnapshotEntries();
     const LayeredSurface& Surface() const { return surface_; }
 
 private:

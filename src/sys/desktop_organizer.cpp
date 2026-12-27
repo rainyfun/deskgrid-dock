@@ -723,7 +723,43 @@ void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileNam
     PlaceDesktopIconAtClientPoint(fileName, clientPt);
 }
 
+std::string DesktopOrganizer::SessionKey(const std::wstring& pathOrName) {
+    return AppLauncher::WideToUtf8(NormalizeLower(std::filesystem::path(pathOrName).filename().wstring()));
+}
+
+void DesktopOrganizer::RecordSession(const OrganizedEntry& e) {
+    const std::string key = SessionKey(e.originalPath);
+    if (key.empty()) return;
+    lastSession_.erase(std::remove_if(lastSession_.begin(), lastSession_.end(),
+        [&](const SessionRecord& r) { return r.key == key; }), lastSession_.end());
+    if (e.customGroup.empty() && !e.pinnedToDock) return; // nothing worth remembering
+    lastSession_.push_back({key, e.customGroup, e.pinnedToDock});
+}
+
+void DesktopOrganizer::ApplySession(OrganizedEntry& e) {
+    const std::string key = SessionKey(e.originalPath);
+    auto it = std::find_if(lastSession_.begin(), lastSession_.end(),
+        [&](const SessionRecord& r) { return r.key == key; });
+    if (it == lastSession_.end()) return;
+    if (!it->customGroup.empty() &&
+        std::find(customGroups_.begin(), customGroups_.end(), it->customGroup) != customGroups_.end()) {
+        e.customGroup = it->customGroup;
+    }
+    if (it->pinnedToDock) {
+        e.pinnedToDock = true;
+        snapshotPinnedIds_.push_back(e.id);
+    }
+    lastSession_.erase(it);
+}
+
+std::vector<std::string> DesktopOrganizer::TakeSnapshotPinnedIds() {
+    std::vector<std::string> out;
+    out.swap(snapshotPinnedIds_);
+    return out;
+}
+
 void DesktopOrganizer::LoadManifest() {
+    lastSession_.clear();
     entries_.clear();
     customGroups_.clear();
     dockPinnedGroups_.clear();
@@ -757,6 +793,16 @@ void DesktopOrganizer::LoadManifest() {
                         dockPinnedGroups_.push_back(gs);
                     }
                 }
+            }
+        }
+        if (root.contains("lastSession") && root["lastSession"].is_array()) {
+            for (const auto& r : root["lastSession"]) {
+                if (!r.is_object()) continue;
+                SessionRecord rec;
+                rec.key = r.value("key", "");
+                rec.customGroup = r.value("customGroup", "");
+                rec.pinnedToDock = r.value("pinnedToDock", false);
+                if (!rec.key.empty()) lastSession_.push_back(std::move(rec));
             }
         }
         if (!root.contains("entries") || !root["entries"].is_array()) return;
@@ -814,8 +860,13 @@ bool DesktopOrganizer::SaveManifest() const {
     for (const auto& g : dockPinnedGroups_) {
         pinnedArr.push_back(g);
     }
+    json sessionArr = json::array();
+    for (const auto& r : lastSession_) {
+        sessionArr.push_back({{"key", r.key}, {"customGroup", r.customGroup}, {"pinnedToDock", r.pinnedToDock}});
+    }
     json root = {
         {"version", 2},
+        {"lastSession", std::move(sessionArr)},
         {"customGroups", std::move(groupsArr)},
         {"dockPinnedGroups", std::move(pinnedArr)},
         {"entries", std::move(arr)},
@@ -1057,6 +1108,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
             }
 
             if (MoveFileCrossVolumeSafe(p, dstPath)) {
+                ApplySession(e);
                 entries_.push_back(std::move(e));
                 ++moved;
             } else {
@@ -1074,6 +1126,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
         RunElevatedMoveBatch(batch);
         for (auto& item : pendingElevated) {
             if (std::filesystem::exists(item.to, ec)) {
+                ApplySession(item.entry);
                 entries_.push_back(std::move(item.entry));
                 ++moved;
             }
@@ -1150,6 +1203,8 @@ bool DesktopOrganizer::ArchiveSinglePath(
     e.desktopX = dx;
     e.desktopY = dy;
     e.pinnedToDock = pinToDock;
+    ApplySession(e);
+    if (pinToDock) e.pinnedToDock = true;
 
     entries_.push_back(e);
     outEntry = std::move(e);
@@ -1170,6 +1225,7 @@ bool DesktopOrganizer::RestoreEntryById(
     if (it == entries_.end()) return false;
 
     const OrganizedEntry copy = *it;
+    RecordSession(copy);
     std::filesystem::path dstParent = std::filesystem::path(copy.originalPath).parent_path();
     if (dstParent.empty()) dstParent = UserDesktopDir();
     const std::wstring fileName = std::filesystem::path(copy.originalPath).filename().wstring();
@@ -1452,6 +1508,7 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     int restored = 0;
 
     for (const auto& e : entries_) {
+        RecordSession(e);
         std::filesystem::path dstParent = std::filesystem::path(e.originalPath).parent_path();
         if (dstParent.empty()) dstParent = userDesk;
         const std::wstring fileName = std::filesystem::path(e.originalPath).filename().wstring();

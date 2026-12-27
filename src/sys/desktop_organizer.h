@@ -30,6 +30,14 @@ struct OrganizedEntry {
     std::string customGroup;
 };
 
+// Remembered state of an organized item at the moment it was restored to the desktop,
+// so re-organizing it later brings back its group and Dock pin automatically.
+struct SessionRecord {
+    std::string key; // lower-cased original file name
+    std::string customGroup;
+    bool pinnedToDock = false;
+};
+
 class DesktopOrganizer {
 public:
     static DesktopOrganizer& Instance();
@@ -112,6 +120,9 @@ public:
     bool RegisterExistingArchivedPath(const std::wstring& archivedPath);
 
     int RestoreAllToDesktop();
+    // Ids of entries re-pinned from the last-session snapshot; caller adds them to the Dock.
+    std::vector<std::string> TakeSnapshotPinnedIds();
+    const std::vector<SessionRecord>& LastSession() const { return lastSession_; }
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
     void SyncPinnedStates(const std::vector<std::wstring>& dockPaths);
 
@@ -122,6 +133,12 @@ private:
     static std::wstring NormalizeLower(const std::wstring& s);
     static bool SamePath(const std::wstring& a, const std::wstring& b);
 
+    static std::string SessionKey(const std::wstring& pathOrName);
+    void RecordSession(const OrganizedEntry& e);
+    void ApplySession(OrganizedEntry& e);
+
+    std::vector<SessionRecord> lastSession_;
+    std::vector<std::string> snapshotPinnedIds_;
     std::vector<OrganizedEntry> entries_;
     std::vector<std::string> customGroups_;
     std::vector<std::string> dockPinnedGroups_;

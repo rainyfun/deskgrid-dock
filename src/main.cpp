@@ -1229,7 +1229,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     menubar.Destroy();
     dg::TaskbarShield::Instance().Restore();
     if (!dg::DesktopOrganizer::Instance().Entries().empty()) {
+        const auto exitEntries = dg::DesktopOrganizer::Instance().Entries();
         const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        if (restored > 0) dock.PurgeOrganizedItems(exitEntries);
         dg::Logger::Instance().Info("Restored " + std::to_string(restored) + " organized desktop items on exit");
     }
     dock.Destroy();

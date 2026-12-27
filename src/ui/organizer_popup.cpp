@@ -914,9 +914,15 @@ void OrganizerPopup::ShowActionsMenu(POINT screenPt) {
         if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
                                     L"新建自定义分组", L"", newGroup)) {
             const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(newGroup));
-            if (!trimmed.empty() && DesktopOrganizer::Instance().AddCustomGroup(trimmed)) {
-                activeCustomGroup_ = trimmed;
-                RefreshEntries(true);
+            if (!trimmed.empty()) {
+                // AddCustomGroup returns false when the name already exists; in that case
+                // just jump to the existing group instead of silently doing nothing.
+                DesktopOrganizer::Instance().AddCustomGroup(trimmed);
+                const auto& groups = DesktopOrganizer::Instance().CustomGroups();
+                if (std::find(groups.begin(), groups.end(), trimmed) != groups.end()) {
+                    activeCustomGroup_ = trimmed;
+                    RefreshEntries(true);
+                }
             }
         }
         if (visible_ && surface_.Handle()) {
