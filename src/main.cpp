@@ -1221,13 +1221,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     UnregisterHotKey(nullptr, kHotkeyOpenSettings);
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
     UnregisterHotKey(nullptr, kHotkeySpotlight);
-    // Strict shutdown order: stop background file indexer -> destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> destroy Dock.
+    // Strict shutdown order: stop background file indexer -> destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> restore organized desktop items -> destroy Dock.
     dg::FileIndex::Instance().Stop();
     spotlightWin.Destroy();
     settingsWin.Destroy();
     widgets.Destroy();
     menubar.Destroy();
     dg::TaskbarShield::Instance().Restore();
+    if (!dg::DesktopOrganizer::Instance().Entries().empty()) {
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        dg::Logger::Instance().Info("Restored " + std::to_string(restored) + " organized desktop items on exit");
+    }
     dock.Destroy();
 
     if (comOwned) OleUninitialize();
