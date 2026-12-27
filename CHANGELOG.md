@@ -9,6 +9,14 @@
 ### Added
 - **项目文档体系**：补齐 `README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`LICENSE` 及 `.github/` Issue 与 Pull Request 模板。
 - **退出自动还原桌面**：程序退出时自动还原所有已收纳的桌面图标（`d33a19e`）。
+- **收纳状态记忆**：每次还原（全部还原、单个还原、拖出到桌面、退出自动还原）都会记录文件的自定义分组与 Dock 固定状态，保存在 `organizer-manifest.json` 的 `lastSession` 字段；再次收纳同名文件时自动回到原分组并重新固定到 Dock。
+
+### Fixed
+- 修复「全部还原」及退出自动还原后，Dock 中仍残留已还原应用的问题：现在按条目 id 与路径（忽略大小写与斜杠）匹配清理，并清除指向已不存在文件的收纳项。
+- 修复新建分组时输入已存在的分组名，点击确定无任何反应的问题：现在会直接切换到该分组。
+
+### Known Limitations
+- Dock 右键「新建窗口」本质是再次启动该应用，仅对支持多开的应用有效；Notepad++、VS Code、Chrome / Edge、Firefox 等需要特定命令行参数才能多开的应用暂不支持。
 
 ## [1.0.0] - 2026-12-27
 
