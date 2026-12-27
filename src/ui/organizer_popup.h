@@ -24,6 +24,7 @@ struct OrganizerPopupCallbacks {
     std::function<void(const std::string& id, std::optional<POINT> dropScreenPt)> onRestoreSingle;
     std::function<void(const OrganizedEntry&)> onLaunchEntry;
     std::function<bool(POINT screenPt)> isScreenPointOnDock;
+    std::function<void()> onPinnedGroupsChanged;
     std::function<void()> onClosed;
 };
 
@@ -40,7 +41,8 @@ public:
         HWND dockHwnd,
         POINT anchorCenterScreen,
         bool isDark,
-        OrganizerPopupCallbacks callbacks);
+        OrganizerPopupCallbacks callbacks,
+        const std::string& initialGroup = "");
 
     void RefreshEntries(bool repaint = true);
     void UpdateTheme(bool isDark);
@@ -108,8 +110,14 @@ private:
     float scrollY_ = 0.0f;
 
     int pressTileIdx_ = -1;
+    int dragCurIdx_ = -1;
+    OrganizedEntry draggedEntry_{};
+    int dropGroupIdx_ = -1;
     POINT pressScreenPt_{};
     bool draggingTile_ = false;
+    int pressGroupIdx_ = -1;
+    int dragGroupTargetIdx_ = -1;
+    bool draggingGroup_ = false;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTitle_;

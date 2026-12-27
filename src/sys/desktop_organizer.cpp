@@ -726,6 +726,7 @@ void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileNam
 void DesktopOrganizer::LoadManifest() {
     entries_.clear();
     customGroups_.clear();
+    dockPinnedGroups_.clear();
     const auto mp = ManifestPath();
     if (mp.empty()) return;
     std::error_code ec;
@@ -742,6 +743,18 @@ void DesktopOrganizer::LoadManifest() {
                     const std::string gs = g.get<std::string>();
                     if (!gs.empty() && std::find(customGroups_.begin(), customGroups_.end(), gs) == customGroups_.end()) {
                         customGroups_.push_back(gs);
+                    }
+                }
+            }
+        }
+        if (root.contains("dockPinnedGroups") && root["dockPinnedGroups"].is_array()) {
+            for (const auto& g : root["dockPinnedGroups"]) {
+                if (g.is_string()) {
+                    const std::string gs = g.get<std::string>();
+                    if (!gs.empty() &&
+                        std::find(customGroups_.begin(), customGroups_.end(), gs) != customGroups_.end() &&
+                        std::find(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), gs) == dockPinnedGroups_.end()) {
+                        dockPinnedGroups_.push_back(gs);
                     }
                 }
             }
@@ -797,7 +810,16 @@ bool DesktopOrganizer::SaveManifest() const {
     for (const auto& g : customGroups_) {
         groupsArr.push_back(g);
     }
-    json root = {{"version", 2}, {"customGroups", std::move(groupsArr)}, {"entries", std::move(arr)}};
+    json pinnedArr = json::array();
+    for (const auto& g : dockPinnedGroups_) {
+        pinnedArr.push_back(g);
+    }
+    json root = {
+        {"version", 2},
+        {"customGroups", std::move(groupsArr)},
+        {"dockPinnedGroups", std::move(pinnedArr)},
+        {"entries", std::move(arr)},
+    };
     const std::string text = root.dump(2);
 
     const std::filesystem::path tmp = mp.wstring() + L".tmp";
@@ -834,6 +856,9 @@ bool DesktopOrganizer::RenameCustomGroup(const std::string& oldName, const std::
     if (it == customGroups_.end()) return false;
     if (std::find(customGroups_.begin(), customGroups_.end(), newName) != customGroups_.end()) return false;
     *it = newName;
+    for (auto& p : dockPinnedGroups_) {
+        if (p == oldName) p = newName;
+    }
     for (auto& e : entries_) {
         if (e.customGroup == oldName) e.customGroup = newName;
     }
@@ -845,8 +870,89 @@ bool DesktopOrganizer::DeleteCustomGroup(const std::string& groupName) {
     auto it = std::find(customGroups_.begin(), customGroups_.end(), groupName);
     if (it == customGroups_.end()) return false;
     customGroups_.erase(it);
+    dockPinnedGroups_.erase(
+        std::remove(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), groupName),
+        dockPinnedGroups_.end());
     for (auto& e : entries_) {
         if (e.customGroup == groupName) e.customGroup.clear();
+    }
+    SaveManifest();
+    return true;
+}
+
+bool DesktopOrganizer::IsGroupPinnedToDock(const std::string& groupName) const {
+    return std::find(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), groupName) != dockPinnedGroups_.end();
+}
+
+bool DesktopOrganizer::SetGroupPinnedToDock(const std::string& groupName, bool pinned) {
+    if (groupName.empty()) return false;
+    auto it = std::find(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), groupName);
+    if (pinned) {
+        if (std::find(customGroups_.begin(), customGroups_.end(), groupName) == customGroups_.end()) {
+            return false;
+        }
+        if (it != dockPinnedGroups_.end()) return false;
+        dockPinnedGroups_.push_back(groupName);
+        // Keep pinned groups in customGroups_ order for predictable Dock placement
+        std::vector<std::string> ordered;
+        ordered.reserve(dockPinnedGroups_.size());
+        for (const auto& g : customGroups_) {
+            if (std::find(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), g) != dockPinnedGroups_.end()) {
+                ordered.push_back(g);
+            }
+        }
+        dockPinnedGroups_ = std::move(ordered);
+        SaveManifest();
+        return true;
+    } else {
+        if (it == dockPinnedGroups_.end()) return false;
+        dockPinnedGroups_.erase(it);
+        SaveManifest();
+        return true;
+    }
+}
+
+bool DesktopOrganizer::ReorderEntriesByIds(const std::vector<std::string>& orderedIds) {
+    if (orderedIds.size() < 2) return false;
+    std::vector<size_t> slots;
+    std::unordered_map<std::string, OrganizedEntry> byId;
+    slots.reserve(orderedIds.size());
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (std::find(orderedIds.begin(), orderedIds.end(), entries_[i].id) != orderedIds.end()) {
+            slots.push_back(i);
+            byId[entries_[i].id] = entries_[i];
+        }
+    }
+    if (slots.size() != orderedIds.size()) return false;
+    bool changed = false;
+    for (size_t k = 0; k < slots.size(); ++k) {
+        auto found = byId.find(orderedIds[k]);
+        if (found == byId.end()) return false;
+        if (entries_[slots[k]].id != found->second.id) {
+            entries_[slots[k]] = std::move(found->second);
+            changed = true;
+        }
+    }
+    if (changed) SaveManifest();
+    return changed;
+}
+
+bool DesktopOrganizer::ReorderCustomGroup(size_t fromIdx, size_t toIdx) {
+    if (fromIdx >= customGroups_.size() || toIdx >= customGroups_.size() || fromIdx == toIdx) {
+        return false;
+    }
+    std::string moved = std::move(customGroups_[fromIdx]);
+    customGroups_.erase(customGroups_.begin() + static_cast<ptrdiff_t>(fromIdx));
+    customGroups_.insert(customGroups_.begin() + static_cast<ptrdiff_t>(toIdx), std::move(moved));
+    if (!dockPinnedGroups_.empty()) {
+        std::vector<std::string> ordered;
+        ordered.reserve(dockPinnedGroups_.size());
+        for (const auto& g : customGroups_) {
+            if (std::find(dockPinnedGroups_.begin(), dockPinnedGroups_.end(), g) != dockPinnedGroups_.end()) {
+                ordered.push_back(g);
+            }
+        }
+        dockPinnedGroups_ = std::move(ordered);
     }
     SaveManifest();
     return true;

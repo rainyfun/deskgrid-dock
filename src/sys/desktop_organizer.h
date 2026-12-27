@@ -59,6 +59,7 @@ public:
 
     const std::vector<OrganizedEntry>& Entries() const { return entries_; }
     const std::vector<std::string>& CustomGroups() const { return customGroups_; }
+    const std::vector<std::string>& DockPinnedGroups() const { return dockPinnedGroups_; }
     size_t CountByCategory(OrganizeCategory cat) const;
     size_t CountByCustomGroup(const std::string& groupName) const;
     const OrganizedEntry* FindById(const std::string& id) const;
@@ -68,6 +69,10 @@ public:
     bool RenameCustomGroup(const std::string& oldName, const std::string& newName);
     bool DeleteCustomGroup(const std::string& groupName);
     bool SetEntryCustomGroup(const std::string& entryId, const std::string& groupName);
+    bool IsGroupPinnedToDock(const std::string& groupName) const;
+    bool SetGroupPinnedToDock(const std::string& groupName, bool pinned);
+    bool ReorderEntriesByIds(const std::vector<std::string>& orderedIds);
+    bool ReorderCustomGroup(size_t fromIdx, size_t toIdx);
 
     int OrganizeDesktopAll(const std::string& configuredStorageDir);
     bool ArchiveSinglePath(
@@ -118,6 +123,7 @@ private:
 
     std::vector<OrganizedEntry> entries_;
     std::vector<std::string> customGroups_;
+    std::vector<std::string> dockPinnedGroups_;
 };
 
 } // namespace dg

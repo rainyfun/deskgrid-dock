@@ -29,6 +29,7 @@
 #include "ui/dock_window.h"
 #include "ui/desktop_widgets.h"
 #include "ui/folder_stack_popup.h"
+#include "ui/group_drawer_popup.h"
 #include "ui/menubar_window.h"
 #include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
@@ -298,6 +299,15 @@ int RunRenderFolderStackPreview(HINSTANCE hInstance, const std::wstring& outPath
     return ok ? 0 : 5;
 }
 
+int RunRenderGroupDrawerPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
+    dg::D2DContext ctx;
+    if (FAILED(ctx.Initialize())) return 2;
+    dg::GroupDrawerPopup gp(ctx);
+    const bool ok = gp.RenderPreview(hInstance, forceDark, outPath);
+    WriteStdoutLine(nlohmann::json{{"ok", ok}}.dump() + "\n");
+    return ok ? 0 : 5;
+}
+
 int RunRenderWidgetsPreview(HINSTANCE hInstance, const std::wstring& outPath, bool forceDark) {
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) return 2;
@@ -378,6 +388,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderSettingsPreview = false;
     bool renderOrganizerPreview = false;
     bool renderFolderStackPreview = false;
+    bool renderGroupDrawerPreview = false;
     bool renderWidgetsPreview = false;
     bool renderSpotlightPreview = false;
     bool previewFolderSplit = false;
@@ -415,6 +426,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-folder-stack-preview" && i + 1 < argc) {
                 renderFolderStackPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-group-drawer-preview" && i + 1 < argc) {
+                renderGroupDrawerPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--render-widgets-preview" && i + 1 < argc) {
                 renderWidgetsPreview = true;
@@ -522,6 +536,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (renderFolderStackPreview) {
         const int rc = RunRenderFolderStackPreview(hInstance, previewPath, forceDark);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
+    if (renderGroupDrawerPreview) {
+        const int rc = RunRenderGroupDrawerPreview(hInstance, previewPath, forceDark);
         if (comOwned) OleUninitialize();
         return rc;
     }

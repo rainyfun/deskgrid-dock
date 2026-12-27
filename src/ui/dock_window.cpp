@@ -370,6 +370,9 @@ constexpr int kDockActRename = 2;
 constexpr int kDockActRemove = 3;
 constexpr int kDockActNewWin = 4;
 constexpr int kDockActOpenSettings = 5;
+constexpr int kGroupActOpen = 10;
+constexpr int kGroupActManage = 11;
+constexpr int kGroupActUnpin = 12;
 
 void DrawLiquidGlassMenuCard(
     ID2D1DCRenderTarget* rt,
@@ -718,6 +721,73 @@ int ShowDockItemGlassMenu(
             ctx, hInstance,
             L"DeskGridNativeV2_DockItemGlassMenu",
             L"DockMenu",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &DockCtxMenuWndProc,
+            &st))) {
+        return 0;
+    }
+    st.surface.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
+    st.openedAt = GetTickCount64();
+    st.wasOutsideDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    st.Render(true);
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), DockCtxMenuState::kTimerOutside, 20, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(st.surface.Handle(), DockCtxMenuState::kTimerOutside);
+    st.surface.Destroy();
+    return st.selectedId;
+}
+
+int ShowGroupStackGlassMenu(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    HWND owner,
+    POINT screenPt,
+    bool isDark) {
+    DockCtxMenuState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.items.push_back({kGroupActOpen, L"打开分组"});
+    st.items.push_back({kGroupActManage, L"在收纳箱中管理…"});
+    st.items.push_back({0, L"", true});
+    st.items.push_back({kGroupActUnpin, L"从 Dock 栏移出", false, true});
+    st.ComputeLayout();
+
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcMonitor = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+    const int pxW = static_cast<int>(std::ceil(st.winW * scale));
+    const int pxH = static_cast<int>(std::ceil(st.winH * scale));
+    const int margin = static_cast<int>(std::round(8.0f * scale));
+    const int shPad = static_cast<int>(std::round(DockCtxMenuState::kShadowPad * scale));
+
+    int x = screenPt.x - pxW / 2;
+    int y = screenPt.y - pxH + shPad - static_cast<int>(std::round(8.0f * scale));
+    x = std::clamp(x, static_cast<int>(mi.rcMonitor.left) + margin - shPad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - pxW - margin + shPad));
+    y = std::clamp(y, static_cast<int>(mi.rcMonitor.top) + margin - shPad,
+                   (std::max)(static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom) - pxH - margin + shPad));
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_GroupStackGlassMenu",
+            L"GroupMenu",
             x, y, pxW, pxH,
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             &DockCtxMenuWndProc,
@@ -1946,6 +2016,10 @@ void DockWindow::Destroy() {
         organizerPopup_->Destroy();
         organizerPopup_.reset();
     }
+    if (groupDrawerPopup_) {
+        groupDrawerPopup_->Destroy();
+        groupDrawerPopup_.reset();
+    }
     if (folderStackPopup_) {
         folderStackPopup_->Destroy();
         folderStackPopup_.reset();
@@ -2066,8 +2140,8 @@ std::vector<int> DockWindow::DividerIndices() const {
     if (appStartIndex_ > 0 && appStartIndex_ < n) {
         divs.push_back(appStartIndex_);
     }
-    if (folderHubIndex_ > appStartIndex_ && folderHubIndex_ < n) {
-        divs.push_back(folderHubIndex_);
+    if (groupStackStartIndex_ > appStartIndex_ && groupStackStartIndex_ < n) {
+        divs.push_back(groupStackStartIndex_);
     }
     const int trashIdx = folderHubIndex_ + 1;
     if (trashIdx > folderHubIndex_ && trashIdx < n) {
@@ -2160,7 +2234,20 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
     }
     appEndIndex_ = static_cast<int>(slots_.size());
 
-    // Zone 3 (Single classic-blue Folder Hub gathering ALL folders & documents)
+    // Zone 3a (Multi-Stack pinned Organizer groups placed right beside the classic-blue Folder Hub)
+    groupStackStartIndex_ = static_cast<int>(slots_.size());
+    for (const auto& gName : DesktopOrganizer::Instance().DockPinnedGroups()) {
+        if (gName.empty()) continue;
+        SlotState gs;
+        gs.id = "__group_stack__" + gName;
+        gs.groupName = gName;
+        gs.displayName = AppLauncher::Utf8ToWide(gName);
+        gs.isGroupStack = true;
+        gs.target.id = gs.id;
+        slots_.push_back(std::move(gs));
+    }
+
+    // Zone 3b (Single classic-blue Folder Hub gathering ALL folders & documents)
     folderHubIndex_ = static_cast<int>(slots_.size());
     SlotState hub;
     hub.id = "__folder_hub__";
@@ -2268,6 +2355,33 @@ void DockWindow::UploadIcons() {
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;
+        slot.groupThumbs.clear();
+        if (slot.isGroupStack) {
+            ID2D1DCRenderTarget* rt = surface_.RenderTarget();
+            if (rt) {
+                const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f,
+                    96.0f);
+                const auto& entries = DesktopOrganizer::Instance().Entries();
+                for (const auto& e : entries) {
+                    if (slot.groupThumbs.size() >= 4) break;
+                    if (e.category != OrganizeCategory::App || e.customGroup != slot.groupName) continue;
+                    const IconPixels px = IconLoader::LoadFromPath(e.archivedPath, 64);
+                    if (!px.HasVisiblePixels()) continue;
+                    ComPtr<ID2D1Bitmap> bmp;
+                    if (SUCCEEDED(rt->CreateBitmap(
+                            D2D1::SizeU(static_cast<UINT32>(px.width), static_cast<UINT32>(px.height)),
+                            px.bgra.data(),
+                            static_cast<UINT32>(px.width * 4),
+                            &props,
+                            &bmp)) && bmp) {
+                        slot.groupThumbs.push_back(std::move(bmp));
+                    }
+                }
+            }
+            continue;
+        }
         if (IsSystemSlot(slot)) continue; // custom vector-rendered macOS icons
 
         const IconPixels px = IconLoader::LoadForDockItem(slot.id, slot.target.launchPath, peakPx);
@@ -2313,7 +2427,7 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
     } else {
         preferredIconSize_ = std::clamp(static_cast<double>(config_.settings.iconSize), magnify::MIN_ICON_SIZE, 96.0);
         preferredMaxScale_ = std::clamp(config_.settings.magnifyScale, 1.0, 2.2);
-        maxSpanRatio_ = std::clamp(config_.settings.dockMaxSpanRatio, 0.55, 0.85);
+        maxSpanRatio_ = std::clamp(config_.settings.dockMaxSpanRatio, 0.55, 0.94);
         const float nextOp = static_cast<float>(std::clamp(config_.settings.dockGlassOpacity, 0.55, 0.98));
         if (std::abs(nextOp - shelfGlassOpacity_) > 0.004f) {
             shelfGlassOpacity_ = nextOp;
@@ -2361,6 +2475,9 @@ void DockWindow::SetDarkTheme(bool isDark) {
     themeOverrideDark_ = isDark;
     if (organizerPopup_) {
         organizerPopup_->UpdateTheme(isDark_);
+    }
+    if (groupDrawerPopup_) {
+        groupDrawerPopup_->UpdateTheme(isDark_);
     }
     if (folderStackPopup_) {
         folderStackPopup_->UpdateTheme(isDark_);
@@ -2708,7 +2825,87 @@ void DockWindow::HandleDroppedFilesOnDock(const std::vector<std::wstring>& paths
     }
 }
 
-void DockWindow::ToggleOrganizerPopup() {
+void DockWindow::OpenGroupDrawerPopup(int slotIdx) {
+    if (!surface_.Handle() || slotIdx < 0 || slotIdx >= static_cast<int>(slots_.size())) return;
+    const auto& slot = slots_[static_cast<size_t>(slotIdx)];
+    if (!slot.isGroupStack) return;
+    if (!groupDrawerPopup_) {
+        groupDrawerPopup_ = std::make_unique<GroupDrawerPopup>(ctx_);
+    }
+    const RECT shelf = ComputeDockShelfScreenRect();
+    const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+    const double winDipW = static_cast<double>(surface_.Width()) / scale;
+    const auto divs = DividerIndices();
+    std::vector<double> curSizes;
+    curSizes.reserve(slots_.size());
+    for (const auto& st : slots_) curSizes.push_back(st.currentSize);
+    const auto centers = magnify::CentersFromSizes(curSizes, winDipW * 0.5, divs);
+    POINT anchor{static_cast<LONG>(std::lround(centers[static_cast<size_t>(slotIdx)] * scale)), 0};
+    ClientToScreen(surface_.Handle(), &anchor);
+    anchor.y = shelf.top;
+
+    GroupDrawerCallbacks gCbs;
+    gCbs.onLaunchEntry = [](const OrganizedEntry& e) {
+        ShellExecuteW(nullptr, L"open", e.archivedPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    gCbs.onPinToDock = [this](const OrganizedEntry& e) {
+        const bool exists = std::any_of(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+            return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), e.archivedPath.c_str()) == 0;
+        });
+        if (!exists) {
+            DockItem item;
+            item.id = "org_" + e.id;
+            item.type = "app";
+            item.name = AppLauncher::WideToUtf8(e.displayName);
+            item.path = AppLauncher::WideToUtf8(e.archivedPath);
+            config_.items.push_back(std::move(item));
+            DesktopOrganizer::Instance().SetPinnedStateForPath(e.archivedPath, true);
+            SaveNativeConfig();
+            ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+        }
+    };
+    gCbs.onRestoreSingle = [this](const std::string& id) {
+        std::wstring archivedPath;
+        if (const auto* found = DesktopOrganizer::Instance().FindById(id)) {
+            archivedPath = found->archivedPath;
+        }
+        if (DesktopOrganizer::Instance().RestoreEntryById(id, std::nullopt)) {
+            bool cfgChanged = false;
+            if (!archivedPath.empty()) {
+                const size_t before = config_.items.size();
+                config_.items.erase(std::remove_if(config_.items.begin(), config_.items.end(), [&](const DockItem& it) {
+                    return _wcsicmp(AppLauncher::Utf8ToWide(it.path).c_str(), archivedPath.c_str()) == 0;
+                }), config_.items.end());
+                cfgChanged = (config_.items.size() != before);
+            }
+            if (cfgChanged) {
+                SaveNativeConfig();
+            }
+            ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+        }
+    };
+    gCbs.onOpenOrganizer = [this](const std::string& gName) {
+        ToggleOrganizerPopup(gName);
+    };
+    gCbs.onEntriesChanged = [this]() {
+        ReloadConfig(config_);
+        if (organizerPopup_ && organizerPopup_->IsVisible()) {
+            organizerPopup_->RefreshEntries(true);
+        }
+    };
+
+    groupDrawerPopup_->ToggleOrShowGroup(hInstance_, anchor, isDark_, slot.groupName, std::move(gCbs));
+    forceRedraw_ = true;
+    RenderFrame(true);
+}
+
+void DockWindow::ToggleOrganizerPopup(const std::string& initialGroup) {
     if (!surface_.Handle()) return;
     if (!organizerPopup_) {
         organizerPopup_ = std::make_unique<OrganizerPopup>(ctx_);
@@ -2806,12 +3003,18 @@ void DockWindow::ToggleOrganizerPopup() {
     cbs.isScreenPointOnDock = [this](POINT sp) {
         return ClassifyDropZone(sp) == DockDropZone::AppZone;
     };
+    cbs.onPinnedGroupsChanged = [this]() {
+        ReloadConfig(config_);
+        if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+            groupDrawerPopup_->RefreshIfVisible();
+        }
+    };
     cbs.onClosed = [this]() {
         forceRedraw_ = true;
         RenderFrame(true);
     };
 
-    organizerPopup_->ToggleAt(hInstance_, surface_.Handle(), anchor, isDark_, std::move(cbs));
+    organizerPopup_->ToggleAt(hInstance_, surface_.Handle(), anchor, isDark_, std::move(cbs), initialGroup);
 }
 
 void DockWindow::HandleDroppedFilesOnTrash(const std::vector<std::wstring>& paths) {
@@ -3316,7 +3519,8 @@ void DockWindow::OnForegroundCheckTick() {
         const bool dragHoverAny =
             trashDragHover_ || organizerDragHover_ || folderHubDragHover_ || dockZoneDragHover_;
         const bool hubVisible =
-            (folderStackPopup_ && folderStackPopup_->IsVisible());
+            (folderStackPopup_ && folderStackPopup_->IsVisible()) ||
+            (groupDrawerPopup_ && groupDrawerPopup_->IsVisible());
         const bool busyUi =
             (windowSwitcher_ && windowSwitcher_->ContainsScreenPoint(curPt)) ||
             (organizerPopup_ && organizerPopup_->IsVisible()) ||
@@ -4110,6 +4314,11 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         return;
     }
 
+    if (slot.isGroupStack) {
+        OpenGroupDrawerPopup(idx);
+        return;
+    }
+
     if (slot.isFolderHub) {
         OpenFolderHubPopup(/*toggleIfVisible=*/true);
         return;
@@ -4190,6 +4399,31 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const double dipY = static_cast<double>(py) / surface_.Scale();
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
+        return;
+    }
+
+    if (slots_[static_cast<size_t>(idx)].isGroupStack) {
+        pressSlotIndex_ = -1;
+        HideWindowSwitcher();
+        const std::string gName = slots_[static_cast<size_t>(idx)].groupName;
+        POINT screenPt{px, py};
+        ClientToScreen(surface_.Handle(), &screenPt);
+        const int act = ShowGroupStackGlassMenu(ctx_, hInstance_, surface_.Handle(), screenPt, isDark_);
+        pressSlotIndex_ = -1;
+        if (act == kGroupActOpen) {
+            OpenGroupDrawerPopup(idx);
+        } else if (act == kGroupActManage) {
+            ToggleOrganizerPopup(gName);
+        } else if (act == kGroupActUnpin) {
+            if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible() && groupDrawerPopup_->ActiveGroup() == gName) {
+                groupDrawerPopup_->Hide();
+            }
+            DesktopOrganizer::Instance().SetGroupPinnedToDock(gName, false);
+            ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+        }
         return;
     }
 
@@ -5289,6 +5523,64 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get());
             solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.30f) : ColorFromRgba(70, 78, 92, 0.40f));
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), outerR * 0.34f, outerR * 0.34f), solidBrush_.Get(), 0.9f);
+        } else if (s.isGroupStack) {
+            // Frosted 2x2 Multi-Stack mini-grid icon (locked sequoia-glass tokens)
+            const float pad = sz * 0.04f;
+            const D2D1_RECT_F sq = D2D1::RectF(
+                iconRect.left + pad, iconRect.top + pad,
+                iconRect.right - pad, iconRect.bottom - pad);
+            const float bodySz = sq.right - sq.left;
+            const float rad = bodySz * 0.23f;
+
+            solidBrush_->SetColor(ColorFromRgba(0, 0, 0, isDark_ ? 0.30f : 0.14f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left, sq.top + 1.6f, sq.right, sq.bottom + 1.8f), rad, rad),
+                solidBrush_.Get());
+
+            solidBrush_->SetColor(isDark_
+                ? ColorFromRgba(44, 52, 68, 0.88f)
+                : ColorFromRgba(248, 250, 252, 0.90f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(sq, rad, rad), solidBrush_.Get());
+
+            const float innerPad = bodySz * 0.14f;
+            const float gap = bodySz * 0.09f;
+            const float cellSz = (bodySz - innerPad * 2.0f - gap) * 0.5f;
+            const float cellRad = cellSz * 0.24f;
+            for (int ti = 0; ti < 4; ++ti) {
+                const int col = ti % 2;
+                const int row = ti / 2;
+                const float lx = sq.left + innerPad + static_cast<float>(col) * (cellSz + gap);
+                const float ly = sq.top + innerPad + static_cast<float>(row) * (cellSz + gap);
+                const D2D1_RECT_F tile = D2D1::RectF(lx, ly, lx + cellSz, ly + cellSz);
+                if (static_cast<size_t>(ti) < s.groupThumbs.size() && s.groupThumbs[static_cast<size_t>(ti)]) {
+                    solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.08f) : ColorFromRgba(255, 255, 255, 0.72f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(tile, cellRad, cellRad), solidBrush_.Get());
+                    rt->DrawBitmap(
+                        s.groupThumbs[static_cast<size_t>(ti)].Get(),
+                        D2D1::RectF(tile.left + 0.6f, tile.top + 0.6f, tile.right - 0.6f, tile.bottom - 0.6f),
+                        1.0f,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.12f) : ColorFromRgba(15, 23, 42, 0.09f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(tile, cellRad, cellRad), solidBrush_.Get());
+                }
+            }
+
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(255, 255, 255, 0.22f) : ColorFromRgba(255, 255, 255, 0.90f));
+            rt->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(sq.left + 0.7f, sq.top + 0.7f, sq.right - 0.7f, sq.bottom - 0.7f),
+                                  rad - 0.7f, rad - 0.7f),
+                solidBrush_.Get(), 1.0f);
+            solidBrush_->SetColor(isDark_ ? ColorFromRgba(0, 0, 0, 0.35f) : ColorFromRgba(15, 23, 42, 0.10f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(sq, rad, rad), solidBrush_.Get(), 0.8f);
+
+            const bool isOpen = (groupDrawerPopup_ && groupDrawerPopup_->IsVisible() &&
+                                 groupDrawerPopup_->ActiveGroup() == s.groupName);
+            if (isOpen && !isDraggedTop) {
+                const float dotY = shelfBottom - 6.0f;
+                solidBrush_->SetColor(ColorFromRgba(0, 122, 255, 1.0f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, dotY), 2.5f, 2.5f), solidBrush_.Get());
+            }
         } else if (s.isFolderHub) {
             const bool isOpen = (folderStackPopup_ && folderStackPopup_->IsVisible());
             DrawFolderStackVector(rt, iconRect, s.displayName, isOpen);

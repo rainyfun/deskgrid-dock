@@ -53,6 +53,7 @@ constexpr UINT kCmdNewGroupAndMove = 4;
 constexpr UINT kCmdClearGroup = 5;
 constexpr UINT kCmdGroupMoveBase = 100;
 
+constexpr UINT kCmdGroupTogglePin = 3;
 constexpr UINT kCmdGroupRename = 1;
 constexpr UINT kCmdGroupDelete = 2;
 
@@ -633,13 +634,14 @@ void OrganizerPopup::ToggleAt(
     HWND dockHwnd,
     POINT anchorCenterScreen,
     bool isDark,
-    OrganizerPopupCallbacks callbacks) {
-    if (visible_) {
+    OrganizerPopupCallbacks callbacks,
+    const std::string& initialGroup) {
+    if (visible_ && initialGroup.empty()) {
         Hide();
         return;
     }
     // Debounce click-outside close immediately followed by click-on-Dock-icon reopen!
-    if (GetTickCount64() - lastClosedAt_ < 280) {
+    if (!visible_ && initialGroup.empty() && GetTickCount64() - lastClosedAt_ < 280) {
         return;
     }
 
@@ -650,7 +652,15 @@ void OrganizerPopup::ToggleAt(
     previewMode_ = false;
     scrollY_ = 0.0f;
     pressTileIdx_ = -1;
+    dragCurIdx_ = -1;
+    dropGroupIdx_ = -1;
     draggingTile_ = false;
+    pressGroupIdx_ = -1;
+    dragGroupTargetIdx_ = -1;
+    draggingGroup_ = false;
+    if (!initialGroup.empty()) {
+        activeCustomGroup_ = initialGroup;
+    }
 
     HMONITOR mon = MonitorFromPoint(anchorCenterScreen, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
@@ -724,6 +734,11 @@ void OrganizerPopup::Hide() {
     if (dragGhost_) dragGhost_->Hide();
     draggingTile_ = false;
     pressTileIdx_ = -1;
+    dragCurIdx_ = -1;
+    dropGroupIdx_ = -1;
+    pressGroupIdx_ = -1;
+    dragGroupTargetIdx_ = -1;
+    draggingGroup_ = false;
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
@@ -915,7 +930,10 @@ void OrganizerPopup::ShowActionsMenu(POINT screenPt) {
 
 void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT screenPt) {
     KillTimer(surface_.Handle(), kTimerOutside);
+    const bool isPinned = DesktopOrganizer::Instance().IsGroupPinnedToDock(groupName);
     const UINT cmd = RunOrgGlassMenu(ctx_, hInstance_, isDark_, surface_.Dpi(), screenPt, {
+        {kCmdGroupTogglePin, isPinned ? L"取消固定到 Dock 栏旁" : L"固定到 Dock 栏旁"},
+        {0, L"", true},
         {kCmdGroupRename, L"重命名分组…"},
         {0, L"", true},
         {kCmdGroupDelete, L"删除分组", false, true},
@@ -925,7 +943,12 @@ void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT sc
         SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
     }
 
-    if (cmd == kCmdGroupRename) {
+    if (cmd == kCmdGroupTogglePin) {
+        if (DesktopOrganizer::Instance().SetGroupPinnedToDock(groupName, !isPinned)) {
+            if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+            Render(true);
+        }
+    } else if (cmd == kCmdGroupRename) {
         KillTimer(surface_.Handle(), kTimerOutside);
         std::wstring nextName;
         if (ShowOrganizerInputModal(ctx_, hInstance_, isDark_, surface_.Dpi(),
@@ -934,6 +957,7 @@ void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT sc
             const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(nextName));
             if (!trimmed.empty() && DesktopOrganizer::Instance().RenameCustomGroup(groupName, trimmed)) {
                 if (activeCustomGroup_ == groupName) activeCustomGroup_ = trimmed;
+                if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
                 RefreshEntries(true);
             }
         }
@@ -944,6 +968,7 @@ void OrganizerPopup::ShowGroupContextMenu(const std::string& groupName, POINT sc
     } else if (cmd == kCmdGroupDelete) {
         if (DesktopOrganizer::Instance().DeleteCustomGroup(groupName)) {
             if (activeCustomGroup_ == groupName) activeCustomGroup_.clear();
+            if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
             RefreshEntries(true);
         }
     }
@@ -986,6 +1011,7 @@ void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT scre
         RefreshEntries(true);
     } else if (cmd == kCmdClearGroup) {
         DesktopOrganizer::Instance().SetEntryCustomGroup(entry.id, "");
+        if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
         RefreshEntries(true);
     } else if (cmd == kCmdNewGroupAndMove) {
         KillTimer(surface_.Handle(), kTimerOutside);
@@ -995,6 +1021,7 @@ void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT scre
             const std::string trimmed = TrimUtf8(AppLauncher::WideToUtf8(newGroup));
             if (!trimmed.empty()) {
                 DesktopOrganizer::Instance().SetEntryCustomGroup(entry.id, trimmed);
+                if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
                 RefreshEntries(true);
             }
         }
@@ -1005,6 +1032,7 @@ void OrganizerPopup::ShowTileContextMenu(const OrganizedEntry& entry, POINT scre
     } else if (cmd >= kCmdGroupMoveBase && cmd < kCmdGroupMoveBase + customGroups_.size()) {
         const std::string targetGroup = customGroups_[cmd - kCmdGroupMoveBase];
         DesktopOrganizer::Instance().SetEntryCustomGroup(entry.id, targetGroup);
+        if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
         RefreshEntries(true);
     }
 }
@@ -1062,30 +1090,109 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_MOUSEMOVE: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
-            if (pressTileIdx_ >= 0 && pressTileIdx_ < static_cast<int>(filtered_.size())) {
+            if (pressGroupIdx_ >= 0 && pressGroupIdx_ < static_cast<int>(customGroups_.size())) {
                 POINT cur{};
                 GetCursorPos(&cur);
-                if (std::abs(cur.x - pressScreenPt_.x) > 8 || std::abs(cur.y - pressScreenPt_.y) > 8) {
-                    const OrganizedEntry entry = filtered_[static_cast<size_t>(pressTileIdx_)];
-                    pressTileIdx_ = -1;
-                    draggingTile_ = false;
-                    if (GetCapture() == hwnd) ReleaseCapture();
-                    KillTimer(hwnd, kTimerOutside);
-
-                    DWORD effect = DROPEFFECT_NONE;
-                    DesktopOrganizer::Instance().RunOleDragMoveToShell(hwnd, entry.archivedPath, &effect);
-
-                    std::error_code ec;
-                    const bool srcGone = !std::filesystem::exists(entry.archivedPath, ec);
-                    if (srcGone) {
-                        DesktopOrganizer::Instance().RemoveEntryById(entry.id);
-                    }
-                    RefreshEntries(true);
-                    if (visible_ && surface_.Handle()) {
-                        SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
-                    }
-                    return 0;
+                if (!draggingGroup_ && std::abs(cur.x - pressScreenPt_.x) > 8) {
+                    draggingGroup_ = true;
                 }
+                if (draggingGroup_) {
+                    int target = dragGroupTargetIdx_;
+                    for (const auto& h : hits_) {
+                        if (h.kind == HitKind::CustomGroupTab && dx >= h.rect.left - 4.0f && dx <= h.rect.right + 4.0f) {
+                            target = h.index;
+                            break;
+                        }
+                    }
+                    if (target != dragGroupTargetIdx_) {
+                        dragGroupTargetIdx_ = target;
+                        Render(true);
+                    }
+                }
+                return 0;
+            }
+            if (pressTileIdx_ >= 0 && dragCurIdx_ >= 0 && dragCurIdx_ < static_cast<int>(filtered_.size())) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                if (!draggingTile_ && (std::abs(cur.x - pressScreenPt_.x) > 7 || std::abs(cur.y - pressScreenPt_.y) > 7)) {
+                    draggingTile_ = true;
+                    if (!dragGhost_) dragGhost_ = std::make_unique<DragGhostWindow>(ctx_);
+                    const IconPixels px = IconLoader::LoadFromPath(draggedEntry_.archivedPath, 96);
+                    dragGhost_->Show(hInstance_, px, L"拖拽排序或移入分组", cur, isDark_);
+                    Render(true);
+                }
+                if (draggingTile_) {
+                    RECT winRc{};
+                    GetWindowRect(hwnd, &winRc);
+                    if (!PtInRect(&winRc, cur)) {
+                        // Seamlessly hand off to native OLE drag-out to Desktop or Dock!
+                        const OrganizedEntry entry = draggedEntry_;
+                        if (dragGhost_) dragGhost_->Hide();
+                        pressTileIdx_ = -1;
+                        dragCurIdx_ = -1;
+                        dropGroupIdx_ = -1;
+                        draggingTile_ = false;
+                        if (GetCapture() == hwnd) ReleaseCapture();
+                        RefreshEntries(false);
+                        KillTimer(hwnd, kTimerOutside);
+
+                        DWORD effect = DROPEFFECT_NONE;
+                        DesktopOrganizer::Instance().RunOleDragMoveToShell(hwnd, entry.archivedPath, &effect);
+
+                        std::error_code ec;
+                        if (!std::filesystem::exists(entry.archivedPath, ec)) {
+                            DesktopOrganizer::Instance().RemoveEntryById(entry.id);
+                            if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+                        }
+                        RefreshEntries(true);
+                        if (visible_ && surface_.Handle()) {
+                            SetTimer(surface_.Handle(), kTimerOutside, 30, nullptr);
+                        }
+                        return 0;
+                    }
+
+                    // Check if hovering over a custom group tab pill to move app into that group
+                    int hitG = -1;
+                    for (const auto& h : hits_) {
+                        if (h.kind == HitKind::CustomGroupTab && PtInRectF(h.rect, dx, dy)) {
+                            hitG = h.index;
+                            break;
+                        }
+                    }
+                    if (hitG >= 0) {
+                        if (dragGhost_) {
+                            dragGhost_->MoveTo(cur, L"移入「" + AppLauncher::Utf8ToWide(customGroups_[static_cast<size_t>(hitG)]) + L"」");
+                        }
+                        if (dropGroupIdx_ != hitG) {
+                            dropGroupIdx_ = hitG;
+                            Render(true);
+                        }
+                        return 0;
+                    }
+
+                    if (dragGhost_) dragGhost_->MoveTo(cur, L"拖拽排序");
+                    const bool groupChanged = (dropGroupIdx_ != -1);
+                    dropGroupIdx_ = -1;
+
+                    const float gridClipLeft = kPad + 20.0f;
+                    const float gridClipRight = kPad + kWinW - 20.0f;
+                    const float gridW = kCols * kColW;
+                    const float startX = (gridClipLeft + gridClipRight - gridW) * 0.5f;
+                    const float startY = (kPad - 2.0f) + 56.0f + 14.0f + 6.0f;
+                    const int col = std::clamp(static_cast<int>((dx - startX) / kColW), 0, kCols - 1);
+                    const int row = (std::max)(0, static_cast<int>((dy - startY + scrollY_) / kRowH));
+                    const int targetIdx = std::clamp(row * kCols + col, 0, static_cast<int>(filtered_.size()) - 1);
+                    if (targetIdx != dragCurIdx_) {
+                        OrganizedEntry moved = std::move(filtered_[static_cast<size_t>(dragCurIdx_)]);
+                        filtered_.erase(filtered_.begin() + dragCurIdx_);
+                        filtered_.insert(filtered_.begin() + targetIdx, std::move(moved));
+                        dragCurIdx_ = targetIdx;
+                        Render(true);
+                    } else if (groupChanged) {
+                        Render(true);
+                    }
+                }
+                return 0;
             }
             HitKind hk = HitKind::None;
             int hi = -1;
@@ -1131,54 +1238,88 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 if (it->kind == HitKind::CustomGroupTab) {
                     if (it->index >= 0 && it->index < static_cast<int>(customGroups_.size())) {
-                        const std::string& g = customGroups_[static_cast<size_t>(it->index)];
-                        activeCustomGroup_ = (activeCustomGroup_ == g) ? "" : g;
-                        scrollY_ = 0.0f;
-                        RebuildFilteredList();
-                        Render(true);
+                        pressGroupIdx_ = it->index;
+                        dragGroupTargetIdx_ = it->index;
+                        draggingGroup_ = false;
+                        GetCursorPos(&pressScreenPt_);
+                        SetCapture(hwnd);
                     }
                     return 0;
                 }
                 if (it->kind == HitKind::Tile) {
-                    pressTileIdx_ = it->index;
-                    GetCursorPos(&pressScreenPt_);
-                    draggingTile_ = false;
-                    SetCapture(hwnd);
+                    if (it->index >= 0 && it->index < static_cast<int>(filtered_.size())) {
+                        pressTileIdx_ = it->index;
+                        dragCurIdx_ = it->index;
+                        draggedEntry_ = filtered_[static_cast<size_t>(it->index)];
+                        dropGroupIdx_ = -1;
+                        GetCursorPos(&pressScreenPt_);
+                        draggingTile_ = false;
+                        SetCapture(hwnd);
+                    }
                     return 0;
                 }
             }
             return 0;
         }
         case WM_LBUTTONUP: {
-            const int tileIdx = pressTileIdx_;
+            if (pressGroupIdx_ >= 0) {
+                const int fromG = pressGroupIdx_;
+                const int toG = dragGroupTargetIdx_;
+                const bool wasDragG = draggingGroup_;
+                pressGroupIdx_ = -1;
+                dragGroupTargetIdx_ = -1;
+                draggingGroup_ = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (wasDragG && fromG != toG && toG >= 0 && toG < static_cast<int>(customGroups_.size())) {
+                    if (DesktopOrganizer::Instance().ReorderCustomGroup(static_cast<size_t>(fromG), static_cast<size_t>(toG))) {
+                        if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+                    }
+                    RefreshEntries(true);
+                } else if (fromG >= 0 && fromG < static_cast<int>(customGroups_.size())) {
+                    const std::string& g = customGroups_[static_cast<size_t>(fromG)];
+                    activeCustomGroup_ = (activeCustomGroup_ == g) ? "" : g;
+                    scrollY_ = 0.0f;
+                    RebuildFilteredList();
+                    Render(true);
+                }
+                return 0;
+            }
+
+            const int origIdx = pressTileIdx_;
+            const int finalIdx = dragCurIdx_;
+            const int dropG = dropGroupIdx_;
             const bool wasDragging = draggingTile_;
+            const OrganizedEntry draggedCopy = draggedEntry_;
             pressTileIdx_ = -1;
+            dragCurIdx_ = -1;
+            dropGroupIdx_ = -1;
             draggingTile_ = false;
             if (dragGhost_) dragGhost_->Hide();
             if (GetCapture() == hwnd) ReleaseCapture();
 
-            if (tileIdx >= 0 && tileIdx < static_cast<int>(filtered_.size())) {
-                const OrganizedEntry entry = filtered_[static_cast<size_t>(tileIdx)];
+            if (origIdx >= 0) {
                 if (wasDragging) {
-                    POINT dropPt{};
-                    GetCursorPos(&dropPt);
-                    RECT winRc{};
-                    GetWindowRect(hwnd, &winRc);
-                    if (!PtInRect(&winRc, dropPt)) {
-                        if (callbacks_.isScreenPointOnDock && callbacks_.isScreenPointOnDock(dropPt)) {
-                            if (callbacks_.onPinToDock) callbacks_.onPinToDock(entry);
-                            RefreshEntries(true);
-                        } else {
-                            if (callbacks_.onRestoreSingle) callbacks_.onRestoreSingle(entry.id, dropPt);
-                            RefreshEntries(true);
+                    if (dropG >= 0 && dropG < static_cast<int>(customGroups_.size())) {
+                        DesktopOrganizer::Instance().SetEntryCustomGroup(draggedCopy.id, customGroups_[static_cast<size_t>(dropG)]);
+                        if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+                        RefreshEntries(true);
+                    } else if (finalIdx != origIdx && finalIdx >= 0 && finalIdx < static_cast<int>(filtered_.size())) {
+                        std::vector<std::string> orderedIds;
+                        orderedIds.reserve(filtered_.size());
+                        for (const auto& e : filtered_) orderedIds.push_back(e.id);
+                        if (DesktopOrganizer::Instance().ReorderEntriesByIds(orderedIds)) {
+                            if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
                         }
+                        RefreshEntries(true);
                     } else {
                         Render(true);
                     }
                     return 0;
                 }
-                if (callbacks_.onLaunchEntry) callbacks_.onLaunchEntry(entry);
-                Hide();
+                if (origIdx < static_cast<int>(filtered_.size())) {
+                    if (callbacks_.onLaunchEntry) callbacks_.onLaunchEntry(filtered_[static_cast<size_t>(origIdx)]);
+                    Hide();
+                }
                 return 0;
             }
             return 0;
@@ -1204,7 +1345,12 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CAPTURECHANGED:
             if (dragGhost_) dragGhost_->Hide();
             pressTileIdx_ = -1;
+            dragCurIdx_ = -1;
+            dropGroupIdx_ = -1;
             draggingTile_ = false;
+            pressGroupIdx_ = -1;
+            dragGroupTargetIdx_ = -1;
+            draggingGroup_ = false;
             return 0;
         default:
             break;
@@ -1327,17 +1473,29 @@ void OrganizerPopup::Render(bool updateWindow) {
             const D2D1_RECT_F gPill = D2D1::RectF(gx, gy, gx + pillW, gy + 28.0f);
             const bool active = (activeCustomGroup_ == gName);
             const bool hov = (hoverKind_ == HitKind::CustomGroupTab && hoverIndex_ == static_cast<int>(gi));
+            const bool isPinnedDock = DesktopOrganizer::Instance().IsGroupPinnedToDock(gName);
+            const bool isDropTarget = (draggingTile_ && dropGroupIdx_ == static_cast<int>(gi)) ||
+                                      (draggingGroup_ && dragGroupTargetIdx_ == static_cast<int>(gi));
             if (active) {
-                brush_->SetColor(Rgba(99, 102, 241, isDark_ ? 0.34f : 0.16f));
+                brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.30f : 0.15f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
-                brush_->SetColor(isDark_ ? Rgba(165, 180, 252) : Rgba(79, 70, 229));
+                brush_->SetColor(isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220));
             } else {
                 brush_->SetColor(hov ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.07f))
                                      : (isDark_ ? Rgba(255, 255, 255, 0.055f) : Rgba(15, 23, 42, 0.04f)));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
                 brush_->SetColor(fg);
             }
+            if (isDropTarget) {
+                brush_->SetColor(Rgba(0, 122, 255, 0.88f));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get(), 1.6f);
+            }
+            brush_->SetColor(active ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
             rt->DrawTextW(wName.c_str(), static_cast<UINT32>(wName.size()), fontPill_.Get(), gPill, brush_.Get());
+            if (isPinnedDock) {
+                brush_->SetColor(Rgba(0, 122, 255, 1.0f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gPill.right - 5.0f, gPill.top + 5.0f), 3.0f, 3.0f), brush_.Get());
+            }
             hits_.push_back({HitKind::CustomGroupTab, gPill, static_cast<int>(gi)});
             gx += pillW + 8.0f;
         }
@@ -1365,8 +1523,18 @@ void OrganizerPopup::Render(bool updateWindow) {
                 if (tile.bottom < gridClip.top - 10.0f || tile.top > gridClip.bottom + 10.0f) continue;
 
                 const bool hov = (hoverKind_ == HitKind::Tile && hoverIndex_ == static_cast<int>(i));
-                const bool isDragged = (draggingTile_ && pressTileIdx_ == static_cast<int>(i));
-                if (hov && !isDragged) {
+                const bool isDragged = (draggingTile_ && dropGroupIdx_ < 0 && dragCurIdx_ == static_cast<int>(i));
+                if (isDragged) {
+                    brush_->SetColor(Rgba(0, 122, 255, 0.10f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(tile, 14.0f, 14.0f), brush_.Get());
+                    brush_->SetColor(Rgba(0, 122, 255, 0.55f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(tile, 14.0f, 14.0f), brush_.Get(), 1.2f);
+                    if (tile.top >= gridClip.top - 20.0f && tile.bottom <= gridClip.bottom + 20.0f) {
+                        hits_.push_back({HitKind::Tile, tile, static_cast<int>(i)});
+                    }
+                    continue;
+                }
+                if (hov && !draggingTile_) {
                     brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.085f) : Rgba(0, 122, 255, 0.085f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(tile, 14.0f, 14.0f), brush_.Get());
                 }
@@ -1417,7 +1585,7 @@ void OrganizerPopup::Render(bool updateWindow) {
             }
         }
 
-        const wchar_t* footHint = L"左键打开 · 右键图标分组/固定/还原 · 右键分组标签可重命名或删除 · 拖出可直接移至 Dock 或桌面";
+        const wchar_t* footHint = L"左键打开 · 拖拽可排序或移入分组 · 右键分组可「固定到 Dock 栏旁」· 拖出至 Dock 或桌面";
         brush_->SetColor(muted);
         rt->DrawTextW(footHint, static_cast<UINT32>(wcslen(footHint)), fontHint_.Get(),
                       D2D1::RectF(win.left + 20.0f, win.bottom - 30.0f, win.right - 20.0f, win.bottom - 8.0f), brush_.Get());
