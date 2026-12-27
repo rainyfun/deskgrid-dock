@@ -2087,9 +2087,16 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 SampleMonitorMetrics();
                 const double heldPos = mediaSnap_.positionSec;
                 const bool holdSeek = (cards_[5].scrubMode == 1) || (GetTickCount64() < seekHoldUntil_);
+                const float heldVol = mediaSnap_.appVolume;
+                const bool heldMuted = mediaSnap_.appMuted;
+                const bool holdVol = (cards_[5].scrubMode == 2) || (GetTickCount64() < volHoldUntil_);
                 mediaSnap_ = MediaController::Instance().GetSnapshot();
                 if (holdSeek && mediaSnap_.hasSession) {
                     mediaSnap_.positionSec = std::clamp(heldPos, 0.0, mediaSnap_.durationSec > 0.0 ? mediaSnap_.durationSec : heldPos);
+                }
+                if (holdVol && mediaSnap_.hasSession) {
+                    mediaSnap_.appVolume = heldVol;
+                    mediaSnap_.appMuted = heldMuted;
                 }
                 if (cards_[5].created && cards_[5].enabled && cards_[5].surface.Handle()) {
                     const bool wantAnim = mediaSnap_.hasSession && mediaSnap_.isPlaying && !cards_[5].dragging;
@@ -2133,6 +2140,17 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     mediaVisBars_[i] += (rawH - mediaVisBars_[i]) * 0.38f;
                 }
                 RenderCard(card, true);
+            } else if (wParam == kTimerMediaFeedback && card.kind == WidgetKind::Media) {
+                const ULONGLONG now = GetTickCount64();
+                if (!mediaPressId_.empty() && now >= mediaFlashUntil_) {
+                    mediaPressId_.clear();
+                }
+                if (now >= mediaFlashUntil_ && now >= volHudUntil_) {
+                    KillTimer(hwnd, kTimerMediaFeedback);
+                }
+                if (!card.dragging && card.enabled) {
+                    RenderCard(card, true);
+                }
             } else if (wParam == kTimerTodoTip && card.kind == WidgetKind::Todo) {
                 KillTimer(hwnd, kTimerTodoTip);
                 if (hoverTodoIdx_ >= 0 && hoverTodoIdx_ < static_cast<int>(todos_.size()) &&
@@ -2156,6 +2174,8 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 } else if (card.scrubMode == 2) {
                     mediaSnap_.appVolume = ratio;
                     if (ratio > 0.005f) mediaSnap_.appMuted = false;
+                    volHudUntil_ = GetTickCount64() + 1200ULL;
+                    volHoldUntil_ = GetTickCount64() + 1000ULL;
                     MediaController::Instance().SetAppVolume(ratio);
                     RenderCard(card, true);
                 }
@@ -2205,6 +2225,25 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                         SetTimer(hwnd, kTimerTodoTip, 800, nullptr);
                     }
                 }
+            } else if (card.kind == WidgetKind::Media) {
+                if (!card.hovering) {
+                    card.hovering = true;
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                }
+                const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+                const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+                std::string nextHov;
+                for (auto it = card.hits.rbegin(); it != card.hits.rend(); ++it) {
+                    if (PtInRectF(it->rect, dx, dy)) {
+                        nextHov = it->id;
+                        break;
+                    }
+                }
+                if (nextHov != mediaHoverId_) {
+                    mediaHoverId_ = std::move(nextHov);
+                    RenderCard(card, true);
+                }
             }
             return 0;
         }
@@ -2215,6 +2254,9 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 hoverTodoIdx_ = -1;
                 hoverTodoTruncated_ = false;
                 HideTodoTooltip();
+            } else if (card.kind == WidgetKind::Media && !mediaHoverId_.empty()) {
+                mediaHoverId_.clear();
+                RenderCard(card, true);
             }
             return 0;
         case WM_MOUSEWHEEL: {
@@ -2224,6 +2266,9 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 const float nextV = std::clamp(mediaSnap_.appVolume + step, 0.0f, 1.0f);
                 mediaSnap_.appVolume = nextV;
                 if (nextV > 0.005f) mediaSnap_.appMuted = false;
+                volHudUntil_ = GetTickCount64() + 1200ULL;
+                volHoldUntil_ = GetTickCount64() + 1000ULL;
+                SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                 MediaController::Instance().SetAppVolume(nextV);
                 RenderCard(card, true);
                 return 0;
@@ -2308,17 +2353,28 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     return 0;
                 }
                 if (it->id == "media-prev") {
+                    mediaPressId_ = "media-prev";
+                    mediaFlashUntil_ = GetTickCount64() + 180ULL;
+                    SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                     MediaController::Instance().PrevTrack();
+                    RenderCard(card, true);
                     return 0;
                 }
                 if (it->id == "media-toggle") {
                     mediaSnap_.isPlaying = !mediaSnap_.isPlaying;
+                    mediaPressId_ = "media-toggle";
+                    mediaFlashUntil_ = GetTickCount64() + 180ULL;
+                    SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                     MediaController::Instance().TogglePlayPause();
                     RenderCard(card, true);
                     return 0;
                 }
                 if (it->id == "media-next") {
+                    mediaPressId_ = "media-next";
+                    mediaFlashUntil_ = GetTickCount64() + 180ULL;
+                    SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                     MediaController::Instance().NextTrack();
+                    RenderCard(card, true);
                     return 0;
                 }
                 if (it->id == "media-seek" && mediaSnap_.durationSec > 0.5) {
@@ -2333,6 +2389,11 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 }
                 if (it->id == "media-mute") {
                     mediaSnap_.appMuted = !mediaSnap_.appMuted;
+                    mediaPressId_ = "media-mute";
+                    mediaFlashUntil_ = GetTickCount64() + 180ULL;
+                    volHudUntil_ = GetTickCount64() + 1200ULL;
+                    volHoldUntil_ = GetTickCount64() + 1000ULL;
+                    SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                     MediaController::Instance().ToggleAppMute();
                     RenderCard(card, true);
                     return 0;
@@ -2342,6 +2403,8 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     const float v = std::clamp((dx - it->rect.left) / rw, 0.0f, 1.0f);
                     mediaSnap_.appVolume = v;
                     if (v > 0.005f) mediaSnap_.appMuted = false;
+                    volHudUntil_ = GetTickCount64() + 1200ULL;
+                    volHoldUntil_ = GetTickCount64() + 1000ULL;
                     card.scrubMode = 2;
                     card.scrubRect = it->rect;
                     SetCapture(hwnd);
@@ -2361,6 +2424,9 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 if (card.scrubMode == 1 && mediaSnap_.durationSec > 0.5) {
                     MediaController::Instance().SeekTo(mediaSnap_.positionSec);
                     seekHoldUntil_ = GetTickCount64() + 1500ULL;
+                } else if (card.scrubMode == 2) {
+                    volHudUntil_ = GetTickCount64() + 900ULL;
+                    SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);
                 }
                 card.scrubMode = 0;
                 if (GetCapture() == hwnd) ReleaseCapture();
@@ -3456,24 +3522,48 @@ void DesktopWidgetsManager::DrawMediaContent(
     };
 
     auto drawTransport = [&](float cx, float cy, float priR, bool compact) {
+        const ULONGLONG nowFb = GetTickCount64();
         const float gap = compact ? 30.0f : 38.0f;
         const float prevX = cx - gap, nextX = cx + gap;
-        br->SetColor(fg);
-        rt->FillRectangle(D2D1::RectF(prevX - 6.0f, cy - 5.5f, prevX - 4.0f, cy + 5.5f), br);
+        const bool prevHov = (mediaHoverId_ == "media-prev");
+        const bool prevPrs = (mediaPressId_ == "media-prev" && nowFb < mediaFlashUntil_);
+        const bool togHov = (mediaHoverId_ == "media-toggle");
+        const bool togPrs = (mediaPressId_ == "media-toggle" && nowFb < mediaFlashUntil_);
+        const bool nextHov = (mediaHoverId_ == "media-next");
+        const bool nextPrs = (mediaPressId_ == "media-next" && nowFb < mediaFlashUntil_);
+        const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.085f);
+
+        // Prev hover/press feedback pill
+        if (prevPrs) {
+            br->SetColor(Rgba(0, 122, 255, 0.24f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(prevX, cy), 13.5f, 13.5f), br);
+        } else if (prevHov) {
+            br->SetColor(hoverBg);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(prevX, cy), 13.5f, 13.5f), br);
+        }
+        const float pSc = prevPrs ? 0.88f : 1.0f;
+        br->SetColor(prevPrs ? appleBlue : fg);
+        rt->FillRectangle(D2D1::RectF(prevX - 6.0f * pSc, cy - 5.5f * pSc, prevX - 4.0f * pSc, cy + 5.5f * pSc), br);
         ComPtr<ID2D1PathGeometry> pGeo;
         if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&pGeo)) && pGeo) {
             ComPtr<ID2D1GeometrySink> sink;
             if (SUCCEEDED(pGeo->Open(&sink)) && sink) {
-                sink->BeginFigure(D2D1::Point2F(prevX - 3.5f, cy), D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(prevX + 5.5f, cy - 5.5f));
-                sink->AddLine(D2D1::Point2F(prevX + 5.5f, cy + 5.5f));
+                sink->BeginFigure(D2D1::Point2F(prevX - 3.5f * pSc, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(prevX + 5.5f * pSc, cy - 5.5f * pSc));
+                sink->AddLine(D2D1::Point2F(prevX + 5.5f * pSc, cy + 5.5f * pSc));
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
                 rt->FillGeometry(pGeo.Get(), br);
             }
         }
-        br->SetColor(appleBlue);
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), priR, priR), br);
+        // Primary circle Play/Pause with hover halo & press inset
+        if (togHov && !togPrs) {
+            br->SetColor(Rgba(0, 122, 255, 0.22f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), priR + 3.2f, priR + 3.2f), br);
+        }
+        const float effPriR = togPrs ? (priR - 1.4f) : priR;
+        br->SetColor(togPrs ? Rgba(0, 94, 196, 1.0f) : appleBlue);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), effPriR, effPriR), br);
         br->SetColor(D2D1::ColorF(1, 1, 1, 1));
         if (media.isPlaying) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 4.8f, cy - 5.8f, cx - 1.5f, cy + 5.8f), 1.0f, 1.0f), br);
@@ -3492,28 +3582,50 @@ void DesktopWidgetsManager::DrawMediaContent(
                 }
             }
         }
-        br->SetColor(fg);
-        rt->FillRectangle(D2D1::RectF(nextX + 4.0f, cy - 5.5f, nextX + 6.0f, cy + 5.5f), br);
+        // Next hover/press feedback pill
+        if (nextPrs) {
+            br->SetColor(Rgba(0, 122, 255, 0.24f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nextX, cy), 13.5f, 13.5f), br);
+        } else if (nextHov) {
+            br->SetColor(hoverBg);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nextX, cy), 13.5f, 13.5f), br);
+        }
+        const float nSc = nextPrs ? 0.88f : 1.0f;
+        br->SetColor(nextPrs ? appleBlue : fg);
+        rt->FillRectangle(D2D1::RectF(nextX + 4.0f * nSc, cy - 5.5f * nSc, nextX + 6.0f * nSc, cy + 5.5f * nSc), br);
         ComPtr<ID2D1PathGeometry> nGeo;
         if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&nGeo)) && nGeo) {
             ComPtr<ID2D1GeometrySink> sink;
             if (SUCCEEDED(nGeo->Open(&sink)) && sink) {
-                sink->BeginFigure(D2D1::Point2F(nextX + 3.5f, cy), D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(nextX - 5.5f, cy - 5.5f));
-                sink->AddLine(D2D1::Point2F(nextX - 5.5f, cy + 5.5f));
+                sink->BeginFigure(D2D1::Point2F(nextX + 3.5f * nSc, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(nextX - 5.5f * nSc, cy - 5.5f * nSc));
+                sink->AddLine(D2D1::Point2F(nextX - 5.5f * nSc, cy + 5.5f * nSc));
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
                 rt->FillGeometry(nGeo.Get(), br);
             }
         }
-        card.hits.push_back({"media-prev", D2D1::RectF(prevX - 13.0f, cy - 14.0f, prevX + 13.0f, cy + 14.0f), 0});
+        card.hits.push_back({"media-prev", D2D1::RectF(prevX - 13.5f, cy - 14.0f, prevX + 13.5f, cy + 14.0f), 0});
         card.hits.push_back({"media-toggle", D2D1::RectF(cx - priR - 3.0f, cy - priR - 3.0f, cx + priR + 3.0f, cy + priR + 3.0f), 0});
-        card.hits.push_back({"media-next", D2D1::RectF(nextX - 13.0f, cy - 14.0f, nextX + 13.0f, cy + 14.0f), 0});
+        card.hits.push_back({"media-next", D2D1::RectF(nextX - 13.5f, cy - 14.0f, nextX + 13.5f, cy + 14.0f), 0});
     };
 
     auto drawAppVolume = [&](float x0, float yCenter, float barW) {
+        const ULONGLONG nowFb = GetTickCount64();
+        const bool muteHov = (mediaHoverId_ == "media-mute");
+        const bool mutePrs = (mediaPressId_ == "media-mute" && nowFb < mediaFlashUntil_);
+        const bool volActive = (card.scrubMode == 2 || mediaHoverId_ == "media-vol");
+        const bool showHud = volActive || (nowFb < volHudUntil_);
         const float iconX = x0 + 6.0f;
-        br->SetColor(media.appMuted ? Rgba(239, 68, 68, 0.92f) : muted);
+
+        if (mutePrs) {
+            br->SetColor(Rgba(0, 122, 255, 0.22f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(iconX + 1.0f, yCenter), 10.5f, 10.5f), br);
+        } else if (muteHov) {
+            br->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.085f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(iconX + 1.0f, yCenter), 10.5f, 10.5f), br);
+        }
+        br->SetColor(media.appMuted ? Rgba(239, 68, 68, 0.96f) : (mutePrs ? appleBlue : muted));
         rt->FillRectangle(D2D1::RectF(iconX - 4.8f, yCenter - 2.3f, iconX - 1.8f, yCenter + 2.3f), br);
         ComPtr<ID2D1PathGeometry> sp;
         if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&sp)) && sp) {
@@ -3534,18 +3646,42 @@ void DesktopWidgetsManager::DrawMediaContent(
         } else {
             rt->DrawLine(D2D1::Point2F(iconX + 4.0f, yCenter - 2.4f), D2D1::Point2F(iconX + 4.0f, yCenter + 2.4f), br, 1.2f);
         }
-        card.hits.push_back({"media-mute", D2D1::RectF(x0 - 2.0f, yCenter - 11.0f, x0 + 16.0f, yCenter + 11.0f), 0});
+        card.hits.push_back({"media-mute", D2D1::RectF(x0 - 3.0f, yCenter - 11.0f, x0 + 16.0f, yCenter + 11.0f), 0});
 
         const float bx = x0 + 18.0f;
         const float effVol = media.appMuted ? 0.0f : std::clamp(media.appVolume, 0.0f, 1.0f);
+        const float knobX = bx + barW * effVol;
         const D2D1_RECT_F trRc = D2D1::RectF(bx, yCenter - 2.0f, bx + barW, yCenter + 2.0f);
         br->SetColor(trackBg);
         rt->FillRoundedRectangle(D2D1::RoundedRect(trRc, 2.0f, 2.0f), br);
         if (effVol > 0.01f) {
-            br->SetColor(isDark_ ? Rgba(147, 197, 253, 0.92f) : Rgba(100, 116, 139, 0.78f));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, yCenter - 2.0f, bx + barW * effVol, yCenter + 2.0f), 2.0f, 2.0f), br);
+            br->SetColor(volActive ? appleBlue : (isDark_ ? Rgba(147, 197, 253, 0.92f) : Rgba(100, 116, 139, 0.78f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, yCenter - 2.0f, knobX, yCenter + 2.0f), 2.0f, 2.0f), br);
         }
-        card.hits.push_back({"media-vol", D2D1::RectF(bx - 2.0f, yCenter - 10.0f, bx + barW + 2.0f, yCenter + 10.0f), 0});
+        // Always show crisp thumb knob; enlarge with halo on hover/drag
+        if (volActive) {
+            br->SetColor(Rgba(0, 122, 255, 0.22f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, yCenter), 8.2f, 8.2f), br);
+        }
+        const float kr = volActive ? 5.2f : 3.8f;
+        br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, yCenter), kr, kr), br);
+        br->SetColor(volActive ? appleBlue : (isDark_ ? Rgba(148, 163, 184, 0.9f) : Rgba(100, 116, 139, 0.85f)));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, yCenter), kr, kr), br, volActive ? 1.6f : 1.1f);
+
+        if (showHud) {
+            wchar_t vBuf[16]{};
+            if (media.appMuted) wcscpy_s(vBuf, L"静音");
+            else swprintf_s(vBuf, L"%d%%", static_cast<int>(std::lround(effVol * 100.0f)));
+            const float hudW = 36.0f, hudH = 16.0f;
+            const float hudCx = std::clamp(knobX, bx + hudW * 0.5f - 6.0f, bx + barW - hudW * 0.5f + 6.0f);
+            const D2D1_RECT_F hudRc = D2D1::RectF(hudCx - hudW * 0.5f, yCenter - 23.0f, hudCx + hudW * 0.5f, yCenter - 23.0f + hudH);
+            br->SetColor(isDark_ ? Rgba(30, 41, 59, 0.95f) : Rgba(15, 23, 42, 0.86f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(hudRc, 8.0f, 8.0f), br);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+            rt->DrawTextW(vBuf, static_cast<UINT32>(wcslen(vBuf)), fontTinyCenter_.Get(), hudRc, br);
+        }
+        card.hits.push_back({"media-vol", D2D1::RectF(bx - 3.0f, yCenter - 11.0f, bx + barW + 3.0f, yCenter + 11.0f), 0});
     };
 
     const std::wstring titleText = media.title.empty() ? L"正在播放" : media.title;
@@ -3556,21 +3692,46 @@ void DesktopWidgetsManager::DrawMediaContent(
         if (media.durationSec <= 0.5) return;
         const float effW = (std::max)(1.0f, x1 - x0);
         const float fillX = x0 + effW * static_cast<float>(ratio);
-        const D2D1_RECT_F pBar = D2D1::RectF(x0, yCenter - 2.0f, x1, yCenter + 2.0f);
+        const float halfH = media.canSeek ? 2.0f : 1.5f;
+        const D2D1_RECT_F pBar = D2D1::RectF(x0, yCenter - halfH, x1, yCenter + halfH);
         br->SetColor(trackBg);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(pBar, 2.0f, 2.0f), br);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pBar, halfH, halfH), br);
         br->SetColor(appleBlue);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, yCenter - 2.0f, fillX, yCenter + 2.0f), 2.0f, 2.0f), br);
-        // Draggable thumb dot
-        br->SetColor(D2D1::ColorF(1, 1, 1, 1));
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fillX, yCenter), 5.0f, 5.0f), br);
-        br->SetColor(appleBlue);
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(fillX, yCenter), 5.0f, 5.0f), br, 1.8f);
-        card.hits.push_back({"media-seek", D2D1::RectF(x0 - 4.0f, yCenter - 10.0f, x1 + 4.0f, yCenter + 10.0f), 0});
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, yCenter - halfH, fillX, yCenter + halfH), halfH, halfH), br);
+        if (media.canSeek) {
+            const bool seekActive = (card.scrubMode == 1 || mediaHoverId_ == "media-seek");
+            const float kr = seekActive ? 6.2f : 5.0f;
+            if (seekActive) {
+                br->SetColor(Rgba(0, 122, 255, 0.22f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fillX, yCenter), 10.0f, 10.0f), br);
+            }
+            br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fillX, yCenter), kr, kr), br);
+            br->SetColor(appleBlue);
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(fillX, yCenter), kr, kr), br, 1.8f);
+            if (card.scrubMode == 1) {
+                const std::wstring tip = FormatMediaTime(media.positionSec);
+                const float tw = 42.0f, th = 17.0f;
+                const float tx = std::clamp(fillX, x0 + tw * 0.5f, x1 - tw * 0.5f);
+                const D2D1_RECT_F tipRc = D2D1::RectF(tx - tw * 0.5f, yCenter - 25.0f, tx + tw * 0.5f, yCenter - 25.0f + th);
+                br->SetColor(isDark_ ? Rgba(30, 41, 59, 0.95f) : Rgba(15, 23, 42, 0.86f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(tipRc, 8.5f, 8.5f), br);
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+                rt->DrawTextW(tip.c_str(), static_cast<UINT32>(tip.size()), fontTinyCenter_.Get(), tipRc, br);
+            }
+            card.hits.push_back({"media-seek", D2D1::RectF(x0 - 4.0f, yCenter - 10.0f, x1 + 4.0f, yCenter + 10.0f), 0});
+        }
         const std::wstring tCur = FormatMediaTime(media.positionSec);
         const std::wstring tDur = FormatMediaTime(media.durationSec);
         br->SetColor(muted);
         rt->DrawTextW(tCur.c_str(), static_cast<UINT32>(tCur.size()), fontTiny_.Get(), D2D1::RectF(x0, yCenter + 6.0f, x0 + 60.0f, yCenter + 22.0f), br);
+        if (!media.canSeek) {
+            const wchar_t* roTxt = L"当前播放器仅支持显示进度";
+            br->SetColor(isDark_ ? Rgba(148, 163, 184, 0.65f) : Rgba(100, 116, 139, 0.72f));
+            rt->DrawTextW(roTxt, static_cast<UINT32>(wcslen(roTxt)), fontTinyCenter_.Get(),
+                          D2D1::RectF(x0 + 54.0f, yCenter + 6.0f, x1 - 54.0f, yCenter + 22.0f), br);
+            br->SetColor(muted);
+        }
         rt->DrawTextW(tDur.c_str(), static_cast<UINT32>(tDur.size()), fontValRight_.Get(), D2D1::RectF(x1 - 60.0f, yCenter + 6.0f, x1, yCenter + 22.0f), br);
     };
 
@@ -3583,13 +3744,23 @@ void DesktopWidgetsManager::DrawMediaContent(
                       D2D1::RectF(74.0f, 30.0f, w - 12.0f, 48.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         card.hits.push_back({"media-source", D2D1::RectF(72.0f, 26.0f, w - 10.0f, 52.0f), 0});
 
-        br->SetColor(fg);
+        br->SetColor(mediaHoverId_ == "media-jump" ? appleBlue : fg);
         rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitleCenter_.Get(),
                       D2D1::RectF(14.0f, 74.0f, w - 14.0f, 94.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         br->SetColor(muted);
         rt->DrawTextW(artistText.c_str(), static_cast<UINT32>(artistText.size()), fontSmall_.Get(),
                       D2D1::RectF(14.0f, 94.0f, w - 14.0f, 111.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         card.hits.push_back({"media-jump", D2D1::RectF(12.0f, 72.0f, w - 12.0f, 112.0f), 0});
+        if (GetTickCount64() < volHudUntil_ && media.hasAppVolume) {
+            wchar_t vb[16]{};
+            if (media.appMuted) wcscpy_s(vb, L"静音");
+            else swprintf_s(vb, L"%d%%", static_cast<int>(std::lround(std::clamp(media.appVolume, 0.0f, 1.0f) * 100.0f)));
+            const D2D1_RECT_F vr = D2D1::RectF(w - 50.0f, 12.0f, w - 12.0f, 28.0f);
+            br->SetColor(isDark_ ? Rgba(30, 41, 59, 0.92f) : Rgba(15, 23, 42, 0.84f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(vr, 8.0f, 8.0f), br);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
+            rt->DrawTextW(vb, static_cast<UINT32>(wcslen(vb)), fontTinyCenter_.Get(), vr, br);
+        }
         drawTransport(w * 0.5f, 136.0f, 15.0f, true);
         return;
     }
@@ -3617,7 +3788,7 @@ void DesktopWidgetsManager::DrawMediaContent(
         drawArtwork(artRc, 16.0f);
         card.hits.push_back({"media-jump", artRc, 0});
 
-        br->SetColor(fg);
+        br->SetColor(mediaHoverId_ == "media-jump" ? appleBlue : fg);
         rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitleL_.Get(),
                       D2D1::RectF(18.0f, 202.0f, w - 18.0f, 224.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         br->SetColor(muted);
@@ -3638,7 +3809,7 @@ void DesktopWidgetsManager::DrawMediaContent(
     drawArtwork(artRc, 12.0f);
     card.hits.push_back({"media-jump", artRc, 0});
 
-    br->SetColor(fg);
+    br->SetColor(mediaHoverId_ == "media-jump" ? appleBlue : fg);
     rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontMediaTitle_.Get(),
                   D2D1::RectF(101.0f, 39.0f, w - 14.0f, 61.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     br->SetColor(muted);
@@ -3756,6 +3927,7 @@ bool DesktopWidgetsManager::RenderPreviewShowcase(HINSTANCE hInstance, bool isDa
     sampleMedia.sourceDisplayName = L"QQ音乐";
     sampleMedia.positionSec = 104.0;
     sampleMedia.durationSec = 248.0;
+    sampleMedia.canSeek = true;
     sampleMedia.hasAppVolume = true;
     sampleMedia.appVolume = 0.72f;
     sampleMedia.accentR = 14;

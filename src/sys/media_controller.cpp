@@ -6,6 +6,8 @@
 #include <mmdeviceapi.h>
 #include <objbase.h>
 #include <psapi.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -399,6 +401,35 @@ BOOL CALLBACK EnumFindAppWndProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+std::wstring FindRunningExePathByStem(const std::wstring& targetStem) {
+    if (targetStem.empty()) return {};
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::wstring found;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == GetCurrentProcessId()) continue;
+            std::wstring exeName = pe.szExeFile;
+            const size_t dot = exeName.rfind(L'.');
+            if (dot != std::wstring::npos) exeName = exeName.substr(0, dot);
+            if (!MatchesSourceExe(ToLower(exeName), targetStem)) continue;
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hProc) continue;
+            wchar_t buf[MAX_PATH * 2]{};
+            DWORD len = static_cast<DWORD>(std::size(buf));
+            if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
+                found.assign(buf, len);
+            }
+            CloseHandle(hProc);
+            if (!found.empty()) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 } // namespace
 
 MediaController& MediaController::Instance() {
@@ -467,7 +498,22 @@ bool MediaController::ActivateSourceApp() {
         AppLauncher::FocusWindow(ctx.bestHwnd);
         return true;
     }
-    return SystemStatus::Instance().WakeTrayResidentApp(fullPath, friendly);
+    if (fullPath.empty()) {
+        fullPath = FindRunningExePathByStem(stem);
+        if (!fullPath.empty()) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            lastSourceFullPath_ = fullPath;
+        }
+    }
+    if (SystemStatus::Instance().WakeTrayResidentApp(fullPath, friendly)) {
+        return true;
+    }
+    if (!fullPath.empty()) {
+        const INT_PTR rc = reinterpret_cast<INT_PTR>(
+            ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        return rc > 32;
+    }
+    return false;
 }
 
 void MediaController::WorkerLoop() {
@@ -639,7 +685,13 @@ void MediaController::WorkerLoop() {
             if (tl) {
                 const double startSec = std::chrono::duration<double>(tl.StartTime()).count();
                 const double endSec = std::chrono::duration<double>(tl.EndTime()).count();
-                const double posSec = std::chrono::duration<double>(tl.Position()).count();
+                double posSec = std::chrono::duration<double>(tl.Position()).count();
+                if (snap.isPlaying) {
+                    const double elapsed = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
+                    if (elapsed > 0.0 && elapsed < 36000.0) {
+                        posSec += elapsed;
+                    }
+                }
                 cachedStartSec = startSec;
                 snap.durationSec = (std::max)(0.0, endSec - startSec);
                 snap.positionSec = std::clamp(posSec - startSec, 0.0, snap.durationSec > 0.0 ? snap.durationSec : posSec);

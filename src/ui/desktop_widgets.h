@@ -197,6 +197,11 @@ private:
     // SMTC Media artwork cache & live audio rhythm state
     MediaSnapshot mediaSnap_{};
     ULONGLONG seekHoldUntil_ = 0;
+    std::string mediaHoverId_;
+    std::string mediaPressId_;
+    ULONGLONG mediaFlashUntil_ = 0;
+    ULONGLONG volHudUntil_ = 0;
+    ULONGLONG volHoldUntil_ = 0;
     float mediaVisPhase_ = 0.0f;
     float mediaVisEnergy_ = 0.0f;
     float mediaVisBars_[20]{};
@@ -250,6 +255,7 @@ private:
     static constexpr UINT_PTR kTimerTick = 1;
     static constexpr UINT_PTR kTimerTodoTip = 2;
     static constexpr UINT_PTR kTimerMediaAnim = 3;
+    static constexpr UINT_PTR kTimerMediaFeedback = 4;
     static constexpr UINT kWmWeatherDone = WM_APP + 211;
 };
 
