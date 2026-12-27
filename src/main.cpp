@@ -570,7 +570,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    dg::Logger::Instance().Info("DeskGrid Native v2 (Dock + macOS MenuBar + TaskbarShield) starting");
+    dg::Logger::Instance().Info("DeskGrid v1.0.0 starting");
 
     // 1. Recover any orphaned taskbar backup from an abnormal prior exit.
     dg::TaskbarShield::Instance().RecoverOrphanBackupOnBoot();

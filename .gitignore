@@ -1,5 +1,6 @@
 build/
 release/
+packaging/dist/
 out/
 .vs/
 *.obj

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(DeskGridDockNative VERSION 2.0.0 LANGUAGES CXX)
+project(DeskGrid VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,6 +73,7 @@ target_link_libraries(deskgrid_core PUBLIC
 
 add_executable(deskgrid_native WIN32
     src/main.cpp
+    src/app/deskgrid.rc
 )
 target_link_libraries(deskgrid_native PRIVATE deskgrid_core)
 

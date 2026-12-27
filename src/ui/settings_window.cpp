@@ -1549,16 +1549,35 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     rt->DrawRoundedRectangle(D2D1::RoundedRect(hero, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
 
     const D2D1_RECT_F hIc = D2D1::RectF(hero.left + 16.0f, hero.top + 24.0f, hero.left + 68.0f, hero.top + 76.0f);
-    FillGradRect(rt, hIc, 14.0f, Rgba(0, 122, 255), Rgba(88, 86, 214), true);
+    FillGradRect(rt, hIc, 12.0f, Rgba(56, 189, 248), Rgba(59, 79, 216), true);
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 0.5f, hIc.top + 0.5f, hIc.right - 0.5f, hIc.bottom - 0.5f), 11.5f, 11.5f), brush_.Get(), 1.0f);
+    // 2x2 frosted bento grid matching dock-grid-prism icon
     brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 13.0f, hIc.top + 16.0f, hIc.right - 13.0f, hIc.bottom - 16.0f), 4.0f, 4.0f), brush_.Get(), 2.0f);
-    rt->DrawLine(D2D1::Point2F(hIc.left + 19.0f, hIc.bottom - 22.0f), D2D1::Point2F(hIc.right - 19.0f, hIc.bottom - 22.0f), brush_.Get(), 2.0f);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 12.0f, hIc.top + 10.0f, hIc.left + 24.0f, hIc.top + 22.0f), 3.0f, 3.0f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.72f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 28.0f, hIc.top + 10.0f, hIc.left + 40.0f, hIc.top + 22.0f), 3.0f, 3.0f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.52f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 12.0f, hIc.top + 25.0f, hIc.left + 24.0f, hIc.top + 32.0f), 2.2f, 2.2f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.88f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 28.0f, hIc.top + 25.0f, hIc.left + 40.0f, hIc.top + 32.0f), 2.2f, 2.2f), brush_.Get());
+    // Floating liquid glass dock pill
+    const D2D1_RECT_F hDock = D2D1::RectF(hIc.left + 8.0f, hIc.top + 35.5f, hIc.right - 8.0f, hIc.top + 43.5f);
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.36f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(hDock, 4.0f, 4.0f), brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.45f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(hDock, 4.0f, 4.0f), brush_.Get(), 0.75f);
+    for (int d = 0; d < 4; ++d) {
+        const float cx = hDock.left + 7.5f + d * 7.0f;
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, d == 1 ? 1.0f : 0.86f));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (hDock.top + hDock.bottom) * 0.5f), d == 1 || d == 2 ? 2.1f : 1.9f, d == 1 || d == 2 ? 2.1f : 1.9f), brush_.Get());
+    }
 
-    const wchar_t* heroTitle = L"DeskGrid Dock Native";
+    const wchar_t* heroTitle = L"DeskGrid";
     brush_->SetColor(fg);
     rt->DrawTextW(heroTitle, static_cast<UINT32>(wcslen(heroTitle)), fontHeroTitle_.Get(),
                   D2D1::RectF(hero.left + 84.0f, hero.top + 16.0f, hero.right - 16.0f, hero.top + 40.0f), brush_.Get());
-    const wchar_t* heroSub = L"版本 v2.0.0-alpha · 纯原生 Win32 + Direct2D";
+    const wchar_t* heroSub = L"版本 v1.0.0 · 纯原生 Win32 + Direct2D";
     brush_->SetColor(muted);
     rt->DrawTextW(heroSub, static_cast<UINT32>(wcslen(heroSub)), fontRowSub_.Get(),
                   D2D1::RectF(hero.left + 84.0f, hero.top + 40.0f, hero.right - 16.0f, hero.top + 58.0f), brush_.Get());
@@ -1584,7 +1603,7 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     const D2D1_RECT_F introCard = D2D1::RectF(body.left, s1y + 24.0f, body.right, s1y + 24.0f + 78.0f);
     DrawInsetCard(rt, introCard);
     const wchar_t* introText =
-        L"DeskGrid Dock Native 是一款为 Windows 打造的轻量级 macOS 风格桌面 Dock 与顶部状态栏工具，"
+        L"DeskGrid 是一款为 Windows 打造的轻量级 macOS 风格桌面 Dock 与顶部状态栏工具，"
         L"采用纯原生 C++20 + Win32 + Direct2D 渲染引擎，兼顾高帧率动效与极低内存占用。";
     brush_->SetColor(isDark_ ? Rgba(226, 232, 240, 0.94f) : Rgba(51, 65, 85, 0.94f));
     rt->DrawTextW(introText, static_cast<UINT32>(wcslen(introText)),
@@ -1607,7 +1626,7 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     swprintf_s(runtimeBuf, L"%.0fHz · %.1f MB", hz > 0.0 ? hz : 200.0, mb);
 
     const wchar_t* envTitles[3] = {L"当前版本", L"核心架构", L"实时运行状态"};
-    const wchar_t* envVals[3]   = {L"v2.0.0-alpha", L"C++20 · Win32 · Direct2D（零 Electron）", runtimeBuf};
+    const wchar_t* envVals[3]   = {L"v1.0.0", L"C++20 · Win32 · Direct2D（零 Electron）", runtimeBuf};
     for (int i = 0; i < 3; ++i) {
         const float y0 = envCard.top + i * 44.0f;
         if (i > 0) {
@@ -1822,17 +1841,24 @@ void SettingsWindow::Render(bool updateWindow) {
         const D2D1_RECT_F brandDrag = D2D1::RectF(sb.left, sb.top, sb.right, sb.top + 60.0f);
         hits_.push_back({HitKind::DragArea, brandDrag, 0});
         const D2D1_RECT_F bIc = D2D1::RectF(sb.left + 16.0f, sb.top + 18.0f, sb.left + 44.0f, sb.top + 46.0f);
-        FillGradRect(rt, bIc, 8.0f, Rgba(0, 122, 255), Rgba(88, 86, 214), true);
+        FillGradRect(rt, bIc, 7.0f, Rgba(56, 189, 248), Rgba(59, 79, 216), true);
         brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 6.0f, bIc.top + 7.5f, bIc.right - 6.0f, bIc.bottom - 7.5f), 2.8f, 2.8f), brush_.Get(), 1.6f);
-        rt->DrawLine(D2D1::Point2F(bIc.left + 9.5f, bIc.bottom - 11.0f), D2D1::Point2F(bIc.right - 9.5f, bIc.bottom - 11.0f), brush_.Get(), 1.6f);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 6.5f, bIc.top + 5.5f, bIc.left + 12.5f, bIc.top + 11.5f), 1.6f, 1.6f), brush_.Get());
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.72f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 15.5f, bIc.top + 5.5f, bIc.left + 21.5f, bIc.top + 11.5f), 1.6f, 1.6f), brush_.Get());
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.54f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 6.5f, bIc.top + 13.5f, bIc.left + 12.5f, bIc.top + 17.5f), 1.2f, 1.2f), brush_.Get());
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.88f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 15.5f, bIc.top + 13.5f, bIc.left + 21.5f, bIc.top + 17.5f), 1.2f, 1.2f), brush_.Get());
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.38f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bIc.left + 4.5f, bIc.top + 19.8f, bIc.right - 4.5f, bIc.top + 23.6f), 1.9f, 1.9f), brush_.Get());
 
         const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
         const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.90f) : Rgba(100, 116, 139, 0.90f);
         brush_->SetColor(fg);
         rt->DrawTextW(L"DeskGrid 设置", 11, fontBrand_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 17.0f, sb.right - 8.0f, sb.top + 34.0f), brush_.Get());
         brush_->SetColor(muted);
-        rt->DrawTextW(L"Native v2.0", 11, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
+        rt->DrawTextW(L"v1.0.0", 6, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
 
         // Sidebar 8 category tabs
         const SettingsTab tabs[8] = {

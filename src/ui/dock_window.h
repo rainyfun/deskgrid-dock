@@ -221,6 +221,7 @@ private:
     bool animRunning_ = false;
     bool trayAdded_ = false;
     bool trayMenuOpen_ = false;
+    HICON trayIcon_ = nullptr;
     IDropTarget* dropTarget_ = nullptr;
 
     // Modeless Liquid Glass multi-window hover switcher card (Scheme B + 1+2)

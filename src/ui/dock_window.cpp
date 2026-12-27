@@ -11,6 +11,7 @@
 #include <numeric>
 
 #include "app/logger.h"
+#include "app/resource.h"
 #include "sys/taskbar_shield.h"
 
 namespace dg {
@@ -1947,7 +1948,7 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
         ctx_,
         hInstance_,
         L"DeskGridNativeV2_DockWindow",
-        L"DeskGrid Dock Native",
+        L"DeskGrid",
         -32000,
         -32000,
         800,
@@ -2045,6 +2046,10 @@ void DockWindow::Destroy() {
     }
     surfaceShown_ = false;
     RemoveSystemTrayIcon();
+    if (trayIcon_) {
+        DestroyIcon(trayIcon_);
+        trayIcon_ = nullptr;
+    }
     ReleaseResources();
     for (auto& s : slots_) {
         s.bitmap.Reset();
@@ -4613,7 +4618,7 @@ void DockWindow::ShowSlotContextMenu(int slotIndex, POINT screenPt) {
     AppendMenuW(menu, MF_STRING, kCmdToggleTheme, isDark_ ? L"切换为浅色毛玻璃" : L"切换为深色毛玻璃");
     AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"重新加载配置");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
+    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid");
 
     // Ensure menu dismisses reliably when clicking outside.
     SetForegroundWindow(surface_.Handle());
@@ -4683,7 +4688,7 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
     AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置…");
     AppendMenuW(menu, MF_STRING, kCmdRestoreTaskbar, L"一键恢复系统任务栏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid Native");
+    AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid");
 
     POINT pt{};
     UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
@@ -4727,8 +4732,17 @@ void DockWindow::AddSystemTrayIcon() {
     nid.uID = kTrayIconId;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = kTrayCallbackMsg;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(nid.szTip, L"DeskGrid Native Dock v2");
+    if (!trayIcon_) {
+        trayIcon_ = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr),
+            MAKEINTRESOURCEW(IDI_APPICON),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR));
+    }
+    nid.hIcon = trayIcon_ ? trayIcon_ : LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"DeskGrid v1.0");
     trayAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
 }
 
@@ -4854,6 +4868,10 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             surfaceShown_ = false;
             RemoveSystemTrayIcon();
+    if (trayIcon_) {
+        DestroyIcon(trayIcon_);
+        trayIcon_ = nullptr;
+    }
             return 0;
         default:
             if (wmTaskbarCreated_ != 0 && msg == wmTaskbarCreated_) {

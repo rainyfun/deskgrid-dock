@@ -2,6 +2,7 @@
 #include <objbase.h>
 #include <d2d1helper.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -144,17 +145,24 @@ void TestIconLoaderRealItems() {
     CHECK(trash.HasVisiblePixels());
 
     dg::AppConfig cfg;
-    if (dg::ConfigStore::LoadReadOnly(dg::ConfigStore::DefaultV1ConfigPath(), cfg)) {
+    if (dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cfg)) {
         size_t okCount = 0;
+        size_t existingCount = 0;
         for (const auto& it : cfg.items) {
             const std::wstring path = dg::AppLauncher::Utf8ToWide(it.path);
+            std::error_code ec;
+            const bool isVirtual = (it.id == "my-computer" || it.id == "recycle-bin");
+            if (isVirtual || (!path.empty() && std::filesystem::exists(path, ec))) {
+                ++existingCount;
+            }
             auto px = dg::IconLoader::LoadForDockItem(it.id, path, 96);
             if (px.HasVisiblePixels()) {
                 ++okCount;
             }
         }
-        CHECK(okCount >= 20);
-        std::cout << "[PASS] TestIconLoaderRealItems (ok=" << okCount << "/" << cfg.items.size() << ")" << std::endl;
+        CHECK(okCount >= existingCount);
+        std::cout << "[PASS] TestIconLoaderRealItems (ok=" << okCount
+                  << "/" << cfg.items.size() << ", existing=" << existingCount << ")" << std::endl;
     }
 }
 

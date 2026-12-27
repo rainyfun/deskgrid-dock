@@ -1,0 +1,37 @@
+<svg viewBox="0 0 256 256" width="256" height="256" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="dg_bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#007AFF"/>
+      <stop offset="100%" stop-color="#3b4fd8"/>
+    </linearGradient>
+    <linearGradient id="dg_sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.27"/>
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="dg_clip">
+      <rect x="12" y="12" width="232" height="232" rx="52.2" ry="52.2"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#dg_clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52.2" ry="52.2" fill="url(#dg_bg)"/>
+    <!-- 2x2 Frosted Bento Grid -->
+    <rect x="64" y="54" width="56" height="54" rx="14" fill="#ffffff" fill-opacity="0.96"/>
+    <rect x="136" y="54" width="56" height="54" rx="14" fill="#ffffff" fill-opacity="0.72"/>
+    <rect x="64" y="122" width="56" height="32" rx="10" fill="#ffffff" fill-opacity="0.52"/>
+    <rect x="136" y="122" width="56" height="32" rx="10" fill="#ffffff" fill-opacity="0.88"/>
+    <!-- Small crisp accent dot inside top-left card -->
+    <circle cx="80" cy="70" r="5" fill="#007AFF" fill-opacity="0.35"/>
+    <!-- Floating Liquid Glass Dock Pill -->
+    <rect x="44" y="168" width="168" height="38" rx="19" fill="rgba(255,255,255,0.37)" stroke="rgba(255,255,255,0.44)" stroke-width="2"/>
+    <circle cx="80" cy="187" r="9.5" fill="#ffffff" fill-opacity="0.92"/>
+    <circle cx="112" cy="187" r="10.5" fill="#ffffff"/>
+    <circle cx="144" cy="187" r="10.5" fill="#ffffff" fill-opacity="0.86"/>
+    <circle cx="176" cy="187" r="9.5" fill="#ffffff" fill-opacity="0.72"/>
+    <rect x="12" y="12" width="232" height="122" fill="url(#dg_sheen)"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51.4" ry="51.4"
+        fill="none" stroke="rgba(255,255,255,0.29)" stroke-width="2.4"/>
+  <rect x="12" y="12" width="232" height="232" rx="52.2" ry="52.2"
+        fill="none" stroke="rgba(0,0,0,0.22)" stroke-width="1"/>
+</svg>
