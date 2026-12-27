@@ -43,7 +43,8 @@ FittedMetrics FitDockMetrics(
     double preferredSize,
     double preferredScale,
     double maxOuterSpan,
-    const std::vector<int>& dividerBeforeIndices = {});
+    const std::vector<int>& dividerBeforeIndices = {},
+    double hoverMaxOuterSpan = 0.0);
 
 int NearestIndex(
     const std::vector<double>& sizes,

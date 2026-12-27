@@ -116,10 +116,13 @@ FittedMetrics FitDockMetrics(
     double preferredSize,
     double preferredScale,
     double maxOuterSpan,
-    const std::vector<int>& dividerBeforeIndices) {
+    const std::vector<int>& dividerBeforeIndices,
+    double hoverMaxOuterSpan) {
     if (totalSlots <= 0 || maxOuterSpan <= 0.0) {
         return {preferredSize, preferredScale};
     }
+
+    const double effectiveHoverSpan = (hoverMaxOuterSpan > maxOuterSpan) ? hoverMaxOuterSpan : maxOuterSpan;
 
     auto peakSpan = [&](double b, double s) {
         return DockOuterSpan(
@@ -127,28 +130,27 @@ FittedMetrics FitDockMetrics(
             dividerBeforeIndices);
     };
 
-    if (peakSpan(preferredSize, preferredScale) <= maxOuterSpan) {
-        return {preferredSize, preferredScale};
-    }
-
     const std::vector<double> zeros(static_cast<size_t>(totalSlots), 0.0);
     const double fixedChrome = DockOuterSpan(zeros, dividerBeforeIndices);
     const double maxStaticBase = (std::max)(16.0, (maxOuterSpan - fixedChrome) / static_cast<double>(totalSlots));
 
-    // Resting-first priority: preserve user's chosen iconSize as long as resting icons fit inside maxOuterSpan,
-    // trading away hover-magnify headroom first instead of shrinking resting icons aggressively.
-    if (preferredSize <= maxStaticBase) {
-        double lo = 1.0;
-        double hi = (std::max)(1.0, preferredScale);
-        for (int i = 0; i < 16; ++i) {
-            const double mid = (lo + hi) * 0.5;
-            if (peakSpan(preferredSize, mid) <= maxOuterSpan) lo = mid;
-            else hi = mid;
-        }
-        return {preferredSize, std::floor(lo * 100.0) / 100.0};
+    // 1. Resting icons strictly stay as large as maxOuterSpan allows (capped by preferredSize).
+    const double baseSize = std::floor((std::min)(preferredSize, maxStaticBase) * 10.0) / 10.0;
+
+    // 2. Fit hover fisheye magnification against effectiveHoverSpan (screen headroom on live desktop),
+    //    so large resting icons STILL keep silky macOS fisheye magnification!
+    if (peakSpan(baseSize, preferredScale) <= effectiveHoverSpan) {
+        return {baseSize, preferredScale};
     }
 
-    return {std::floor(maxStaticBase * 10.0) / 10.0, 1.0};
+    double lo = 1.0;
+    double hi = (std::max)(1.0, preferredScale);
+    for (int i = 0; i < 16; ++i) {
+        const double mid = (lo + hi) * 0.5;
+        if (peakSpan(baseSize, mid) <= effectiveHoverSpan) lo = mid;
+        else hi = mid;
+    }
+    return {baseSize, std::floor(lo * 100.0) / 100.0};
 }
 
 int NearestIndex(

@@ -191,6 +191,7 @@ private:
     double maxSpanRatio_ = magnify::DOCK_MAX_SPAN_RATIO;
     float shelfGlassOpacity_ = 0.86f;
     double maxOuterSpan_ = 1400.0;
+    double hoverOuterSpan_ = 1400.0;
     double fittedBaseSize_ = magnify::BASE_SIZE;
     double fittedMaxScale_ = magnify::MAX_SCALE;
     double dockBottomOffset_ = 32.0;

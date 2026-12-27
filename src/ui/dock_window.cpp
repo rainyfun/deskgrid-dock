@@ -2208,6 +2208,7 @@ void DockWindow::RecomputeWindowBounds() {
     const double monDipW = static_cast<double>(mi.rcMonitor.right - mi.rcMonitor.left) / scale;
     const double monDipH = static_cast<double>(mi.rcMonitor.bottom - mi.rcMonitor.top) / scale;
     maxOuterSpan_ = monDipW * maxSpanRatio_;
+    hoverOuterSpan_ = (std::max)(maxOuterSpan_, monDipW - 24.0);
 
     const auto divs = DividerIndices();
 
@@ -2216,12 +2217,13 @@ void DockWindow::RecomputeWindowBounds() {
         preferredIconSize_,
         preferredMaxScale_,
         maxOuterSpan_,
-        divs);
+        divs,
+        hoverOuterSpan_);
     fittedBaseSize_ = fitted.baseSize;
     fittedMaxScale_ = fitted.maxScale;
 
     const double maxIconH = fittedBaseSize_ * fittedMaxScale_ + 14.0;
-    const double winDipW = (std::max)(kMinWindowWidthDip, maxOuterSpan_ + kShadowSide * 2.0);
+    const double winDipW = (std::min)(monDipW, (std::max)(kMinWindowWidthDip, hoverOuterSpan_ + kShadowSide * 2.0));
     const double winDipH = kTooltipReserve + maxIconH + kShelfPadV * 2.0 + kDotReserve + dockBottomOffset_ + kShadowBottom;
 
     const int winPxW = static_cast<int>(std::ceil(winDipW * scale));
@@ -3063,7 +3065,7 @@ void DockWindow::StepFrame(double dtSeconds) {
         divs,
         fittedBaseSize_,
         fittedMaxScale_,
-        maxOuterSpan_);
+        hoverOuterSpan_);
 
     if (draggingSlot_ && dragSlotIndex_ >= 0 && dragSlotIndex_ < static_cast<int>(targets.size())) {
         for (size_t i = 0; i < targets.size(); ++i) {
