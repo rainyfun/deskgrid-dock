@@ -469,6 +469,8 @@ struct FolderRenameModalState {
     LayeredSurface surface;
     bool isDark = false;
     std::wstring text;
+    std::wstring errorMsg;
+    std::function<std::wstring(const std::wstring&)> validate;
     bool caretVisible = true;
     bool accepted = false;
     bool done = false;
@@ -479,12 +481,27 @@ struct FolderRenameModalState {
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> fontTitle;
     ComPtr<IDWriteTextFormat> fontInput;
+    ComPtr<IDWriteTextFormat> fontErr;
     ComPtr<IDWriteTextFormat> fontBtn;
 
     static constexpr float kPad = 16.0f;
     static constexpr float kW = 340.0f;
-    static constexpr float kH = 142.0f;
+    static constexpr float kH = 162.0f;
     static constexpr UINT_PTR kTimerCaret = 831;
+
+    void TryConfirm() {
+        if (validate) {
+            const std::wstring err = validate(text);
+            if (!err.empty()) {
+                errorMsg = err;
+                caretVisible = true;
+                Render();
+                return;
+            }
+        }
+        accepted = true;
+        done = true;
+    }
 
     void Render() {
         ID2D1DCRenderTarget* rt = surface.RenderTarget();
@@ -502,6 +519,7 @@ struct FolderRenameModalState {
             };
             mk(fontTitle, 13.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
             mk(fontInput, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+            mk(fontErr, 11.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
             mk(fontBtn, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         rt = surface.BeginDraw();
@@ -525,14 +543,15 @@ struct FolderRenameModalState {
 
         const D2D1_COLOR_F fg = isDark ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
         const D2D1_COLOR_F muted = isDark ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+        const D2D1_COLOR_F errCol = isDark ? Rgba(251, 113, 133, 0.98f) : Rgba(239, 68, 68, 0.98f);
 
         brush->SetColor(fg);
         rt->DrawTextW(L"重命名", 3, fontTitle.Get(), D2D1::RectF(card.left + 18.0f, card.top + 14.0f, card.right - 18.0f, card.top + 38.0f), brush.Get());
 
-        inputRc = D2D1::RectF(card.left + 18.0f, card.top + 48.0f, card.right - 18.0f, card.top + 82.0f);
+        inputRc = D2D1::RectF(card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.top + 80.0f);
         brush->SetColor(isDark ? Rgba(15, 23, 42, 0.62f) : Rgba(255, 255, 255, 0.96f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(inputRc, 9.0f, 9.0f), brush.Get());
-        brush->SetColor(AccentBlue(0.75f));
+        brush->SetColor(!errorMsg.empty() ? errCol : AccentBlue(0.75f));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRc, 9.0f, 9.0f), brush.Get(), 1.3f);
 
         const D2D1_RECT_F txtRc = D2D1::RectF(inputRc.left + 10.0f, inputRc.top, inputRc.right - 10.0f, inputRc.bottom);
@@ -554,6 +573,13 @@ struct FolderRenameModalState {
             rt->DrawLine(D2D1::Point2F(cx, inputRc.top + 8.0f), D2D1::Point2F(cx, inputRc.bottom - 8.0f), brush.Get(), 1.6f);
         }
         rt->PopAxisAlignedClip();
+
+        if (!errorMsg.empty() && fontErr) {
+            brush->SetColor(errCol);
+            rt->DrawTextW(errorMsg.c_str(), static_cast<UINT32>(errorMsg.size()), fontErr.Get(),
+                          D2D1::RectF(inputRc.left + 2.0f, inputRc.bottom + 4.0f, inputRc.right, inputRc.bottom + 24.0f),
+                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
 
         cancelRc = D2D1::RectF(card.right - 164.0f, card.bottom - 42.0f, card.right - 96.0f, card.bottom - 14.0f);
         okRc = D2D1::RectF(card.right - 88.0f, card.bottom - 42.0f, card.right - 18.0f, card.bottom - 14.0f);
@@ -599,16 +625,17 @@ LRESULT CALLBACK FolderRenameModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             if (ch == L'\b') {
                 if (!st->text.empty()) {
                     st->text.pop_back();
+                    st->errorMsg.clear();
                     st->caretVisible = true;
                     st->Render();
                 }
             } else if (ch == L'\r') {
-                st->accepted = true;
-                st->done = true;
+                st->TryConfirm();
             } else if (ch == 27) {
                 st->done = true;
             } else if (ch >= 32) {
                 st->text.push_back(ch);
+                st->errorMsg.clear();
                 st->caretVisible = true;
                 st->Render();
             }
@@ -616,7 +643,7 @@ LRESULT CALLBACK FolderRenameModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) { st->done = true; return 0; }
-            if (wParam == VK_RETURN) { st->accepted = true; st->done = true; return 0; }
+            if (wParam == VK_RETURN) { st->TryConfirm(); return 0; }
             break;
         case WM_MOUSEMOVE: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
@@ -630,7 +657,7 @@ LRESULT CALLBACK FolderRenameModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         case WM_LBUTTONUP: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
-            if (PtInRectF(st->okRc, dx, dy)) { st->accepted = true; st->done = true; }
+            if (PtInRectF(st->okRc, dx, dy)) { st->TryConfirm(); }
             else if (PtInRectF(st->cancelRc, dx, dy)) { st->done = true; }
             return 0;
         }
@@ -646,11 +673,13 @@ bool ShowFolderRenameModal(
     bool isDark,
     float dpi,
     const std::wstring& initialName,
-    std::wstring& outName) {
+    std::wstring& outName,
+    std::function<std::wstring(const std::wstring&)> validate = nullptr) {
     FolderRenameModalState st;
     st.ctx = &ctx;
     st.isDark = isDark;
     st.text = initialName;
+    st.validate = std::move(validate);
 
     const float scale = dpi > 0.0f ? dpi / 96.0f : 1.0f;
     const int pxW = static_cast<int>(std::ceil((FolderRenameModalState::kW + FolderRenameModalState::kPad * 2.0f) * scale));
@@ -694,6 +723,7 @@ bool ShowFolderRenameModal(
     st.brush.Reset();
     st.fontTitle.Reset();
     st.fontInput.Reset();
+    st.fontErr.Reset();
     st.fontBtn.Reset();
     st.surface.Destroy();
     return ok;
@@ -1591,9 +1621,56 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
         std::wstring initial = inSubdir && !targetPath.empty()
             ? std::filesystem::path(targetPath).filename().wstring()
             : item.name;
+        auto computeFinalName = [&](const std::wstring& clean) -> std::wstring {
+            if (targetPath.empty()) return clean;
+            std::error_code ec;
+            const std::filesystem::path oldP(targetPath);
+            if (std::filesystem::is_directory(oldP, ec)) return clean;
+            const std::wstring oldExt = oldP.extension().wstring();
+            const std::wstring oldExtLower = ToLowerW(oldExt);
+            std::wstring res = clean;
+            if (!oldExt.empty()) {
+                if (oldExtLower == L".lnk" || oldExtLower == L".url") {
+                    const std::wstring resExtLower = ToLowerW(std::filesystem::path(res).extension().wstring());
+                    if (resExtLower != oldExtLower) res += oldExt;
+                } else if (std::filesystem::path(res).extension().empty()) {
+                    res += oldExt;
+                }
+            }
+            return res;
+        };
+        auto validateName = [&](const std::wstring& raw) -> std::wstring {
+            const std::wstring clean = TrimAndValidateFileName(raw);
+            if (clean.empty()) {
+                return L"名称不能为空，且不能包含 \\ / : * ? \" < > |";
+            }
+            std::error_code ec;
+            if (!targetPath.empty()) {
+                const std::filesystem::path oldP(targetPath);
+                const std::wstring finalName = computeFinalName(clean);
+                const std::filesystem::path newP = oldP.parent_path() / finalName;
+                if (ToLowerW(oldP.wstring()) != ToLowerW(newP.wstring()) && std::filesystem::exists(newP, ec)) {
+                    return item.isDir ? L"已存在同名文件夹，请更换名称" : L"已存在同名文件，请更换名称";
+                }
+            }
+            const std::wstring candDisplay = ToLowerW(StripShortcutSuffix(clean));
+            const std::wstring candStem = ToLowerW(StripShortcutSuffix(std::filesystem::path(clean).stem().wstring()));
+            for (size_t j = 0; j < entries_.size(); ++j) {
+                if (j == idx) continue;
+                const auto& other = entries_[j];
+                if (other.isDir != item.isDir) continue;
+                const std::wstring otherName = ToLowerW(StripShortcutSuffix(other.name));
+                const std::wstring otherStem = ToLowerW(StripShortcutSuffix(std::filesystem::path(other.name).stem().wstring()));
+                if (otherName == candDisplay || (!inSubdir && !candStem.empty() && otherStem == candStem)) {
+                    return item.isDir ? L"已存在同名文件夹，请更换名称" : L"已存在同名文件，请更换名称";
+                }
+            }
+            return {};
+        };
+
         std::wstring entered;
         menuOpen_ = true;
-        const bool ok = ShowFolderRenameModal(ctx_, hInstance_, isDark_, surface_.Dpi(), initial, entered);
+        const bool ok = ShowFolderRenameModal(ctx_, hInstance_, isDark_, surface_.Dpi(), initial, entered, validateName);
         menuOpen_ = false;
         if (visible_ && surface_.Handle()) {
             SetForegroundWindow(surface_.Handle());
@@ -1603,7 +1680,7 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
             if (!clean.empty()) {
                 if (inSubdir && !targetPath.empty()) {
                     const std::filesystem::path oldP(targetPath);
-                    const std::filesystem::path newP = oldP.parent_path() / clean;
+                    const std::filesystem::path newP = oldP.parent_path() / computeFinalName(clean);
                     std::error_code ec;
                     if (ToLowerW(oldP.wstring()) != ToLowerW(newP.wstring()) && !std::filesystem::exists(newP, ec)) {
                         MoveFileW(oldP.c_str(), newP.c_str());
