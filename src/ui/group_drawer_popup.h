@@ -34,6 +34,7 @@ public:
 
     void ToggleOrShowGroup(
         HINSTANCE hInstance,
+        HWND dockHwnd,
         POINT anchorBottomCenterPx,
         bool isDark,
         const std::string& groupName,
@@ -76,6 +77,7 @@ private:
     LayeredSurface surface_;
     std::unique_ptr<DragGhostWindow> dragGhost_;
     HINSTANCE hInstance_ = nullptr;
+    HWND dockHwnd_ = nullptr;
     GroupDrawerCallbacks callbacks_;
 
     bool created_ = false;

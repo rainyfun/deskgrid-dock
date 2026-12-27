@@ -350,6 +350,7 @@ void GroupDrawerPopup::PositionWindow(POINT anchorPx, float scale) {
 
 void GroupDrawerPopup::ToggleOrShowGroup(
     HINSTANCE hInstance,
+    HWND dockHwnd,
     POINT anchorBottomCenterPx,
     bool isDark,
     const std::string& groupName,
@@ -358,7 +359,18 @@ void GroupDrawerPopup::ToggleOrShowGroup(
         Hide();
         return;
     }
+    const bool switchingInPlace = visible_ && activeGroup_ != groupName;
+    if (switchingInPlace) {
+        if (dragGhost_) dragGhost_->Hide();
+        if (GetCapture() == surface_.Handle()) ReleaseCapture();
+        hoverId_.clear();
+        hoverIndex_ = -1;
+        pressIdx_ = -1;
+        dragCurIdx_ = -1;
+        dragging_ = false;
+    }
     hInstance_ = hInstance;
+    dockHwnd_ = dockHwnd;
     isDark_ = isDark;
     previewMode_ = false;
     activeGroup_ = groupName;
@@ -387,7 +399,9 @@ void GroupDrawerPopup::ToggleOrShowGroup(
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
     PositionWindow(anchorBottomCenterPx, scale);
     Render(true);
-    surface_.Show(SW_SHOW);
+    if (!switchingInPlace) {
+        surface_.Show(SW_SHOW);
+    }
     SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(surface_.Handle());
     SetFocus(surface_.Handle());
@@ -586,6 +600,14 @@ LRESULT GroupDrawerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     switch (msg) {
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ && !menuOpen_ && !dragging_) {
+                HWND nextHwnd = reinterpret_cast<HWND>(lParam);
+                POINT cur{};
+                GetCursorPos(&cur);
+                const bool clickOnDock = (dockHwnd_ != nullptr) &&
+                    (nextHwnd == dockHwnd_ || WindowFromPoint(cur) == dockHwnd_);
+                if (clickOnDock) {
+                    return 0;
+                }
                 Hide();
                 return 0;
             }

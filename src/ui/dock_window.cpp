@@ -2620,6 +2620,9 @@ bool DockWindow::IsInSelfOleDrag() const {
 
 void DockWindow::OpenFolderHubPopup(bool toggleIfVisible) {
     if (folderHubIndex_ < 0 || folderHubIndex_ >= static_cast<int>(slots_.size())) return;
+    if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+        groupDrawerPopup_->Hide();
+    }
     DesktopOrganizer::Instance().EnsureFilesSubdirMigrated(config_.settings.organizeStorageDir);
     if (!folderStackPopup_) {
         folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
@@ -2900,7 +2903,10 @@ void DockWindow::OpenGroupDrawerPopup(int slotIdx) {
         }
     };
 
-    groupDrawerPopup_->ToggleOrShowGroup(hInstance_, anchor, isDark_, slot.groupName, std::move(gCbs));
+    if (folderStackPopup_ && folderStackPopup_->IsVisible()) {
+        folderStackPopup_->Hide();
+    }
+    groupDrawerPopup_->ToggleOrShowGroup(hInstance_, surface_.Handle(), anchor, isDark_, slot.groupName, std::move(gCbs));
     forceRedraw_ = true;
     RenderFrame(true);
 }
@@ -4185,6 +4191,22 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
     const double dipY = static_cast<double>(py) / scale;
     const int idx = HitTestSlot(dipX, dipY);
     if (idx >= 0 && idx < static_cast<int>(slots_.size())) {
+        if (slots_[static_cast<size_t>(idx)].isGroupStack) {
+            HideWindowSwitcher();
+            manualRevealActive_ = false;
+            manualRevealUntil_ = 0;
+            slots_[static_cast<size_t>(idx)].bounceVel = -7.5;
+            animRunning_ = true;
+            forceRedraw_ = true;
+            OpenGroupDrawerPopup(idx);
+            pressSlotIndex_ = -1;
+            return;
+        }
+        if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+            groupDrawerPopup_->Hide();
+            forceRedraw_ = true;
+            RenderFrame(true);
+        }
         pressSlotIndex_ = idx;
         pressDipX_ = dipX;
         draggingSlot_ = false;
@@ -4205,6 +4227,11 @@ void DockWindow::OnLeftButtonDown(int px, int py) {
             }
         }
     } else {
+        if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+            groupDrawerPopup_->Hide();
+            forceRedraw_ = true;
+            RenderFrame(true);
+        }
         pressSlotIndex_ = -1;
     }
 }
@@ -4400,6 +4427,12 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     const int idx = HitTestSlot(dipX, dipY);
     if (idx < 0 || idx >= static_cast<int>(slots_.size())) {
         return;
+    }
+
+    if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+        groupDrawerPopup_->Hide();
+        forceRedraw_ = true;
+        RenderFrame(true);
     }
 
     if (slots_[static_cast<size_t>(idx)].isGroupStack) {
