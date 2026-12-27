@@ -1350,16 +1350,6 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         if (dstParent.empty()) dstParent = userDesk;
         const std::wstring fileName = std::filesystem::path(e.originalPath).filename().wstring();
         const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
-
-        if (e.hasDesktopPos) {
-            const std::wstring dropDst = MakeUniqueDestination(userDesk, fileName);
-            const POINT screenPt = DesktopIconClientToScreen(lv, POINT{e.desktopX, e.desktopY});
-            std::wstring landedPath;
-            if (DropFileOntoDesktopAt(e.archivedPath, dropDst, screenPt, landedPath)) {
-                ++restored;
-                continue;
-            }
-        }
         pendingFallback.push_back({e.archivedPath, dstPath, e});
     }
 
@@ -1401,18 +1391,28 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         NotifyAllDesktopsUpdated();
 
         if (!posTargets.empty()) {
-            // Poll while redraw is frozen until ALL restored items are indexed by IFolderView (up to 2500ms).
-            for (int attempt = 0; attempt < 72; ++attempt) {
+            // Poll briefly while redraw is frozen until restored items appear in IFolderView.
+            size_t lastFound = 0;
+            int stableTicks = 0;
+            for (int attempt = 0; attempt < 35; ++attempt) {
                 const auto snap = SnapshotDesktopIconPositions();
                 size_t found = 0;
                 for (const auto& [fullP, pt] : posTargets) {
                     (void)pt;
+                    const std::wstring fname = std::filesystem::path(fullP).filename().wstring();
                     if (snap.find(LowerNameKey(fullP)) != snap.end() ||
-                        snap.find(LowerNameKey(std::filesystem::path(fullP).filename().wstring())) != snap.end()) {
+                        snap.find(LowerNameKey(fname)) != snap.end() ||
+                        snap.find(LowerStemOf(fname)) != snap.end()) {
                         ++found;
                     }
                 }
                 if (found >= posTargets.size()) break;
+                if (found > 0 && found == lastFound) {
+                    if (++stableTicks >= 6) break;
+                } else {
+                    lastFound = found;
+                    stableTicks = 0;
+                }
                 Sleep(35);
             }
             RestoreDesktopIconPositions(posTargets, /*alreadyClientCoords=*/true);

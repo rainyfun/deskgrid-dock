@@ -617,12 +617,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
     };
 
+    auto syncFromDock = [&]() {
+        cfg.items = dock.CurrentItems();
+        cfg.settings.leftToolOrder = dock.LeftToolOrder();
+    };
+
     auto openSettings = [&]() {
         if (settingsWin.IsVisible()) {
             settingsWin.Hide();
             return;
         }
-        cfg.settings.leftToolOrder = dock.LeftToolOrder();
+        syncFromDock();
         dg::SettingsCallbacks sc;
         sc.onSettingsApplied = [&](const dg::AppSettings& nextSettings) {
             const bool prevBar = cfg.settings.topMenuBar;
@@ -647,7 +652,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                  nextSettings.topBarHideOnFullscreen != cfg.settings.topBarHideOnFullscreen);
 
             cfg.settings = nextSettings;
-            cfg.settings.leftToolOrder = dock.LeftToolOrder();
+            syncFromDock();
             cfg.widgets.enabled = cfg.settings.desktopWidgetsEnabled;
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
 
@@ -734,7 +739,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                         const std::filesystem::path savePath(pathPtr);
                         CoTaskMemFree(pathPtr);
                         try {
-                            cfg.settings.leftToolOrder = dock.LeftToolOrder();
+                            syncFromDock();
                             nlohmann::json bundle = {
                                 {"format", "deskgrid-backup"},
                                 {"version", 2},
@@ -883,6 +888,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                         if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
                             cfg.settings.organizeStorageDir = dg::AppLauncher::WideToUtf8(pathPtr);
                             CoTaskMemFree(pathPtr);
+                            syncFromDock();
                             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
                             dock.ReloadConfig(cfg);
                             settingsWin.UpdateSettingsSnapshot(cfg.settings);
@@ -896,6 +902,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         };
         sc.onResetOrganizeDir = [&]() {
             cfg.settings.organizeStorageDir.clear();
+            syncFromDock();
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
             dock.ReloadConfig(cfg);
             settingsWin.UpdateSettingsSnapshot(cfg.settings);
@@ -934,6 +941,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                             if (!utf8.empty() &&
                                 std::find(cfg.settings.indexExcludedDirs.begin(), cfg.settings.indexExcludedDirs.end(), utf8) == cfg.settings.indexExcludedDirs.end()) {
                                 cfg.settings.indexExcludedDirs.push_back(std::move(utf8));
+                                syncFromDock();
                                 dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
                                 dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
                                 dg::FileIndex::Instance().RebuildNow();
@@ -950,6 +958,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         sc.onRemoveIndexExcludeDir = [&](int idx) {
             if (idx >= 0 && static_cast<size_t>(idx) < cfg.settings.indexExcludedDirs.size()) {
                 cfg.settings.indexExcludedDirs.erase(cfg.settings.indexExcludedDirs.begin() + idx);
+                syncFromDock();
                 dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
                 dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
                 dg::FileIndex::Instance().RebuildNow();
@@ -986,6 +995,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dock.SetRestoreTaskbarCallback([&]() {
         dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
         cfg.settings.hideTaskbar = false;
+        syncFromDock();
         dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
         settingsWin.UpdateSettingsSnapshot(cfg.settings);
     });
@@ -1057,6 +1067,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         spCbs.onToggleTheme = [&]() {
             const bool nextDark = !dock.IsDarkTheme();
             cfg.settings.theme = nextDark ? "dark" : "light";
+            syncFromDock();
             dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
             dock.SetDarkTheme(nextDark);
             menubar.SetDarkTheme(nextDark, true);
@@ -1075,7 +1086,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             SHEmptyRecycleBinW(nullptr, nullptr, 0);
         };
         spCbs.getDockItems = [&]() {
-            return cfg.items;
+            return dock.CurrentItems();
         };
         spotlightWin.ShowOrToggle(hInstance, dock.IsDarkTheme(), cfg.settings.spotlightShortcut, std::move(spCbs));
     };

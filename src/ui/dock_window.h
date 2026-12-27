@@ -102,6 +102,7 @@ public:
     double LastBaseSize() const { return fittedBaseSize_; }
     double LastMaxScale() const { return fittedMaxScale_; }
     const std::vector<std::string>& LeftToolOrder() const { return config_.settings.leftToolOrder; }
+    const std::vector<DockItem>& CurrentItems() const { return config_.items; }
     const LayeredSurface& Surface() const { return surface_; }
 
 private:
