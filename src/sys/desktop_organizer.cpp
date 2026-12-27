@@ -391,7 +391,19 @@ void DesktopOrganizer::EnsureFilesSubdirMigrated(const std::string& configuredDi
         if (e.archivedPath.empty() || !std::filesystem::exists(e.archivedPath, ec)) {
             continue;
         }
-        const std::filesystem::path curPath(e.archivedPath);
+        // Auto-repair shortcuts whose .lnk extension was previously stripped during rename (e.g. Development1 -> Development1.lnk)
+        std::filesystem::path curPath(e.archivedPath);
+        if (!std::filesystem::is_directory(curPath, ec) && curPath.extension().empty()) {
+            const std::wstring origExt = LowerExtOf(e.originalPath);
+            if (origExt == L".lnk" || origExt == L".url") {
+                const std::filesystem::path fixedPath = curPath.wstring() + origExt;
+                if (!std::filesystem::exists(fixedPath, ec) && MoveFileW(curPath.c_str(), fixedPath.c_str())) {
+                    e.archivedPath = fixedPath.wstring();
+                    curPath = fixedPath;
+                    changed = true;
+                }
+            }
+        }
         if (!SamePath(curPath.parent_path().wstring(), base.wstring())) {
             continue;
         }
@@ -1221,11 +1233,18 @@ bool DesktopOrganizer::RenameEntryById(const std::string& id, const std::wstring
     const std::filesystem::path oldPath(it->archivedPath);
     if (!std::filesystem::exists(oldPath, ec)) return false;
 
-    const bool isDir = (it->category == OrganizeCategory::Folder) || std::filesystem::is_directory(oldPath, ec);
+    const bool isRealDir = std::filesystem::is_directory(oldPath, ec);
     const std::wstring oldExt = oldPath.extension().wstring();
+    const std::wstring oldExtLower = LowerExtOf(oldPath.wstring());
     std::wstring finalName = newFileName;
-    if (!isDir && !oldExt.empty() && std::filesystem::path(finalName).extension().empty()) {
-        finalName += oldExt;
+    if (!isRealDir && !oldExt.empty()) {
+        if (oldExtLower == L".lnk" || oldExtLower == L".url") {
+            if (LowerExtOf(finalName) != oldExtLower) {
+                finalName += oldExt;
+            }
+        } else if (std::filesystem::path(finalName).extension().empty()) {
+            finalName += oldExt;
+        }
     }
     const std::filesystem::path newPath = oldPath.parent_path() / finalName;
     if (SamePath(oldPath.wstring(), newPath.wstring())) return true;
@@ -1233,7 +1252,7 @@ bool DesktopOrganizer::RenameEntryById(const std::string& id, const std::wstring
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) return false;
 
     it->archivedPath = newPath.wstring();
-    it->displayName = (isDir && LowerExtOf(finalName) != L".lnk") ? finalName : newPath.stem().wstring();
+    it->displayName = isRealDir ? finalName : newPath.stem().wstring();
     SaveManifest();
     return true;
 }

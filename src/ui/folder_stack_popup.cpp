@@ -81,8 +81,10 @@ void FillGradRect(
 std::wstring StripShortcutSuffix(std::wstring s) {
     const wchar_t* suf = L" - 快捷方式";
     const size_t n = wcslen(suf);
-    if (s.size() > n && s.compare(s.size() - n, n, suf) == 0) {
-        s.resize(s.size() - n);
+    size_t pos = s.find(suf);
+    while (pos != std::wstring::npos) {
+        s.erase(pos, n);
+        pos = s.find(suf, pos);
     }
     return s;
 }
@@ -829,6 +831,8 @@ void FolderStackPopup::LoadCurrentDirectory() {
         };
 
         // 1. All archived folders & documents from DesktopOrganizer
+        // Deduplicate strictly by actual archived path so copied folder shortcuts (e.g. Development (2).lnk) remain visible!
+        std::unordered_set<std::wstring> seenPinnedDirs;
         for (const auto& org : DesktopOrganizer::Instance().Entries()) {
             if (org.category != OrganizeCategory::Folder && org.category != OrganizeCategory::Document) {
                 continue;
@@ -836,8 +840,11 @@ void FolderStackPopup::LoadCurrentDirectory() {
             const std::wstring effectivePath = IconLoader::ResolveExistingOrFallbackPath(org.archivedPath);
             const std::wstring resolvedDir = ResolveDirFromPath(effectivePath);
             const bool isDir = (org.category == OrganizeCategory::Folder) || !resolvedDir.empty();
-            const std::wstring key = ToLowerW(!resolvedDir.empty() ? resolvedDir : effectivePath);
+            const std::wstring key = ToLowerW(effectivePath);
             if (!seen.insert(key).second) continue;
+            if (!resolvedDir.empty()) {
+                seenPinnedDirs.insert(ToLowerW(resolvedDir));
+            }
 
             StackEntry e;
             e.name = StripShortcutSuffix(org.displayName);
@@ -859,8 +866,10 @@ void FolderStackPopup::LoadCurrentDirectory() {
                 const std::wstring effectivePath = IconLoader::ResolveExistingOrFallbackPath(pin.path);
                 const std::wstring resolvedDir = !pin.resolvedDir.empty() ? pin.resolvedDir : ResolveDirFromPath(effectivePath);
                 const bool isDir = pin.isDir || !resolvedDir.empty();
-                const std::wstring key = ToLowerW(!resolvedDir.empty() ? resolvedDir : effectivePath);
-                if (!seen.insert(key).second) continue;
+                const std::wstring pathKey = ToLowerW(effectivePath);
+                const std::wstring dirKey = ToLowerW(resolvedDir);
+                if (!seen.insert(pathKey).second) continue;
+                if (!dirKey.empty() && seenPinnedDirs.count(dirKey) > 0) continue;
 
                 StackEntry e;
                 e.name = StripShortcutSuffix(pin.name);
@@ -1158,9 +1167,20 @@ void FolderStackPopup::PerformPasteFromClipboard() {
     std::error_code ec;
     std::filesystem::create_directories(targetDir, ec);
 
+    const std::wstring targetLower = ToLowerW(targetDir);
     for (const auto& srcPath : paths) {
         const std::filesystem::path src(srcPath);
         if (!std::filesystem::exists(src, ec)) continue;
+        const std::wstring srcLower = ToLowerW(src.wstring());
+        // Prevent pasting a real folder into itself or its own descendant
+        if (std::filesystem::is_directory(src, ec)) {
+            if (srcLower == targetLower) continue;
+            if (targetLower.size() > srcLower.size() &&
+                targetLower.compare(0, srcLower.size(), srcLower) == 0 &&
+                (targetLower[srcLower.size()] == L'\\' || targetLower[srcLower.size()] == L'/')) {
+                continue;
+            }
+        }
         const std::wstring fname = src.filename().wstring();
         const std::filesystem::path dst = std::filesystem::path(targetDir) / fname;
         PendingDropOp op{srcPath, targetDir, fname, /*isMove=*/false, std::filesystem::is_directory(src, ec)};
