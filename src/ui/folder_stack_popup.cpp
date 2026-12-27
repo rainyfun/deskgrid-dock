@@ -1,8 +1,11 @@
 #include "ui/folder_stack_popup.h"
 
+#include <ole2.h>
 #include <shellapi.h>
+#include <ShlObj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
@@ -84,6 +87,126 @@ std::wstring StripShortcutSuffix(std::wstring s) {
     return s;
 }
 
+class FolderHubDropTarget final : public IDropTarget {
+public:
+    explicit FolderHubDropTarget(FolderStackPopup* popup) : popup_(popup) {}
+
+    void Detach() { popup_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(++refCount_);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long c = --refCount_;
+        if (c == 0) delete this;
+        return static_cast<ULONG>(c);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        cachedEffect_ = DROPEFFECT_NONE;
+        if (!popup_ || popup_->IsInSelfOleDrag() || !pDataObj) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        FORMATETC fmt{};
+        fmt.cfFormat = CF_HDROP;
+        fmt.dwAspect = DVASPECT_CONTENT;
+        fmt.lindex = -1;
+        fmt.tymed = TYMED_HGLOBAL;
+        STGMEDIUM stg{};
+        if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+            HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+            if (hDrop) {
+                const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                if (count > 0) {
+                    const UINT len = DragQueryFileW(hDrop, 0, nullptr, 0);
+                    std::wstring first(len, L'\0');
+                    DragQueryFileW(hDrop, 0, first.data(), len + 1);
+                    cachedEffect_ = DesktopOrganizer::IsPathOnDesktop(first)
+                        ? DROPEFFECT_MOVE
+                        : DROPEFFECT_LINK;
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+            ReleaseStgMedium(&stg);
+        }
+        *pdwEffect = cachedEffect_;
+        popup_->SetDropHover(cachedEffect_ != DROPEFFECT_NONE);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        if (!popup_ || popup_->IsInSelfOleDrag()) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        *pdwEffect = cachedEffect_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        cachedEffect_ = DROPEFFECT_NONE;
+        if (popup_) popup_->SetDropHover(false);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        *pdwEffect = DROPEFFECT_NONE;
+        if (!popup_ || popup_->IsInSelfOleDrag() || !pDataObj) return S_OK;
+        popup_->SetDropHover(false);
+
+        FORMATETC fmt{};
+        fmt.cfFormat = CF_HDROP;
+        fmt.dwAspect = DVASPECT_CONTENT;
+        fmt.lindex = -1;
+        fmt.tymed = TYMED_HGLOBAL;
+        STGMEDIUM stg{};
+        if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+            HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+            if (hDrop) {
+                const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                std::vector<std::wstring> paths;
+                paths.reserve(count);
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring buf(len, L'\0');
+                    DragQueryFileW(hDrop, i, buf.data(), len + 1);
+                    paths.push_back(std::move(buf));
+                }
+                GlobalUnlock(stg.hGlobal);
+                if (!paths.empty()) {
+                    *pdwEffect = cachedEffect_ != DROPEFFECT_NONE ? cachedEffect_ : DROPEFFECT_LINK;
+                    popup_->HandleDroppedFiles(paths);
+                }
+            }
+            ReleaseStgMedium(&stg);
+        }
+        cachedEffect_ = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+private:
+    std::atomic<long> refCount_{1};
+    FolderStackPopup* popup_ = nullptr;
+    DWORD cachedEffect_ = DROPEFFECT_NONE;
+};
+
 } // namespace
 
 FolderStackPopup::FolderStackPopup(D2DContext& ctx)
@@ -124,6 +247,23 @@ FolderStackPopup::FileKind FolderStackPopup::ClassifyPath(const std::wstring& na
     if (ext == L".mp4" || ext == L".mkv" || ext == L".mov" || ext == L".avi" ||
         ext == L".mp3" || ext == L".wav" || ext == L".flac" || ext == L".m4a") return FileKind::Media;
     return FileKind::Generic;
+}
+
+std::wstring FolderStackPopup::ExtractExtBadge(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring fileName = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    const size_t dot = fileName.rfind(L'.');
+    if (dot == std::wstring::npos || dot + 1 >= fileName.size()) {
+        return L"FILE";
+    }
+    std::wstring badge;
+    for (size_t i = dot + 1; i < fileName.size() && badge.size() < 4; ++i) {
+        const wchar_t ch = fileName[i];
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9')) {
+            badge.push_back(static_cast<wchar_t>(std::towupper(ch)));
+        }
+    }
+    return badge.empty() ? L"FILE" : badge;
 }
 
 std::wstring FolderStackPopup::FormatFileSize(uint64_t bytes) {
@@ -202,6 +342,7 @@ void FolderStackPopup::LoadCurrentDirectory() {
             e.openDirPath = resolvedDir;
             e.isDir = isDir;
             e.kind = ClassifyPath(isDir ? e.name : effectivePath, isDir);
+            e.extBadge = isDir ? L"" : ExtractExtBadge(effectivePath);
             e.organizerEntryId = org.id;
             fillMeta(e, !resolvedDir.empty() ? resolvedDir : effectivePath);
             if (e.isDir) ++hubFolderCount_;
@@ -224,6 +365,7 @@ void FolderStackPopup::LoadCurrentDirectory() {
                 e.openDirPath = resolvedDir;
                 e.isDir = isDir;
                 e.kind = ClassifyPath(isDir ? e.name : effectivePath, isDir);
+                e.extBadge = isDir ? L"" : ExtractExtBadge(effectivePath);
                 e.pinnedItemId = pin.id;
                 fillMeta(e, !resolvedDir.empty() ? resolvedDir : effectivePath);
                 if (e.isDir) ++hubFolderCount_;
@@ -262,6 +404,7 @@ void FolderStackPopup::LoadCurrentDirectory() {
         e.openDirPath = isDir ? e.fullPath : L"";
         e.isDir = isDir;
         e.kind = ClassifyPath(name, isDir);
+        e.extBadge = isDir ? L"" : ExtractExtBadge(name);
         ULARGE_INTEGER uli{};
         uli.LowPart = fd.ftLastWriteTime.dwLowDateTime;
         uli.HighPart = fd.ftLastWriteTime.dwHighDateTime;
@@ -370,6 +513,11 @@ void FolderStackPopup::ToggleOrShowHub(
             return;
         }
         created_ = true;
+        if (!previewMode_) {
+            auto* dt = new FolderHubDropTarget(this);
+            dropTarget_.Attach(dt);
+            dropRegistered_ = SUCCEEDED(RegisterDragDrop(surface_.Handle(), dropTarget_.Get()));
+        }
     }
 
     surface_.SetDpi(static_cast<float>(dpi > 0 ? dpi : 96));
@@ -391,16 +539,48 @@ void FolderStackPopup::RefreshIfVisible() {
     Render(true);
 }
 
+void FolderStackPopup::SetDropHover(bool hovering) {
+    if (dropHover_ == hovering) return;
+    dropHover_ = hovering;
+    if (created_ && visible_) Render(true);
+}
+
+void FolderStackPopup::HandleDroppedFiles(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    if (callbacks_.onDropFiles) {
+        callbacks_.onDropFiles(paths);
+    }
+    if (created_ && visible_) {
+        LoadCurrentDirectory();
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+        PositionWindow(lastAnchorPx_, scale);
+        Render(true);
+    }
+}
+
 void FolderStackPopup::Hide() {
     if (!created_ || !visible_) return;
+    if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
     hoverId_.clear();
     hoverIndex_ = -1;
+    pressItemIndex_ = -1;
+    dropHover_ = false;
 }
 
 void FolderStackPopup::Destroy() {
     visible_ = false;
+    dropHover_ = false;
+    pressItemIndex_ = -1;
+    if (dropTarget_) {
+        static_cast<FolderHubDropTarget*>(dropTarget_.Get())->Detach();
+    }
+    if (created_ && dropRegistered_ && surface_.Handle()) {
+        RevokeDragDrop(surface_.Handle());
+        dropRegistered_ = false;
+    }
+    dropTarget_.Reset();
     ReleaseResources();
     if (created_) {
         surface_.Destroy();
@@ -421,17 +601,19 @@ bool FolderStackPopup::RenderPreview(HINSTANCE hInstance, bool isDark, const std
     listView_ = false;
     sortMode_ = SortMode::Modified;
     hubFolderCount_ = 2;
-    hubFileCount_ = 6;
+    hubFileCount_ = 8;
     navStack_ = {{L"", L"文件夹", true}};
     entries_ = {
-        {L"Development", L"", L"", L"文件夹", L"今天 00:45", FileKind::Folder, true, 10, "", ""},
-        {L"设计素材包", L"", L"", L"文件夹", L"今天 00:30", FileKind::Folder, true, 9, "", ""},
-        {L"Q4 复盘报告终版.pdf", L"", L"", L"2.4 MB", L"今天 00:20", FileKind::Pdf, false, 8, "", ""},
-        {L"DeskGrid-Setup.zip", L"", L"", L"8.6 MB", L"昨天", FileKind::Archive, false, 7, "", ""},
-        {L"财务预算表_2027.xlsx", L"", L"", L"412 KB", L"昨天", FileKind::Sheet, false, 6, "", ""},
-        {L"接口设计规范.docx", L"", L"", L"186 KB", L"昨天", FileKind::Doc, false, 5, "", ""},
-        {L"会议白板截图.png", L"", L"", L"1.3 MB", L"12-24", FileKind::Image, false, 4, "", ""},
-        {L"开发日志汇总.md", L"", L"", L"28 KB", L"12-23", FileKind::Code, false, 3, "", ""},
+        {L"Development", L"", L"", L"文件夹", L"今天 00:45", L"", FileKind::Folder, true, 10, "", ""},
+        {L"设计素材包", L"", L"", L"文件夹", L"今天 00:30", L"", FileKind::Folder, true, 9, "", ""},
+        {L"Q4 复盘报告终版.pdf", L"", L"", L"2.4 MB", L"今天 00:20", L"PDF", FileKind::Pdf, false, 8, "", ""},
+        {L"DeskGrid-Setup.zip", L"", L"", L"8.6 MB", L"昨天", L"ZIP", FileKind::Archive, false, 7, "", ""},
+        {L"财务预算表_2027.xlsx", L"", L"", L"412 KB", L"昨天", L"XLSX", FileKind::Sheet, false, 6, "", ""},
+        {L"接口设计规范.docx", L"", L"", L"186 KB", L"昨天", L"DOCX", FileKind::Doc, false, 5, "", ""},
+        {L"会议白板截图.png", L"", L"", L"1.3 MB", L"12-24", L"PNG", FileKind::Image, false, 4, "", ""},
+        {L"开发日志汇总.md", L"", L"", L"28 KB", L"12-23", L"MD", FileKind::Code, false, 3, "", ""},
+        {L"品牌规范.psd", L"", L"", L"14.2 MB", L"12-22", L"PSD", FileKind::Generic, false, 2, "", ""},
+        {L"配置备份.bak", L"", L"", L"92 KB", L"12-21", L"BAK", FileKind::Generic, false, 1, "", ""},
     };
 
     float bodyH = 180.0f;
@@ -574,11 +756,14 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     switch (msg) {
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ && !menuOpen_) {
+            if (LOWORD(wParam) == WA_INACTIVE && visible_ && !previewMode_ && !menuOpen_ && !oleDragging_) {
                 Hide();
                 return 0;
             }
             break;
+        case WM_CAPTURECHANGED:
+            pressItemIndex_ = -1;
+            return 0;
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
                 Hide();
@@ -613,6 +798,43 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_MOUSEMOVE: {
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (pressItemIndex_ >= 0 && static_cast<size_t>(pressItemIndex_) < entries_.size()) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                if (std::abs(cur.x - pressScreenPt_.x) > 7 || std::abs(cur.y - pressScreenPt_.y) > 7) {
+                    const StackEntry item = entries_[static_cast<size_t>(pressItemIndex_)];
+                    pressItemIndex_ = -1;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+
+                    const std::wstring dragPath = !item.fullPath.empty() ? item.fullPath : item.openDirPath;
+                    if (!dragPath.empty()) {
+                        const bool isArchivedDesktop = !item.organizerEntryId.empty();
+                        const DWORD allowed = DROPEFFECT_MOVE | DROPEFFECT_COPY;
+                        const DWORD preferred = isArchivedDesktop ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                        DWORD effect = DROPEFFECT_NONE;
+                        oleDragging_ = true;
+                        DesktopOrganizer::RunOleDragToShell(hwnd, dragPath, allowed, preferred, &effect);
+                        oleDragging_ = false;
+
+                        std::error_code ec;
+                        const bool srcGone = !std::filesystem::exists(dragPath, ec);
+                        if (srcGone) {
+                            if (!item.organizerEntryId.empty()) {
+                                DesktopOrganizer::Instance().RemoveEntryById(item.organizerEntryId);
+                                if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
+                            } else if (!item.pinnedItemId.empty()) {
+                                if (callbacks_.onRemovePinnedItem) callbacks_.onRemovePinnedItem(item.pinnedItemId);
+                            }
+                        }
+                        if (visible_) {
+                            LoadCurrentDirectory();
+                            PositionWindow(lastAnchorPx_, scale);
+                            Render(true);
+                        }
+                    }
+                    return 0;
+                }
+            }
             std::string hid;
             int hi = -1;
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
@@ -629,7 +851,23 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             return 0;
         }
+        case WM_LBUTTONDOWN: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+                if (it->id == "item" && PtInRectF(it->rect, dx, dy) &&
+                    it->index >= 0 && static_cast<size_t>(it->index) < entries_.size()) {
+                    pressItemIndex_ = it->index;
+                    GetCursorPos(&pressScreenPt_);
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            return 0;
+        }
         case WM_LBUTTONUP: {
+            pressItemIndex_ = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
@@ -711,14 +949,13 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void FolderStackPopup::DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind) {
+void FolderStackPopup::DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind, const std::wstring& extBadge) {
     const float w = rc.right - rc.left;
     const float h = rc.bottom - rc.top;
     const float cx = (rc.left + rc.right) * 0.5f;
-    const float cy = (rc.top + rc.bottom) * 0.5f;
 
     if (kind == FileKind::Folder) {
-        // Classic normal macOS soft sky-to-azure blue folder (no purple/electric tint!)
+        // Classic normal macOS soft sky-to-azure blue folder (ONLY folders use classic blue!)
         const D2D1_RECT_F tab = D2D1::RectF(rc.left + w * 0.06f, rc.top + h * 0.16f, rc.left + w * 0.44f, rc.top + h * 0.36f);
         brush_->SetColor(Rgba(24, 132, 224, 0.98f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(tab, h * 0.08f, h * 0.08f), brush_.Get());
@@ -735,44 +972,127 @@ void FolderStackPopup::DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT
         return;
     }
 
-    D2D1_COLOR_F c0 = Rgba(56, 189, 248), c1 = Rgba(2, 132, 199);
-    const wchar_t* tag = nullptr;
+    // All non-folder files: folded-corner paper document + distinct non-blue colored extension badge
+    D2D1_COLOR_F badgeCol = Rgba(120, 113, 108); // Warm stone fallback for Generic/unknown extensions
     switch (kind) {
-        case FileKind::Pdf:     c0 = Rgba(248, 113, 113); c1 = Rgba(220, 38, 38);  tag = L"PDF"; break;
-        case FileKind::Doc:     c0 = Rgba(96, 165, 250);  c1 = Rgba(37, 99, 235);  break;
-        case FileKind::Sheet:   c0 = Rgba(52, 211, 153);  c1 = Rgba(5, 150, 105);  break;
-        case FileKind::Slide:   c0 = Rgba(251, 146, 60);  c1 = Rgba(234, 88, 12);  break;
-        case FileKind::Image:   c0 = Rgba(192, 132, 252); c1 = Rgba(124, 58, 237); break;
-        case FileKind::Archive: c0 = Rgba(148, 163, 184); c1 = Rgba(71, 85, 105);  tag = L"ZIP"; break;
-        case FileKind::Code:    c0 = Rgba(56, 189, 248);  c1 = Rgba(2, 132, 199);  break;
-        case FileKind::Media:   c0 = Rgba(244, 114, 182); c1 = Rgba(219, 39, 119); break;
-        default:                c0 = Rgba(148, 163, 184); c1 = Rgba(100, 116, 139); break;
+        case FileKind::Pdf:     badgeCol = Rgba(239, 68, 68);   break; // Coral Red
+        case FileKind::Doc:     badgeCol = Rgba(79, 70, 229);   break; // Deep Indigo (distinct from folder blue)
+        case FileKind::Sheet:   badgeCol = Rgba(16, 185, 129);  break; // Emerald Green
+        case FileKind::Slide:   badgeCol = Rgba(249, 115, 22);  break; // Vivid Orange
+        case FileKind::Image:   badgeCol = Rgba(147, 51, 234);  break; // Violet
+        case FileKind::Archive: badgeCol = Rgba(71, 85, 105);   break; // Cool Slate
+        case FileKind::Code:    badgeCol = Rgba(13, 148, 136);  break; // Teal
+        case FileKind::Media:   badgeCol = Rgba(236, 72, 153);  break; // Rose Pink
+        default:                badgeCol = Rgba(120, 113, 108); break; // Warm Stone
     }
 
-    const D2D1_RECT_F doc = (kind == FileKind::Image)
-        ? D2D1::RectF(rc.left + w * 0.08f, rc.top + h * 0.14f, rc.right - w * 0.08f, rc.bottom - h * 0.14f)
-        : D2D1::RectF(rc.left + w * 0.16f, rc.top + h * 0.08f, rc.right - w * 0.16f, rc.bottom - h * 0.08f);
-    FillGradRect(rt, doc, w * 0.12f, c0, c1);
+    const D2D1_RECT_F doc = D2D1::RectF(rc.left + w * 0.14f, rc.top + h * 0.06f, rc.right - w * 0.14f, rc.bottom - h * 0.06f);
+    const float dw = doc.right - doc.left;
+    const float dh = doc.bottom - doc.top;
+    const float fold = (std::max)(4.5f, dw * 0.28f);
+    const float rad = (std::max)(2.5f, dw * 0.11f);
 
-    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.94f));
-    if (tag && w >= 28.0f) {
-        rt->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), fontIconTag_.Get(), doc, brush_.Get());
-    } else if (kind == FileKind::Image) {
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(doc.left + (doc.right - doc.left) * 0.30f, doc.top + (doc.bottom - doc.top) * 0.32f), w * 0.08f, w * 0.08f), brush_.Get());
-        rt->DrawLine(D2D1::Point2F(doc.left + w * 0.12f, doc.bottom - h * 0.18f), D2D1::Point2F(cx - w * 0.04f, cy + h * 0.02f), brush_.Get(), 1.8f);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.04f, cy + h * 0.02f), D2D1::Point2F(doc.right - w * 0.14f, doc.bottom - h * 0.18f), brush_.Get(), 1.8f);
-    } else if (kind == FileKind::Sheet) {
-        const D2D1_RECT_F g = D2D1::RectF(cx - w * 0.18f, cy - h * 0.18f, cx + w * 0.18f, cy + h * 0.18f);
-        rt->DrawRectangle(g, brush_.Get(), 1.3f);
-        rt->DrawLine(D2D1::Point2F(g.left, cy), D2D1::Point2F(g.right, cy), brush_.Get(), 1.1f);
-        rt->DrawLine(D2D1::Point2F(cx, g.top), D2D1::Point2F(cx, g.bottom), brush_.Get(), 1.1f);
-    } else if (kind == FileKind::Media) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), w * 0.18f, w * 0.18f), brush_.Get(), 1.5f);
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 1.0f, cy), w * 0.06f, w * 0.06f), brush_.Get());
+    const D2D1_COLOR_F paperTop = isDark_ ? Rgba(51, 65, 85) : Rgba(255, 255, 255);
+    const D2D1_COLOR_F paperBot = isDark_ ? Rgba(30, 41, 59) : Rgba(241, 245, 249);
+    const D2D1_COLOR_F paperBorder = isDark_ ? Rgba(71, 85, 105, 0.92f) : Rgba(203, 213, 225, 0.96f);
+    const D2D1_COLOR_F dogEarCol = isDark_ ? Rgba(71, 85, 105) : Rgba(226, 232, 240);
+
+    // Folded paper body via path geometry
+    ComPtr<ID2D1PathGeometry> paperGeo;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&paperGeo))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(paperGeo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(doc.left + rad, doc.top), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(doc.right - fold, doc.top));
+            sink->AddLine(D2D1::Point2F(doc.right, doc.top + fold));
+            sink->AddLine(D2D1::Point2F(doc.right, doc.bottom - rad));
+            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(doc.right - rad, doc.bottom), D2D1::SizeF(rad, rad), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(doc.left + rad, doc.bottom));
+            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(doc.left, doc.bottom - rad), D2D1::SizeF(rad, rad), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(doc.left, doc.top + rad));
+            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(doc.left + rad, doc.top), D2D1::SizeF(rad, rad), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+        D2D1_GRADIENT_STOP stops[2] = {{0.0f, paperTop}, {1.0f, paperBot}};
+        ComPtr<ID2D1GradientStopCollection> sc;
+        ComPtr<ID2D1LinearGradientBrush> gb;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc)) && sc &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(doc.left, doc.top), D2D1::Point2F(doc.left, doc.bottom)),
+                sc.Get(), &gb)) && gb) {
+            rt->FillGeometry(paperGeo.Get(), gb.Get());
+        } else {
+            brush_->SetColor(paperTop);
+            rt->FillGeometry(paperGeo.Get(), brush_.Get());
+        }
+        brush_->SetColor(paperBorder);
+        rt->DrawGeometry(paperGeo.Get(), brush_.Get(), 0.9f);
+    }
+
+    // Top-right dog-ear fold triangle
+    ComPtr<ID2D1PathGeometry> earGeo;
+    if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&earGeo))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(earGeo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(doc.right - fold, doc.top), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(doc.right - fold, doc.top + fold));
+            sink->AddLine(D2D1::Point2F(doc.right, doc.top + fold));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+        }
+        brush_->SetColor(dogEarCol);
+        rt->FillGeometry(earGeo.Get(), brush_.Get());
+    }
+
+    if (w >= 28.0f) {
+        // Subtle content glyph in upper paper area
+        const D2D1_COLOR_F glyphCol = isDark_ ? Rgba(148, 163, 184, 0.72f) : Rgba(148, 163, 184, 0.85f);
+        if (kind == FileKind::Image) {
+            brush_->SetColor(Rgba(147, 51, 234, 0.78f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(doc.left + dw * 0.30f, doc.top + dh * 0.30f), 2.3f, 2.3f), brush_.Get());
+            rt->DrawLine(D2D1::Point2F(doc.left + dw * 0.22f, doc.top + dh * 0.50f), D2D1::Point2F(doc.left + dw * 0.44f, doc.top + dh * 0.34f), brush_.Get(), 1.5f);
+            rt->DrawLine(D2D1::Point2F(doc.left + dw * 0.44f, doc.top + dh * 0.34f), D2D1::Point2F(doc.right - dw * 0.22f, doc.top + dh * 0.50f), brush_.Get(), 1.5f);
+        } else if (kind == FileKind::Media) {
+            ComPtr<ID2D1PathGeometry> playGeo;
+            if (SUCCEEDED(ctx_.D2DFactory()->CreatePathGeometry(&playGeo))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(playGeo->Open(&sink))) {
+                    const float px = cx - 2.5f, py = doc.top + dh * 0.34f;
+                    sink->BeginFigure(D2D1::Point2F(px, py - 4.0f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(px + 6.5f, py));
+                    sink->AddLine(D2D1::Point2F(px, py + 4.0f));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                }
+                brush_->SetColor(Rgba(236, 72, 153, 0.85f));
+                rt->FillGeometry(playGeo.Get(), brush_.Get());
+            }
+        } else if (kind == FileKind::Sheet) {
+            brush_->SetColor(Rgba(16, 185, 129, 0.72f));
+            const D2D1_RECT_F g = D2D1::RectF(doc.left + dw * 0.24f, doc.top + dh * 0.24f, doc.right - dw * 0.30f, doc.top + dh * 0.48f);
+            rt->DrawRectangle(g, brush_.Get(), 1.0f);
+            rt->DrawLine(D2D1::Point2F(g.left, (g.top + g.bottom) * 0.5f), D2D1::Point2F(g.right, (g.top + g.bottom) * 0.5f), brush_.Get(), 0.9f);
+            rt->DrawLine(D2D1::Point2F((g.left + g.right) * 0.5f, g.top), D2D1::Point2F((g.left + g.right) * 0.5f, g.bottom), brush_.Get(), 0.9f);
+        } else {
+            brush_->SetColor(glyphCol);
+            rt->DrawLine(D2D1::Point2F(doc.left + dw * 0.20f, doc.top + dh * 0.28f), D2D1::Point2F(doc.right - fold - 2.0f, doc.top + dh * 0.28f), brush_.Get(), 1.3f);
+            rt->DrawLine(D2D1::Point2F(doc.left + dw * 0.20f, doc.top + dh * 0.41f), D2D1::Point2F(doc.right - dw * 0.24f, doc.top + dh * 0.41f), brush_.Get(), 1.3f);
+        }
+
+        // Bottom colored extension badge pill
+        const D2D1_RECT_F pill = D2D1::RectF(doc.left - 1.5f, doc.bottom - dh * 0.38f, doc.right + 1.5f, doc.bottom - dh * 0.08f);
+        brush_->SetColor(badgeCol);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 3.5f, 3.5f), brush_.Get());
+
+        const std::wstring label = extBadge.empty() ? L"FILE" : extBadge;
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+        rt->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fontIconTag_.Get(), pill, brush_.Get());
     } else {
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.16f, cy - h * 0.10f), D2D1::Point2F(cx + w * 0.16f, cy - h * 0.10f), brush_.Get(), 1.6f);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.16f, cy + h * 0.02f), D2D1::Point2F(cx + w * 0.12f, cy + h * 0.02f), brush_.Get(), 1.6f);
-        rt->DrawLine(D2D1::Point2F(cx - w * 0.16f, cy + h * 0.14f), D2D1::Point2F(cx + w * 0.04f, cy + h * 0.14f), brush_.Get(), 1.6f);
+        // List view 24px compact icon: crisp colored bottom strip on folded paper
+        const D2D1_RECT_F strip = D2D1::RectF(doc.left, doc.bottom - dh * 0.34f, doc.right, doc.bottom);
+        brush_->SetColor(badgeCol);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(strip, 2.0f, 2.0f), brush_.Get());
     }
 }
 
@@ -910,7 +1230,7 @@ void FolderStackPopup::Render(bool updateWindow) {
                     brush_->SetColor(AccentBlue(isDark_ ? 0.24f : 0.12f));
                     rt->FillRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get());
                 }
-                DrawFileKindIcon(rt, D2D1::RectF(row.left + 6.0f, row.top + 5.0f, row.left + 30.0f, row.bottom - 5.0f), entries_[i].kind);
+                DrawFileKindIcon(rt, D2D1::RectF(row.left + 6.0f, row.top + 5.0f, row.left + 30.0f, row.bottom - 5.0f), entries_[i].kind, entries_[i].extBadge);
                 brush_->SetColor(fg);
                 rt->DrawTextW(entries_[i].name.c_str(), static_cast<UINT32>(entries_[i].name.size()), fontListName_.Get(),
                               D2D1::RectF(row.left + 38.0f, row.top, row.right - 118.0f, row.bottom), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -941,7 +1261,7 @@ void FolderStackPopup::Render(bool updateWindow) {
                 }
                 const float icSz = 40.0f;
                 const float icL = (cell.left + cell.right - icSz) * 0.5f;
-                DrawFileKindIcon(rt, D2D1::RectF(icL, cell.top + 6.0f, icL + icSz, cell.top + 6.0f + icSz), entries_[i].kind);
+                DrawFileKindIcon(rt, D2D1::RectF(icL, cell.top + 6.0f, icL + icSz, cell.top + 6.0f + icSz), entries_[i].kind, entries_[i].extBadge);
                 brush_->SetColor(fg);
                 rt->DrawTextW(entries_[i].name.c_str(), static_cast<UINT32>(entries_[i].name.size()), fontItemLabel_.Get(),
                               D2D1::RectF(cell.left + 2.0f, cell.top + 49.0f, cell.right - 2.0f, cell.bottom - 3.0f),
@@ -993,11 +1313,16 @@ void FolderStackPopup::Render(bool updateWindow) {
         rt->PopLayer();
     }
 
-    // Specular & hairline borders
-    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.92f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.8f, card.top + 0.8f, card.right - 0.8f, card.bottom - 0.8f), kRadius - 0.8f, kRadius - 0.8f), brush_.Get(), 1.0f);
-    brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.42f) : Rgba(15, 23, 42, 0.08f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(card, kRadius, kRadius), brush_.Get(), 0.9f);
+    // Specular & hairline borders (+ blue drop ring while dragging external files over Hub)
+    if (dropHover_) {
+        brush_->SetColor(AccentBlue(0.58f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 1.0f, card.top + 1.0f, card.right - 1.0f, card.bottom - 1.0f), kRadius - 1.0f, kRadius - 1.0f), brush_.Get(), 2.2f);
+    } else {
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.92f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.8f, card.top + 0.8f, card.right - 0.8f, card.bottom - 0.8f), kRadius - 0.8f, kRadius - 0.8f), brush_.Get(), 1.0f);
+        brush_->SetColor(isDark_ ? Rgba(0, 0, 0, 0.42f) : Rgba(15, 23, 42, 0.08f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, kRadius, kRadius), brush_.Get(), 0.9f);
+    }
 
     surface_.EndDrawAndPresent(updateWindow);
 }

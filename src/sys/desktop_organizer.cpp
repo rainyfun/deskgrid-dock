@@ -1098,19 +1098,52 @@ std::wstring DesktopOrganizer::PrepareFileForOleDragOut(
     return stagedLnk;
 }
 
-bool DesktopOrganizer::RunOleDragMoveToShell(
+bool DesktopOrganizer::RunOleDragToShell(
     HWND ownerHwnd,
     const std::wstring& filePath,
+    DWORD allowedEffects,
+    DWORD preferredEffect,
     DWORD* outEffect) {
     if (outEffect) *outEffect = DROPEFFECT_NONE;
     ComPtr<IDataObject> dataObj;
     if (!CreateDataObjectForFile(filePath, dataObj)) {
         return false;
     }
+    if (preferredEffect != 0) {
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+        if (hMem) {
+            if (auto* pEffect = static_cast<DWORD*>(GlobalLock(hMem))) {
+                *pEffect = preferredEffect;
+                GlobalUnlock(hMem);
+                FORMATETC fe{};
+                fe.cfFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT));
+                fe.ptd = nullptr;
+                fe.dwAspect = DVASPECT_CONTENT;
+                fe.lindex = -1;
+                fe.tymed = TYMED_HGLOBAL;
+                STGMEDIUM stgm{};
+                stgm.tymed = TYMED_HGLOBAL;
+                stgm.hGlobal = hMem;
+                stgm.pUnkForRelease = nullptr;
+                if (FAILED(dataObj->SetData(&fe, &stgm, TRUE))) {
+                    GlobalFree(hMem);
+                }
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+    }
     DWORD effect = DROPEFFECT_NONE;
-    const HRESULT hr = SHDoDragDrop(ownerHwnd, dataObj.Get(), nullptr, DROPEFFECT_MOVE, &effect);
+    const HRESULT hr = SHDoDragDrop(ownerHwnd, dataObj.Get(), nullptr, allowedEffects, &effect);
     if (outEffect) *outEffect = effect;
     return hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+}
+
+bool DesktopOrganizer::RunOleDragMoveToShell(
+    HWND ownerHwnd,
+    const std::wstring& filePath,
+    DWORD* outEffect) {
+    return RunOleDragToShell(ownerHwnd, filePath, DROPEFFECT_MOVE, DROPEFFECT_MOVE, outEffect);
 }
 
 bool DesktopOrganizer::RemoveEntryById(const std::string& id) {

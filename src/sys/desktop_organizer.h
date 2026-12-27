@@ -89,6 +89,12 @@ public:
         const std::wstring& itemPath,
         const std::wstring& displayName,
         bool& outIsTempFile) const;
+    static bool RunOleDragToShell(
+        HWND ownerHwnd,
+        const std::wstring& filePath,
+        DWORD allowedEffects,
+        DWORD preferredEffect,
+        DWORD* outEffect = nullptr);
     static bool RunOleDragMoveToShell(
         HWND ownerHwnd,
         const std::wstring& filePath,

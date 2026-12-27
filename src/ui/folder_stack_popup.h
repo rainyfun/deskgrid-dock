@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include <oleidl.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -26,6 +27,7 @@ struct FolderStackCallbacks {
     std::function<void(const std::string& pinnedId)> onRemovePinnedItem;
     std::function<void()> onEntriesChanged;
     std::function<std::wstring()> getStorageDir;
+    std::function<void(const std::vector<std::wstring>& paths)> onDropFiles;
 };
 
 class FolderStackPopup {
@@ -48,6 +50,9 @@ public:
     void UpdateTheme(bool isDark);
 
     bool IsVisible() const { return visible_; }
+    bool IsInSelfOleDrag() const { return oleDragging_; }
+    void SetDropHover(bool hovering);
+    void HandleDroppedFiles(const std::vector<std::wstring>& paths);
 
     bool RenderPreview(
         HINSTANCE hInstance,
@@ -81,6 +86,7 @@ private:
         std::wstring openDirPath;
         std::wstring sizeLabel;
         std::wstring timeLabel;
+        std::wstring extBadge;
         FileKind kind = FileKind::Generic;
         bool isDir = false;
         uint64_t mtimeFiletime = 0;
@@ -112,8 +118,9 @@ private:
     void Render(bool updateWindow = true);
     void ShowItemContextMenu(size_t idx, POINT screenPt);
 
-    void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind);
+    void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind, const std::wstring& extBadge);
     static FileKind ClassifyPath(const std::wstring& name, bool isDir);
+    static std::wstring ExtractExtBadge(const std::wstring& path);
     static std::wstring FormatFileSize(uint64_t bytes);
     static std::wstring FormatFileTimeShort(const FILETIME& ft);
 
@@ -128,6 +135,9 @@ private:
     bool previewMode_ = false;
     bool listView_ = false; // user-locked: grid
     bool menuOpen_ = false;
+    bool oleDragging_ = false;
+    bool dropHover_ = false;
+    bool dropRegistered_ = false;
     SortMode sortMode_ = SortMode::Modified; // user-locked: modified
 
     size_t hubFolderCount_ = 0;
@@ -137,9 +147,13 @@ private:
     std::vector<HitRect> hits_;
     std::string hoverId_;
     int hoverIndex_ = -1;
+    int pressItemIndex_ = -1;
+    POINT pressScreenPt_{};
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
     POINT lastAnchorPx_{};
+
+    Microsoft::WRL::ComPtr<IDropTarget> dropTarget_;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fontTitle_;

@@ -2483,6 +2483,10 @@ void DockWindow::SetTrashDragHover(bool hovering) {
     SetDropZoneHover(hovering ? DockDropZone::Trash : DockDropZone::None);
 }
 
+bool DockWindow::IsInSelfOleDrag() const {
+    return inSelfOleDrag_ || (folderStackPopup_ && folderStackPopup_->IsInSelfOleDrag());
+}
+
 void DockWindow::HandleDroppedFilesOnOrganizer(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
     int archivedApps = 0;
@@ -4055,6 +4059,9 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
         };
         fCbs.getStorageDir = [this]() {
             return DesktopOrganizer::ResolveStorageDir(config_.settings.organizeStorageDir).wstring();
+        };
+        fCbs.onDropFiles = [this](const std::vector<std::wstring>& paths) {
+            HandleDroppedFilesOnFolderHub(paths);
         };
 
         folderStackPopup_->ToggleOrShowHub(hInstance_, anchor, isDark_, std::move(fCbs));
