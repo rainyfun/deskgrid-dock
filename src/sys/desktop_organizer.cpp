@@ -1212,6 +1212,52 @@ bool DesktopOrganizer::RemoveEntryByArchivedPath(const std::wstring& archivedPat
     return removed;
 }
 
+bool DesktopOrganizer::RenameEntryById(const std::string& id, const std::wstring& newFileName) {
+    auto it = std::find_if(entries_.begin(), entries_.end(), [&](const OrganizedEntry& e) {
+        return e.id == id;
+    });
+    if (it == entries_.end() || newFileName.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path oldPath(it->archivedPath);
+    if (!std::filesystem::exists(oldPath, ec)) return false;
+
+    const bool isDir = (it->category == OrganizeCategory::Folder) || std::filesystem::is_directory(oldPath, ec);
+    const std::wstring oldExt = oldPath.extension().wstring();
+    std::wstring finalName = newFileName;
+    if (!isDir && !oldExt.empty() && std::filesystem::path(finalName).extension().empty()) {
+        finalName += oldExt;
+    }
+    const std::filesystem::path newPath = oldPath.parent_path() / finalName;
+    if (SamePath(oldPath.wstring(), newPath.wstring())) return true;
+    if (std::filesystem::exists(newPath, ec)) return false;
+    if (!MoveFileW(oldPath.c_str(), newPath.c_str())) return false;
+
+    it->archivedPath = newPath.wstring();
+    it->displayName = (isDir && LowerExtOf(finalName) != L".lnk") ? finalName : newPath.stem().wstring();
+    SaveManifest();
+    return true;
+}
+
+bool DesktopOrganizer::RegisterExistingArchivedPath(const std::wstring& archivedPath) {
+    std::error_code ec;
+    if (archivedPath.empty() || !std::filesystem::exists(archivedPath, ec)) return false;
+    if (FindByArchivedPath(archivedPath)) return true;
+
+    const std::filesystem::path p(archivedPath);
+    const std::wstring name = p.filename().wstring();
+    const OrganizeCategory cat = ClassifyPath(archivedPath);
+    OrganizedEntry e;
+    e.id = GenerateEntryId(archivedPath);
+    e.displayName = (cat == OrganizeCategory::Folder && LowerExtOf(name) != L".lnk") ? name : p.stem().wstring();
+    e.originalPath = (UserDesktopDir() / name).wstring();
+    e.archivedPath = archivedPath;
+    e.category = cat;
+    e.pinnedToDock = false;
+    entries_.push_back(std::move(e));
+    SaveManifest();
+    return true;
+}
+
 bool DesktopOrganizer::RestoreDockItemToDesktop(
     const std::wstring& itemPath,
     const std::wstring& displayName,

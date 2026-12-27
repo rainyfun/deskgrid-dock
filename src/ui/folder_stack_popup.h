@@ -25,6 +25,7 @@ struct HubPinnedItem {
 struct FolderStackCallbacks {
     std::function<std::vector<HubPinnedItem>()> getPinnedItems;
     std::function<void(const std::string& pinnedId)> onRemovePinnedItem;
+    std::function<void(const std::string& pinnedId, const std::wstring& newName)> onRenamePinnedItem;
     std::function<void()> onEntriesChanged;
     std::function<std::wstring()> getStorageDir;
     std::function<void(const std::vector<std::wstring>& paths)> onDropFiles;
@@ -133,9 +134,11 @@ private:
     static bool ReadPathsFromClipboard(HWND ownerHwnd, std::vector<std::wstring>& outPaths);
     static bool DeletePathToRecycleBin(HWND ownerHwnd, const std::wstring& path);
     int HitTestDropFolderIndex(POINT screenPt) const;
-    bool ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename);
+    bool ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename, std::wstring* outDstPath = nullptr);
     void ResolveCurrentConflict(int action);
     bool IsConflictActive() const { return !pendingConflicts_.empty(); }
+    bool HasUnconsumedPaste() const;
+    void PerformPasteFromClipboard();
 
     void DrawFileKindIcon(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& rc, FileKind kind, const std::wstring& extBadge);
     static FileKind ClassifyPath(const std::wstring& name, bool isDir);
@@ -163,6 +166,8 @@ private:
     POINT deactivateDownPt_{};
     ULONGLONG dropJustFinishedMs_ = 0;
     std::vector<PendingDropOp> pendingConflicts_;
+    std::vector<std::wstring> pendingPastePaths_;
+    DWORD consumedClipboardSeq_ = 0;
     SortMode sortMode_ = SortMode::Modified; // user-locked: modified
 
     size_t hubFolderCount_ = 0;

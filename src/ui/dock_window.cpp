@@ -2540,6 +2540,15 @@ void DockWindow::OpenFolderHubPopup(bool toggleIfVisible) {
             config_.items.end());
         SaveNativeConfig();
     };
+    fCbs.onRenamePinnedItem = [this](const std::string& pinnedId, const std::wstring& newName) {
+        for (auto& it : config_.items) {
+            if (it.id == pinnedId) {
+                it.name = AppLauncher::WideToUtf8(newName);
+                SaveNativeConfig();
+                break;
+            }
+        }
+    };
     fCbs.onEntriesChanged = [this]() {
         if (organizerPopup_ && organizerPopup_->IsVisible()) organizerPopup_->RefreshEntries(true);
         RenderFrame(true);

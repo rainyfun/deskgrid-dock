@@ -462,6 +462,254 @@ UINT RunFolderGlassMenu(
     return sel;
 }
 
+struct FolderRenameModalState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    bool isDark = false;
+    std::wstring text;
+    bool caretVisible = true;
+    bool accepted = false;
+    bool done = false;
+    int hoverBtn = 0; // 1 = OK, 2 = Cancel
+    D2D1_RECT_F inputRc{};
+    D2D1_RECT_F okRc{};
+    D2D1_RECT_F cancelRc{};
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontTitle;
+    ComPtr<IDWriteTextFormat> fontInput;
+    ComPtr<IDWriteTextFormat> fontBtn;
+
+    static constexpr float kPad = 16.0f;
+    static constexpr float kW = 340.0f;
+    static constexpr float kH = 142.0f;
+    static constexpr UINT_PTR kTimerCaret = 831;
+
+    void Render() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt || !ctx) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        if (ctx->DWriteFactory()) {
+            auto mk = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha) {
+                if (out) return;
+                ctx->DWriteFactory()->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
+                if (out) {
+                    out->SetTextAlignment(ha);
+                    out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                }
+            };
+            mk(fontTitle, 13.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+            mk(fontInput, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+            mk(fontBtn, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        rt = surface.BeginDraw();
+        if (!rt) return;
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        const D2D1_RECT_F card = D2D1::RectF(kPad, kPad - 2.0f, kPad + kW, kPad - 2.0f + kH);
+        const float r = 16.0f;
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh shs[] = {
+            {9.0f, 8.0f, 6.0f, isDark ? 0.045f : 0.020f},
+            {5.8f, 5.2f, 3.8f, isDark ? 0.055f : 0.024f},
+            {3.0f, 2.8f, 2.0f, isDark ? 0.065f : 0.028f},
+        };
+        for (const auto& s : shs) {
+            brush->SetColor(D2D1::ColorF(0.01f, 0.03f, 0.08f, s.a));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f, card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f), r + s.ex * 0.35f, r + s.ey * 0.35f), brush.Get());
+        }
+        brush->SetColor(isDark ? Rgba(28, 34, 48, 0.96f) : Rgba(252, 253, 255, 0.96f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, r, r), brush.Get());
+
+        const D2D1_COLOR_F fg = isDark ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
+        const D2D1_COLOR_F muted = isDark ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
+
+        brush->SetColor(fg);
+        rt->DrawTextW(L"重命名", 3, fontTitle.Get(), D2D1::RectF(card.left + 18.0f, card.top + 14.0f, card.right - 18.0f, card.top + 38.0f), brush.Get());
+
+        inputRc = D2D1::RectF(card.left + 18.0f, card.top + 48.0f, card.right - 18.0f, card.top + 82.0f);
+        brush->SetColor(isDark ? Rgba(15, 23, 42, 0.62f) : Rgba(255, 255, 255, 0.96f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(inputRc, 9.0f, 9.0f), brush.Get());
+        brush->SetColor(AccentBlue(0.75f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(inputRc, 9.0f, 9.0f), brush.Get(), 1.3f);
+
+        const D2D1_RECT_F txtRc = D2D1::RectF(inputRc.left + 10.0f, inputRc.top, inputRc.right - 10.0f, inputRc.bottom);
+        rt->PushAxisAlignedClip(txtRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        brush->SetColor(fg);
+        rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fontInput.Get(), txtRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (caretVisible && ctx->DWriteFactory() && fontInput) {
+            float textW = 0.0f;
+            if (!text.empty()) {
+                ComPtr<IDWriteTextLayout> lay;
+                if (SUCCEEDED(ctx->DWriteFactory()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), fontInput.Get(), 2000.0f, 28.0f, &lay)) && lay) {
+                    DWRITE_TEXT_METRICS tm{};
+                    lay->GetMetrics(&tm);
+                    textW = tm.widthIncludingTrailingWhitespace;
+                }
+            }
+            const float cx = (std::min)(txtRc.right - 2.0f, txtRc.left + textW + 1.0f);
+            brush->SetColor(AccentBlue());
+            rt->DrawLine(D2D1::Point2F(cx, inputRc.top + 8.0f), D2D1::Point2F(cx, inputRc.bottom - 8.0f), brush.Get(), 1.6f);
+        }
+        rt->PopAxisAlignedClip();
+
+        cancelRc = D2D1::RectF(card.right - 164.0f, card.bottom - 42.0f, card.right - 96.0f, card.bottom - 14.0f);
+        okRc = D2D1::RectF(card.right - 88.0f, card.bottom - 42.0f, card.right - 18.0f, card.bottom - 14.0f);
+
+        brush->SetColor(hoverBtn == 2 ? (isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.11f)) : (isDark ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(cancelRc, 8.0f, 8.0f), brush.Get());
+        brush->SetColor(muted);
+        rt->DrawTextW(L"取消", 2, fontBtn.Get(), cancelRc, brush.Get());
+
+        brush->SetColor(hoverBtn == 1 ? Rgba(0, 108, 232) : AccentBlue());
+        rt->FillRoundedRectangle(D2D1::RoundedRect(okRc, 8.0f, 8.0f), brush.Get());
+        brush->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+        rt->DrawTextW(L"确定", 2, fontBtn.Get(), okRc, brush.Get());
+
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.92f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.8f, card.top + 0.8f, card.right - 0.8f, card.bottom - 0.8f), r - 0.8f, r - 0.8f), brush.Get(), 1.0f);
+        brush->SetColor(isDark ? Rgba(0, 0, 0, 0.42f) : Rgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, r, r), brush.Get(), 0.9f);
+        surface.EndDrawAndPresent(true);
+    }
+};
+
+LRESULT CALLBACK FolderRenameModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    FolderRenameModalState* st = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<FolderRenameModalState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+    } else {
+        st = reinterpret_cast<FolderRenameModalState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+    switch (msg) {
+        case WM_TIMER:
+            if (wParam == FolderRenameModalState::kTimerCaret) {
+                st->caretVisible = !st->caretVisible;
+                st->Render();
+            }
+            return 0;
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            if (ch == L'\b') {
+                if (!st->text.empty()) {
+                    st->text.pop_back();
+                    st->caretVisible = true;
+                    st->Render();
+                }
+            } else if (ch == L'\r') {
+                st->accepted = true;
+                st->done = true;
+            } else if (ch == 27) {
+                st->done = true;
+            } else if (ch >= 32) {
+                st->text.push_back(ch);
+                st->caretVisible = true;
+                st->Render();
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->done = true; return 0; }
+            if (wParam == VK_RETURN) { st->accepted = true; st->done = true; return 0; }
+            break;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            int hb = 0;
+            if (PtInRectF(st->okRc, dx, dy)) hb = 1;
+            else if (PtInRectF(st->cancelRc, dx, dy)) hb = 2;
+            if (hb != st->hoverBtn) { st->hoverBtn = hb; st->Render(); }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (PtInRectF(st->okRc, dx, dy)) { st->accepted = true; st->done = true; }
+            else if (PtInRectF(st->cancelRc, dx, dy)) { st->done = true; }
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ShowFolderRenameModal(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    bool isDark,
+    float dpi,
+    const std::wstring& initialName,
+    std::wstring& outName) {
+    FolderRenameModalState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.text = initialName;
+
+    const float scale = dpi > 0.0f ? dpi / 96.0f : 1.0f;
+    const int pxW = static_cast<int>(std::ceil((FolderRenameModalState::kW + FolderRenameModalState::kPad * 2.0f) * scale));
+    const int pxH = static_cast<int>(std::ceil((FolderRenameModalState::kH + FolderRenameModalState::kPad * 2.0f) * scale));
+    POINT cur{};
+    GetCursorPos(&cur);
+    HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pxW) / 2;
+    const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - pxH) / 2;
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_FolderRenameModal",
+            L"FolderRename",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &FolderRenameModalWndProc,
+            &st))) {
+        return false;
+    }
+    st.surface.SetDpi(dpi > 0.0f ? dpi : 96.0f);
+    st.Render();
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetFocus(st.surface.Handle());
+    SetTimer(st.surface.Handle(), FolderRenameModalState::kTimerCaret, 530, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(st.surface.Handle(), FolderRenameModalState::kTimerCaret);
+    const bool ok = st.accepted;
+    outName = st.text;
+    st.brush.Reset();
+    st.fontTitle.Reset();
+    st.fontInput.Reset();
+    st.fontBtn.Reset();
+    st.surface.Destroy();
+    return ok;
+}
+
+std::wstring TrimAndValidateFileName(std::wstring s) {
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+    if (s.empty() || s == L"." || s == L"..") return {};
+    for (wchar_t ch : s) {
+        if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
+            ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
+            return {};
+        }
+    }
+    return s;
+}
+
 } // namespace
 
 FolderStackPopup::FolderStackPopup(D2DContext& ctx)
@@ -825,7 +1073,8 @@ int FolderStackPopup::HitTestDropFolderIndex(POINT screenPt) const {
     return -1;
 }
 
-bool FolderStackPopup::ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename) {
+bool FolderStackPopup::ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename, std::wstring* outDstPath) {
+    if (outDstPath) outDstPath->clear();
     std::error_code ec;
     const std::filesystem::path src(op.srcPath);
     const std::filesystem::path dstDir(op.targetDir);
@@ -849,6 +1098,7 @@ bool FolderStackPopup::ExecuteFileOp(const PendingDropOp& op, bool replaceExisti
 
     // Check if source and destination resolve to the exact same path
     if (ToLowerW(src.wstring()) == ToLowerW(dst.wstring())) {
+        if (outDstPath) *outDstPath = dst.wstring();
         return true;
     }
 
@@ -877,7 +1127,68 @@ bool FolderStackPopup::ExecuteFileOp(const PendingDropOp& op, bool replaceExisti
         std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
         ok = !ec;
     }
+    if (ok && outDstPath) *outDstPath = dst.wstring();
     return ok;
+}
+
+bool FolderStackPopup::HasUnconsumedPaste() const {
+    if (!pendingPastePaths_.empty()) return true;
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return false;
+    return GetClipboardSequenceNumber() != consumedClipboardSeq_;
+}
+
+void FolderStackPopup::PerformPasteFromClipboard() {
+    std::vector<std::wstring> paths;
+    if (!pendingPastePaths_.empty()) {
+        paths = pendingPastePaths_;
+    } else {
+        ReadPathsFromClipboard(surface_.Handle(), paths);
+    }
+    // Consume immediately so right-clicking again won't keep showing "粘贴"
+    pendingPastePaths_.clear();
+    consumedClipboardSeq_ = GetClipboardSequenceNumber();
+    if (paths.empty()) return;
+
+    const bool isHub = navStack_.empty() || navStack_.back().isHubRoot;
+    std::wstring targetDir = isHub
+        ? (callbacks_.getStorageDir ? callbacks_.getStorageDir() : L"")
+        : navStack_.back().path;
+    if (targetDir.empty()) return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(targetDir, ec);
+
+    for (const auto& srcPath : paths) {
+        const std::filesystem::path src(srcPath);
+        if (!std::filesystem::exists(src, ec)) continue;
+        const std::wstring fname = src.filename().wstring();
+        const std::filesystem::path dst = std::filesystem::path(targetDir) / fname;
+        PendingDropOp op{srcPath, targetDir, fname, /*isMove=*/false, std::filesystem::is_directory(src, ec)};
+        if (ToLowerW(dst.wstring()) == ToLowerW(src.wstring())) {
+            std::wstring createdDst;
+            if (ExecuteFileOp(op, /*replaceExisting=*/false, /*autoRename=*/true, &createdDst) && isHub && !createdDst.empty()) {
+                DesktopOrganizer::Instance().RegisterExistingArchivedPath(createdDst);
+            }
+        } else if (std::filesystem::exists(dst, ec)) {
+            pendingConflicts_.push_back(std::move(op));
+        } else {
+            std::wstring createdDst;
+            if (ExecuteFileOp(op, /*replaceExisting=*/false, /*autoRename=*/false, &createdDst) && isHub && !createdDst.empty()) {
+                DesktopOrganizer::Instance().RegisterExistingArchivedPath(createdDst);
+            }
+        }
+    }
+
+    if (created_ && visible_) {
+        LoadCurrentDirectory();
+        const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
+        PositionWindow(lastAnchorPx_, scale);
+        Render(true);
+        if (IsConflictActive()) {
+            SetForegroundWindow(surface_.Handle());
+            SetFocus(surface_.Handle());
+        }
+    }
 }
 
 void FolderStackPopup::ResolveCurrentConflict(int action) {
@@ -1194,6 +1505,7 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
     constexpr UINT kCmdLocate = 2;
     constexpr UINT kCmdCopy = 3;
     constexpr UINT kCmdDuplicate = 4;
+    constexpr UINT kCmdRename = 8;
     constexpr UINT kCmdRestore = 5;
     constexpr UINT kCmdRemove = 6;
     constexpr UINT kCmdDelete = 7;
@@ -1208,6 +1520,7 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
             items.push_back({kCmdDuplicate, L"创建副本", false, false});
         }
     }
+    items.push_back({kCmdRename, L"重命名", false, false});
     items.push_back({0, L"", true, false});
     if (!item.organizerEntryId.empty()) {
         items.push_back({kCmdRestore, L"还原到桌面", false, false});
@@ -1243,7 +1556,10 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
             ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
         }
     } else if (cmd == kCmdCopy) {
-        CopyPathToClipboard(surface_.Handle(), targetPath);
+        if (CopyPathToClipboard(surface_.Handle(), targetPath)) {
+            pendingPastePaths_ = {targetPath};
+            consumedClipboardSeq_ = 0;
+        }
     } else if (cmd == kCmdDuplicate && inSubdir && !targetPath.empty()) {
         std::filesystem::path src(targetPath);
         PendingDropOp op{targetPath, src.parent_path().wstring(), src.filename().wstring(), false, item.isDir};
@@ -1251,6 +1567,38 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
         LoadCurrentDirectory();
         PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
         Render(true);
+    } else if (cmd == kCmdRename) {
+        std::wstring initial = inSubdir && !targetPath.empty()
+            ? std::filesystem::path(targetPath).filename().wstring()
+            : item.name;
+        std::wstring entered;
+        menuOpen_ = true;
+        const bool ok = ShowFolderRenameModal(ctx_, hInstance_, isDark_, surface_.Dpi(), initial, entered);
+        menuOpen_ = false;
+        if (visible_ && surface_.Handle()) {
+            SetForegroundWindow(surface_.Handle());
+        }
+        if (ok) {
+            const std::wstring clean = TrimAndValidateFileName(entered);
+            if (!clean.empty()) {
+                if (inSubdir && !targetPath.empty()) {
+                    const std::filesystem::path oldP(targetPath);
+                    const std::filesystem::path newP = oldP.parent_path() / clean;
+                    std::error_code ec;
+                    if (ToLowerW(oldP.wstring()) != ToLowerW(newP.wstring()) && !std::filesystem::exists(newP, ec)) {
+                        MoveFileW(oldP.c_str(), newP.c_str());
+                    }
+                } else if (!item.organizerEntryId.empty()) {
+                    DesktopOrganizer::Instance().RenameEntryById(item.organizerEntryId, clean);
+                    if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
+                } else if (!item.pinnedItemId.empty()) {
+                    if (callbacks_.onRenamePinnedItem) callbacks_.onRenamePinnedItem(item.pinnedItemId, clean);
+                }
+                LoadCurrentDirectory();
+                PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+                Render(true);
+            }
+        }
     } else if (cmd == kCmdRestore && !item.organizerEntryId.empty()) {
         DesktopOrganizer::Instance().RestoreEntryById(item.organizerEntryId);
         if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
@@ -1282,7 +1630,7 @@ void FolderStackPopup::ShowBlankContextMenu(POINT screenPt) {
     constexpr UINT kCmdPaste = 10;
     constexpr UINT kCmdOpenDir = 11;
     const bool isHub = navStack_.empty() || navStack_.back().isHubRoot;
-    const bool hasClip = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    const bool hasClip = HasUnconsumedPaste();
 
     std::vector<FolderMenuEntry> items;
     if (hasClip) {
@@ -1299,10 +1647,7 @@ void FolderStackPopup::ShowBlankContextMenu(POINT screenPt) {
     }
 
     if (cmd == kCmdPaste) {
-        std::vector<std::wstring> clipPaths;
-        if (ReadPathsFromClipboard(surface_.Handle(), clipPaths)) {
-            HandleDroppedFiles(clipPaths, POINT{}, /*shiftDown=*/false, /*ctrlDown=*/true);
-        }
+        PerformPasteFromClipboard();
     } else if (cmd == kCmdOpenDir) {
         const std::wstring dir = isHub
             ? (callbacks_.getStorageDir ? callbacks_.getStorageDir() : L"")
@@ -1378,10 +1723,7 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 return 0;
             }
             if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) != 0 && !IsConflictActive()) {
-                std::vector<std::wstring> clipPaths;
-                if (ReadPathsFromClipboard(hwnd, clipPaths)) {
-                    HandleDroppedFiles(clipPaths, POINT{}, /*shiftDown=*/false, /*ctrlDown=*/true);
-                }
+                PerformPasteFromClipboard();
                 return 0;
             }
             break;

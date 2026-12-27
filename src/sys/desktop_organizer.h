@@ -103,6 +103,8 @@ public:
         DWORD* outEffect = nullptr);
     bool RemoveEntryById(const std::string& id);
     bool RemoveEntryByArchivedPath(const std::wstring& archivedPath);
+    bool RenameEntryById(const std::string& id, const std::wstring& newFileName);
+    bool RegisterExistingArchivedPath(const std::wstring& archivedPath);
 
     int RestoreAllToDesktop();
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
