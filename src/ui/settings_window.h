@@ -42,6 +42,7 @@ struct SettingsCallbacks {
     std::function<void()> onAddIndexExcludeDir;
     std::function<void(int idx)> onRemoveIndexExcludeDir;
     std::function<double()> getDisplayHz;
+    std::function<double()> getEffectiveIconSize;
     std::function<double()> getPrivateMemMB;
 };
 

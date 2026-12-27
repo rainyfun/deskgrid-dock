@@ -966,6 +966,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
         };
         sc.getDisplayHz = [&]() { return dock.DisplayRefreshHz(); };
+        sc.getEffectiveIconSize = [&]() { return dock.LastBaseSize(); };
         sc.getPrivateMemMB = []() {
             PROCESS_MEMORY_COUNTERS_EX pmc{};
             pmc.cb = sizeof(pmc);

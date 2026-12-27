@@ -693,8 +693,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         Render(true);
                         return 0;
                     case HitKind::DockSpanSeg: {
-                        static const double kSpans[3] = {0.60, 0.68, 0.75};
-                        if (it->index >= 0 && it->index < 3 &&
+                        static const double kSpans[4] = {0.65, 0.75, 0.85, 0.92};
+                        if (it->index >= 0 && it->index < 4 &&
                             std::abs(settings_.dockMaxSpanRatio - kSpans[it->index]) > 0.004) {
                             settings_.dockMaxSpanRatio = kSpans[it->index];
                             EmitSettingsApplied();
@@ -1097,8 +1097,18 @@ void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
     swprintf_s(b3, L"%d px", settings_.dockBottomOffset);
     swprintf_s(b4, L"%d%%", static_cast<int>(std::round(std::clamp(settings_.dockGlassOpacity, 0.55, 0.98) * 100.0)));
 
+    std::wstring iconSub = L"调整未悬停时的基础图标尺寸";
+    if (callbacks_.getEffectiveIconSize) {
+        const double eff = callbacks_.getEffectiveIconSize();
+        if (eff > 1.0 && eff < static_cast<double>(settings_.iconSize) - 0.8) {
+            iconSub = L"受最大宽度限制，当前实际显示 " +
+                      std::to_wstring(static_cast<int>(std::round(eff))) +
+                      L" px（可调大下方宽度限制）";
+        }
+    }
+
     SliderSpec specs[4] = {
-        {L"图标默认大小", L"静止状态下 Dock 图标的逻辑尺寸",
+        {L"图标默认大小", iconSub.c_str(),
          std::clamp((settings_.iconSize - 36.0f) / 36.0f, 0.0f, 1.0f), b1, HitKind::SliderIconSize, &sliderTrackIcon_},
         {L"悬停与拖拽放大倍率", L"鼠标正上方图标及拖拽排序时的最大倍率",
          std::clamp(static_cast<float>((settings_.magnifyScale - 1.0) / 1.2), 0.0f, 1.0f), b2, HitKind::SliderMagnify, &sliderTrackMag_},
@@ -1166,29 +1176,29 @@ void SettingsWindow::DrawTabDock(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bod
     brush_->SetColor(fg);
     const wchar_t* spTitle = L"Dock 最大宽度限制";
     rt->DrawTextW(spTitle, static_cast<UINT32>(wcslen(spTitle)), fontRowTitle_.Get(),
-                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 9.0f, rSpan.right - 246.0f, rSpan.top + 28.0f), brush_.Get());
+                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 9.0f, rSpan.right - 296.0f, rSpan.top + 28.0f), brush_.Get());
     brush_->SetColor(muted);
-    const wchar_t* spSub = L"防止应用过多过度延伸，超出后自动微缩";
+    const wchar_t* spSub = L"应用过多时优先保基础图标";
     rt->DrawTextW(spSub, static_cast<UINT32>(wcslen(spSub)), fontRowSub_.Get(),
-                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 30.0f, rSpan.right - 246.0f, rSpan.top + 48.0f), brush_.Get());
+                  D2D1::RectF(rSpan.left + 14.0f, rSpan.top + 30.0f, rSpan.right - 296.0f, rSpan.top + 48.0f), brush_.Get());
 
-    const float segBgW = 222.0f;
+    const float segBgW = 276.0f;
     const float segBgH = 30.0f;
     const float segCy = (rSpan.top + rSpan.bottom) * 0.5f;
     const D2D1_RECT_F segBg = D2D1::RectF(rSpan.right - 14.0f - segBgW, segCy - segBgH * 0.5f, rSpan.right - 14.0f, segCy + segBgH * 0.5f);
     brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(segBg, 8.0f, 8.0f), brush_.Get());
 
-    const double spanVals[3] = {0.60, 0.68, 0.75};
-    const wchar_t* spanLabels[3] = {L"紧凑 60%", L"标准 68%", L"宽裕 75%"};
+    const double spanVals[4] = {0.65, 0.75, 0.85, 0.92};
+    const wchar_t* spanLabels[4] = {L"紧凑 65%", L"均衡 75%", L"宽松 85%", L"自适应 92%"};
     int activeSeg = 1;
     double bestDiff = 999.0;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const double d = std::abs(settings_.dockMaxSpanRatio - spanVals[i]);
         if (d < bestDiff) { bestDiff = d; activeSeg = i; }
     }
-    const float segItemW = (segBgW - 6.0f) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
+    const float segItemW = (segBgW - 6.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
         const float sx0 = segBg.left + 3.0f + i * segItemW;
         const D2D1_RECT_F sRc = D2D1::RectF(sx0, segBg.top + 3.0f, sx0 + segItemW, segBg.bottom - 3.0f);
         const bool sel = (i == activeSeg);

@@ -134,29 +134,21 @@ FittedMetrics FitDockMetrics(
     const std::vector<double> zeros(static_cast<size_t>(totalSlots), 0.0);
     const double fixedChrome = DockOuterSpan(zeros, dividerBeforeIndices);
     const double maxStaticBase = (std::max)(16.0, (maxOuterSpan - fixedChrome) / static_cast<double>(totalSlots));
-    if (maxStaticBase < MIN_ICON_SIZE) {
-        return {std::floor(maxStaticBase * 10.0) / 10.0, 1.0};
-    }
 
-    if (peakSpan(MIN_ICON_SIZE, preferredScale) <= maxOuterSpan) {
-        double lo = MIN_ICON_SIZE;
-        double hi = (std::min)(preferredSize, maxStaticBase);
-        for (int i = 0; i < 14; ++i) {
+    // Resting-first priority: preserve user's chosen iconSize as long as resting icons fit inside maxOuterSpan,
+    // trading away hover-magnify headroom first instead of shrinking resting icons aggressively.
+    if (preferredSize <= maxStaticBase) {
+        double lo = 1.0;
+        double hi = (std::max)(1.0, preferredScale);
+        for (int i = 0; i < 16; ++i) {
             const double mid = (lo + hi) * 0.5;
-            if (peakSpan(mid, preferredScale) <= maxOuterSpan) lo = mid;
+            if (peakSpan(preferredSize, mid) <= maxOuterSpan) lo = mid;
             else hi = mid;
         }
-        return {std::floor(lo * 10.0) / 10.0, preferredScale};
+        return {preferredSize, std::floor(lo * 100.0) / 100.0};
     }
 
-    double lo = 1.0;
-    double hi = (std::max)(1.0, preferredScale);
-    for (int i = 0; i < 14; ++i) {
-        const double mid = (lo + hi) * 0.5;
-        if (peakSpan(MIN_ICON_SIZE, mid) <= maxOuterSpan) lo = mid;
-        else hi = mid;
-    }
-    return {MIN_ICON_SIZE, std::floor(lo * 100.0) / 100.0};
+    return {std::floor(maxStaticBase * 10.0) / 10.0, 1.0};
 }
 
 int NearestIndex(

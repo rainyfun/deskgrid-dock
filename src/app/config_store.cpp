@@ -186,7 +186,7 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "dockBottomOffset", cfg.settings.dockBottomOffset);
             cfg.settings.dockBottomOffset = std::clamp(cfg.settings.dockBottomOffset, 0, 96);
             ReadField(s, "dockMaxSpanRatio", cfg.settings.dockMaxSpanRatio);
-            cfg.settings.dockMaxSpanRatio = std::clamp(cfg.settings.dockMaxSpanRatio, 0.55, 0.85);
+            cfg.settings.dockMaxSpanRatio = std::clamp(cfg.settings.dockMaxSpanRatio, 0.55, 0.94);
             ReadField(s, "dockGlassOpacity", cfg.settings.dockGlassOpacity);
             cfg.settings.dockGlassOpacity = std::clamp(cfg.settings.dockGlassOpacity, 0.55, 0.98);
             ReadField(s, "autoHide", cfg.settings.autoHide);
@@ -324,7 +324,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"magnifyScale", config.settings.magnifyScale},
         {"position", config.settings.position},
         {"dockBottomOffset", std::clamp(config.settings.dockBottomOffset, 0, 96)},
-        {"dockMaxSpanRatio", std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.85)},
+        {"dockMaxSpanRatio", std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.94)},
         {"dockGlassOpacity", std::clamp(config.settings.dockGlassOpacity, 0.55, 0.98)},
         {"autoHide", config.settings.autoHide},
         {"hideTaskbar", config.settings.hideTaskbar},

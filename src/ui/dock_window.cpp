@@ -2083,7 +2083,7 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
 
     preferredIconSize_ = std::clamp(static_cast<double>(config.settings.iconSize), magnify::MIN_ICON_SIZE, 96.0);
     preferredMaxScale_ = std::clamp(config.settings.magnifyScale, 1.0, 2.2);
-    maxSpanRatio_ = std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.85);
+    maxSpanRatio_ = std::clamp(config.settings.dockMaxSpanRatio, 0.55, 0.94);
     const float nextOp = static_cast<float>(std::clamp(config.settings.dockGlassOpacity, 0.55, 0.98));
     if (std::abs(nextOp - shelfGlassOpacity_) > 0.004f) {
         shelfGlassOpacity_ = nextOp;
