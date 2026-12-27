@@ -113,6 +113,7 @@ public:
 
     int RestoreAllToDesktop();
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
+    void SyncPinnedStates(const std::vector<std::wstring>& dockPaths);
 
 private:
     DesktopOrganizer() = default;

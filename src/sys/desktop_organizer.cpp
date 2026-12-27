@@ -1544,4 +1544,24 @@ void DesktopOrganizer::SetPinnedStateForPath(const std::wstring& path, bool pinn
     if (changed) SaveManifest();
 }
 
+void DesktopOrganizer::SyncPinnedStates(const std::vector<std::wstring>& dockPaths) {
+    bool changed = false;
+    for (auto& e : entries_) {
+        bool pinned = false;
+        for (const auto& p : dockPaths) {
+            if (p.empty()) continue;
+            if (SamePath(e.archivedPath, p) ||
+                (!e.originalPath.empty() && SamePath(e.originalPath, p))) {
+                pinned = true;
+                break;
+            }
+        }
+        if (e.pinnedToDock != pinned) {
+            e.pinnedToDock = pinned;
+            changed = true;
+        }
+    }
+    if (changed) SaveManifest();
+}
+
 } // namespace dg

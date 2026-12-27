@@ -2210,6 +2210,8 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         return !ResolveFolderTargetPath(AppLauncher::Utf8ToWide(it.path)).empty();
     };
     appStartIndex_ = static_cast<int>(slots_.size());
+    std::vector<std::wstring> dockPaths;
+    dockPaths.reserve(config_.items.size() * 2);
     for (size_t ci = 0; ci < config_.items.size(); ++ci) {
         const auto& it = config_.items[ci];
         if (isHubItem(it)) continue;
@@ -2219,8 +2221,10 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         slot.configItemIdx = static_cast<int>(ci);
         slot.target.id = it.id;
         slot.target.launchPath = AppLauncher::Utf8ToWide(it.path);
+        dockPaths.push_back(slot.target.launchPath);
         if (it.id != "explorer") {
             slot.target.launchPath = IconLoader::ResolveExistingOrFallbackPath(slot.target.launchPath);
+            dockPaths.push_back(slot.target.launchPath);
             const std::wstring resolved = IconLoader::ResolveShortcutTarget(slot.target.launchPath);
             if (!resolved.empty()) {
                 slot.target.resolvedExePath = resolved;
@@ -2232,6 +2236,7 @@ void DockWindow::ApplyConfig(const AppConfig& config) {
         items_.push_back(slot.target);
         slots_.push_back(std::move(slot));
     }
+    DesktopOrganizer::Instance().SyncPinnedStates(dockPaths);
     appEndIndex_ = static_cast<int>(slots_.size());
 
     // Zone 3 (Multi-Stack pinned Organizer groups & single classic-blue Folder Hub, freely reorderable)
@@ -4563,9 +4568,17 @@ void DockWindow::OnRightButtonUp(int px, int py) {
     } else if (act == kDockActRemove) {
         const int cfgIdx = slots_[static_cast<size_t>(idx)].configItemIdx;
         if (!isExplorer && IsUserAppSlot(idx) && cfgIdx >= 0 && static_cast<size_t>(cfgIdx) < config_.items.size()) {
+            const std::wstring removedPath = slotTarget.launchPath;
+            DesktopOrganizer::Instance().SetPinnedStateForPath(removedPath, false);
             config_.items.erase(config_.items.begin() + cfgIdx);
             SaveNativeConfig();
             ReloadConfig(config_);
+            if (organizerPopup_ && organizerPopup_->IsVisible()) {
+                organizerPopup_->RefreshEntries(true);
+            }
+            if (groupDrawerPopup_ && groupDrawerPopup_->IsVisible()) {
+                groupDrawerPopup_->RefreshIfVisible();
+            }
             GetCursorPos(&hoverSuppressCursorPt_);
             hoverSuppressedUntilMove_ = true;
             mouseDipX_.reset();
