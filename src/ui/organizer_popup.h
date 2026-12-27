@@ -117,6 +117,8 @@ private:
     bool draggingTile_ = false;
     int pressGroupIdx_ = -1;
     int dragGroupTargetIdx_ = -1;
+    int dragGroupInsertSlot_ = -1;
+    float dragGroupCursorX_ = 0.0f;
     bool draggingGroup_ = false;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;

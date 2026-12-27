@@ -738,6 +738,7 @@ void OrganizerPopup::Hide() {
     dropGroupIdx_ = -1;
     pressGroupIdx_ = -1;
     dragGroupTargetIdx_ = -1;
+    dragGroupInsertSlot_ = -1;
     draggingGroup_ = false;
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
@@ -1093,21 +1094,25 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (pressGroupIdx_ >= 0 && pressGroupIdx_ < static_cast<int>(customGroups_.size())) {
                 POINT cur{};
                 GetCursorPos(&cur);
-                if (!draggingGroup_ && std::abs(cur.x - pressScreenPt_.x) > 8) {
+                if (!draggingGroup_ && std::abs(cur.x - pressScreenPt_.x) > 6) {
                     draggingGroup_ = true;
                 }
                 if (draggingGroup_) {
-                    int target = dragGroupTargetIdx_;
+                    dragGroupCursorX_ = dx;
+                    int visCount = 0;
+                    int insertSlot = 0;
                     for (const auto& h : hits_) {
-                        if (h.kind == HitKind::CustomGroupTab && dx >= h.rect.left - 4.0f && dx <= h.rect.right + 4.0f) {
-                            target = h.index;
-                            break;
-                        }
+                        if (h.kind != HitKind::CustomGroupTab) continue;
+                        ++visCount;
+                        const float midX = (h.rect.left + h.rect.right) * 0.5f;
+                        if (midX < dx) ++insertSlot;
                     }
-                    if (target != dragGroupTargetIdx_) {
-                        dragGroupTargetIdx_ = target;
-                        Render(true);
-                    }
+                    int target = (insertSlot > pressGroupIdx_) ? (insertSlot - 1) : insertSlot;
+                    const int maxIdx = (std::max)(0, static_cast<int>(customGroups_.size()) - 1);
+                    target = std::clamp(target, 0, maxIdx);
+                    dragGroupInsertSlot_ = std::clamp(insertSlot, 0, visCount);
+                    dragGroupTargetIdx_ = target;
+                    Render(true);
                 }
                 return 0;
             }
@@ -1240,6 +1245,8 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (it->index >= 0 && it->index < static_cast<int>(customGroups_.size())) {
                         pressGroupIdx_ = it->index;
                         dragGroupTargetIdx_ = it->index;
+                        dragGroupInsertSlot_ = it->index;
+                        dragGroupCursorX_ = dx;
                         draggingGroup_ = false;
                         GetCursorPos(&pressScreenPt_);
                         SetCapture(hwnd);
@@ -1268,13 +1275,18 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const bool wasDragG = draggingGroup_;
                 pressGroupIdx_ = -1;
                 dragGroupTargetIdx_ = -1;
+                dragGroupInsertSlot_ = -1;
                 draggingGroup_ = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                if (wasDragG && fromG != toG && toG >= 0 && toG < static_cast<int>(customGroups_.size())) {
-                    if (DesktopOrganizer::Instance().ReorderCustomGroup(static_cast<size_t>(fromG), static_cast<size_t>(toG))) {
-                        if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+                if (wasDragG) {
+                    if (fromG != toG && toG >= 0 && toG < static_cast<int>(customGroups_.size())) {
+                        if (DesktopOrganizer::Instance().ReorderCustomGroup(static_cast<size_t>(fromG), static_cast<size_t>(toG))) {
+                            if (callbacks_.onPinnedGroupsChanged) callbacks_.onPinnedGroupsChanged();
+                        }
+                        RefreshEntries(true);
+                    } else {
+                        Render(true);
                     }
-                    RefreshEntries(true);
                 } else if (fromG >= 0 && fromG < static_cast<int>(customGroups_.size())) {
                     const std::string& g = customGroups_[static_cast<size_t>(fromG)];
                     activeCustomGroup_ = (activeCustomGroup_ == g) ? "" : g;
@@ -1350,6 +1362,7 @@ LRESULT OrganizerPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             draggingTile_ = false;
             pressGroupIdx_ = -1;
             dragGroupTargetIdx_ = -1;
+            dragGroupInsertSlot_ = -1;
             draggingGroup_ = false;
             return 0;
         default:
@@ -1454,6 +1467,8 @@ void OrganizerPopup::Render(bool updateWindow) {
         hits_.push_back({HitKind::AllTab, allPill, 0});
         gx += 80.0f;
 
+        std::vector<std::pair<D2D1_RECT_F, std::wstring>> groupPills;
+        groupPills.reserve(customGroups_.size());
         for (size_t gi = 0; gi < customGroups_.size(); ++gi) {
             const std::string& gName = customGroups_[gi];
             size_t cnt = 0;
@@ -1474,30 +1489,74 @@ void OrganizerPopup::Render(bool updateWindow) {
             const bool active = (activeCustomGroup_ == gName);
             const bool hov = (hoverKind_ == HitKind::CustomGroupTab && hoverIndex_ == static_cast<int>(gi));
             const bool isPinnedDock = DesktopOrganizer::Instance().IsGroupPinnedToDock(gName);
-            const bool isDropTarget = (draggingTile_ && dropGroupIdx_ == static_cast<int>(gi)) ||
-                                      (draggingGroup_ && dragGroupTargetIdx_ == static_cast<int>(gi));
-            if (active) {
+            const bool isDropTarget = (draggingTile_ && dropGroupIdx_ == static_cast<int>(gi));
+            const bool isDraggedSource = (draggingGroup_ && pressGroupIdx_ == static_cast<int>(gi));
+            if (isDraggedSource) {
+                brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.14f : 0.08f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
+                brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.42f : 0.36f));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get(), 1.2f);
+            } else if (active) {
                 brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.30f : 0.15f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
-                brush_->SetColor(isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220));
             } else {
-                brush_->SetColor(hov ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.07f))
-                                     : (isDark_ ? Rgba(255, 255, 255, 0.055f) : Rgba(15, 23, 42, 0.04f)));
+                brush_->SetColor(hov && !draggingGroup_ ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(15, 23, 42, 0.07f))
+                                                        : (isDark_ ? Rgba(255, 255, 255, 0.055f) : Rgba(15, 23, 42, 0.04f)));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get());
-                brush_->SetColor(fg);
             }
             if (isDropTarget) {
                 brush_->SetColor(Rgba(0, 122, 255, 0.88f));
                 rt->DrawRoundedRectangle(D2D1::RoundedRect(gPill, 14.0f, 14.0f), brush_.Get(), 1.6f);
             }
-            brush_->SetColor(active ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+            D2D1_COLOR_F labelCol = active ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg;
+            if (isDraggedSource) {
+                labelCol = isDark_ ? Rgba(147, 197, 253, 0.45f) : Rgba(0, 102, 220, 0.42f);
+            }
+            brush_->SetColor(labelCol);
             rt->DrawTextW(wName.c_str(), static_cast<UINT32>(wName.size()), fontPill_.Get(), gPill, brush_.Get());
-            if (isPinnedDock) {
+            if (isPinnedDock && !isDraggedSource) {
                 brush_->SetColor(Rgba(0, 122, 255, 1.0f));
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gPill.right - 5.0f, gPill.top + 5.0f), 3.0f, 3.0f), brush_.Get());
             }
             hits_.push_back({HitKind::CustomGroupTab, gPill, static_cast<int>(gi)});
+            groupPills.emplace_back(gPill, wName);
             gx += pillW + 8.0f;
+        }
+
+        // Luminous vertical insertion cursor bar + floating dragged group pill
+        if (draggingGroup_ && !groupPills.empty() &&
+            pressGroupIdx_ >= 0 && pressGroupIdx_ < static_cast<int>(groupPills.size())) {
+            const int slot = std::clamp(dragGroupInsertSlot_, 0, static_cast<int>(groupPills.size()));
+            float barX = 0.0f;
+            if (slot == 0) {
+                barX = groupPills[0].first.left - 4.0f;
+            } else if (slot == static_cast<int>(groupPills.size())) {
+                barX = groupPills.back().first.right + 4.0f;
+            } else {
+                barX = (groupPills[static_cast<size_t>(slot - 1)].first.right +
+                        groupPills[static_cast<size_t>(slot)].first.left) * 0.5f;
+            }
+            const float barTop = gy - 3.0f;
+            const float barBot = gy + 31.0f;
+            brush_->SetColor(Rgba(0, 122, 255, 0.18f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(barX - 4.5f, barTop, barX + 4.5f, barBot), 4.5f, 4.5f), brush_.Get());
+            brush_->SetColor(Rgba(0, 122, 255, 1.0f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(barX - 1.5f, barTop, barX + 1.5f, barBot), 1.5f, 1.5f), brush_.Get());
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(barX, barTop), 3.0f, 3.0f), brush_.Get());
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(barX, barBot), 3.0f, 3.0f), brush_.Get());
+
+            const auto& src = groupPills[static_cast<size_t>(pressGroupIdx_)];
+            const float pw = src.first.right - src.first.left;
+            const float cx = std::clamp(dragGroupCursorX_, head.left + 126.0f + pw * 0.5f, maxGx - pw * 0.5f);
+            const D2D1_RECT_F floatPill = D2D1::RectF(cx - pw * 0.5f, gy - 2.0f, cx + pw * 0.5f, gy + 26.0f);
+            brush_->SetColor(Rgba(0, 0, 0, isDark_ ? 0.34f : 0.16f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(floatPill.left, floatPill.top + 3.0f, floatPill.right, floatPill.bottom + 4.0f), 14.0f, 14.0f),
+                brush_.Get());
+            brush_->SetColor(Rgba(0, 122, 255, 0.96f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(floatPill, 14.0f, 14.0f), brush_.Get());
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+            rt->DrawTextW(src.second.c_str(), static_cast<UINT32>(src.second.size()), fontPill_.Get(), floatPill, brush_.Get());
         }
 
         // Spacious 6-column Launchpad grid viewport
