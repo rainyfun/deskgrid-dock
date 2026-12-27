@@ -369,6 +369,43 @@ std::filesystem::path DesktopOrganizer::ResolveStorageDir(const std::string& con
     return {};
 }
 
+std::filesystem::path DesktopOrganizer::ResolveFilesStorageDir(const std::string& configuredDir) {
+    const auto base = ResolveStorageDir(configuredDir);
+    if (base.empty()) return {};
+    return base / L"文件与文件夹";
+}
+
+void DesktopOrganizer::EnsureFilesSubdirMigrated(const std::string& configuredDir) {
+    const auto base = ResolveStorageDir(configuredDir);
+    const auto filesDir = ResolveFilesStorageDir(configuredDir);
+    if (base.empty() || filesDir.empty()) return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(filesDir, ec);
+
+    bool changed = false;
+    for (auto& e : entries_) {
+        if (e.category != OrganizeCategory::Folder && e.category != OrganizeCategory::Document) {
+            continue;
+        }
+        if (e.archivedPath.empty() || !std::filesystem::exists(e.archivedPath, ec)) {
+            continue;
+        }
+        const std::filesystem::path curPath(e.archivedPath);
+        if (!SamePath(curPath.parent_path().wstring(), base.wstring())) {
+            continue;
+        }
+        const std::wstring dstPath = MakeUniqueDestination(filesDir, curPath.filename().wstring());
+        if (MoveFileCrossVolumeSafe(curPath, dstPath)) {
+            e.archivedPath = dstPath;
+            changed = true;
+        }
+    }
+    if (changed) {
+        SaveManifest();
+    }
+}
+
 std::filesystem::path DesktopOrganizer::ManifestPath() {
     PWSTR appData = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
@@ -879,7 +916,10 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
             if ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
 
             const OrganizeCategory cat = ClassifyPath(p.wstring());
-            const std::wstring dstPath = MakeUniqueDestination(storageDir, name);
+            const auto targetDir = (cat == OrganizeCategory::App)
+                ? storageDir
+                : ResolveFilesStorageDir(configuredStorageDir);
+            const std::wstring dstPath = MakeUniqueDestination(targetDir, name);
 
             OrganizedEntry e;
             e.id = GenerateEntryId(dstPath);
@@ -970,7 +1010,10 @@ bool DesktopOrganizer::ArchiveSinglePath(
     }
 
     const OrganizeCategory cat = ClassifyPath(srcPath);
-    const std::wstring dstPath = MakeUniqueDestination(storageDir, name);
+    const auto targetDir = (cat == OrganizeCategory::App)
+        ? storageDir
+        : ResolveFilesStorageDir(configuredStorageDir);
+    const std::wstring dstPath = MakeUniqueDestination(targetDir, name);
 
     bool moved = MoveFileCrossVolumeSafe(p, dstPath);
     if (!moved) {

@@ -2342,6 +2342,7 @@ void DockWindow::ReloadConfig(const AppConfig& config) {
     if (!config_.settings.autoHide) {
         autoHideRevealed_ = false;
         autoHideHoldUntil_ = 0;
+        autoHideEdgeSince_ = 0;
     } else if (prevAutoHide && visualChanged) {
         autoHideRevealed_ = true;
         autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, GetTickCount64() + 1800ULL);
@@ -2500,6 +2501,7 @@ bool DockWindow::IsInSelfOleDrag() const {
 
 void DockWindow::OpenFolderHubPopup(bool toggleIfVisible) {
     if (folderHubIndex_ < 0 || folderHubIndex_ >= static_cast<int>(slots_.size())) return;
+    DesktopOrganizer::Instance().EnsureFilesSubdirMigrated(config_.settings.organizeStorageDir);
     if (!folderStackPopup_) {
         folderStackPopup_ = std::make_unique<FolderStackPopup>(ctx_);
     }
@@ -2543,7 +2545,7 @@ void DockWindow::OpenFolderHubPopup(bool toggleIfVisible) {
         RenderFrame(true);
     };
     fCbs.getStorageDir = [this]() {
-        return DesktopOrganizer::ResolveStorageDir(config_.settings.organizeStorageDir).wstring();
+        return DesktopOrganizer::ResolveFilesStorageDir(config_.settings.organizeStorageDir).wstring();
     };
     fCbs.onDropFiles = [this](const std::vector<std::wstring>& paths) {
         HandleDroppedFilesOnFolderHub(paths);
@@ -3277,10 +3279,19 @@ void DockWindow::OnForegroundCheckTick() {
         POINT curPt{};
         GetCursorPos(&curPt);
         const bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        const int edgeBandPx = static_cast<int>(std::ceil((lbtnDown ? 24.0f : 6.0f) * scale));
+        const int edgeBandPx = static_cast<int>(std::ceil((lbtnDown ? 8.0f : 3.0f) * scale));
         const bool inBottomEdge =
             (curPt.x >= mi.rcMonitor.left && curPt.x <= mi.rcMonitor.right &&
              curPt.y >= mi.rcMonitor.bottom - edgeBandPx);
+
+        if (inBottomEdge) {
+            if (autoHideEdgeSince_ == 0) autoHideEdgeSince_ = now;
+        } else {
+            autoHideEdgeSince_ = 0;
+        }
+        const ULONGLONG requiredDwellMs = lbtnDown ? 70ULL : 180ULL;
+        const bool edgeDwellReady =
+            inBottomEdge && (autoHideEdgeSince_ > 0) && (now - autoHideEdgeSince_ >= requiredDwellMs);
 
         double dx = 0.0, dy = 0.0;
         const RECT shelfRc = ComputeDockShelfScreenRect();
@@ -3302,9 +3313,10 @@ void DockWindow::OnForegroundCheckTick() {
 
         const bool adjustingSettings = (isAdjustingSettings_ && isAdjustingSettings_());
 
-        if (inBottomEdge || adjustingSettings || dragHoverAny || (lbtnDown && inShelfCorridor) || hubVisible) {
+        if (edgeDwellReady || adjustingSettings || dragHoverAny || hubVisible) {
             autoHideRevealed_ = true;
-            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + (adjustingSettings ? 1500ULL : 1200ULL));
+            const ULONGLONG holdMs = adjustingSettings ? 1500ULL : (dragHoverAny ? 1200ULL : 700ULL);
+            autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + holdMs);
         } else if (autoHideRevealed_ && (onDockArea || busyUi)) {
             autoHideHoldUntil_ = (std::max)(autoHideHoldUntil_, now + 450);
         } else if (autoHideRevealed_ && now >= autoHideHoldUntil_) {

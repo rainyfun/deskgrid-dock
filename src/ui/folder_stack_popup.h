@@ -128,6 +128,10 @@ private:
     void PositionWindow(POINT anchorPx, float scale);
     void Render(bool updateWindow = true);
     void ShowItemContextMenu(size_t idx, POINT screenPt);
+    void ShowBlankContextMenu(POINT screenPt);
+    static bool CopyPathToClipboard(HWND ownerHwnd, const std::wstring& path);
+    static bool ReadPathsFromClipboard(HWND ownerHwnd, std::vector<std::wstring>& outPaths);
+    static bool DeletePathToRecycleBin(HWND ownerHwnd, const std::wstring& path);
     int HitTestDropFolderIndex(POINT screenPt) const;
     bool ExecuteFileOp(const PendingDropOp& op, bool replaceExisting, bool autoRename);
     void ResolveCurrentConflict(int action);

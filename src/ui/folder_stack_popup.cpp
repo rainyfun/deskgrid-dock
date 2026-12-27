@@ -215,6 +215,253 @@ private:
     DWORD cachedEffect_ = DROPEFFECT_NONE;
 };
 
+struct FolderMenuEntry {
+    UINT id = 0;
+    std::wstring label;
+    bool isSeparator = false;
+    bool isDanger = false;
+};
+
+struct FolderGlassMenuState {
+    D2DContext* ctx = nullptr;
+    LayeredSurface surface;
+    bool isDark = false;
+    std::vector<FolderMenuEntry> items;
+    std::vector<D2D1_RECT_F> itemRects;
+    int hoveredIdx = -1;
+    UINT selectedId = 0;
+    bool done = false;
+    ULONGLONG openedAt = 0;
+    bool wasOutsideDown = false;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> font;
+
+    static constexpr float kPad = 14.0f;
+    static constexpr float kMenuW = 196.0f;
+    static constexpr float kRowH = 30.0f;
+    static constexpr float kSepH = 9.0f;
+    static constexpr float kPadV = 6.0f;
+    static constexpr UINT_PTR kTimerOutside = 821;
+
+    float ContentHeight() const {
+        float h = kPadV * 2.0f;
+        for (const auto& it : items) h += it.isSeparator ? kSepH : kRowH;
+        return h;
+    }
+
+    void Render() {
+        ID2D1DCRenderTarget* rt = surface.RenderTarget();
+        if (!rt || !ctx) return;
+        if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        if (!font && ctx->DWriteFactory()) {
+            ctx->DWriteFactory()->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                12.5f, L"zh-CN", &font);
+            if (font) {
+                font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+        rt = surface.BeginDraw();
+        if (!rt) return;
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        const float bodyH = ContentHeight();
+        const D2D1_RECT_F card = D2D1::RectF(kPad, kPad - 2.0f, kPad + kMenuW, kPad - 2.0f + bodyH);
+        const float r = 13.0f;
+
+        struct Sh { float ex; float ey; float oy; float a; };
+        const Sh shs[] = {
+            {8.0f, 7.0f, 5.0f, isDark ? 0.040f : 0.018f},
+            {5.5f, 5.0f, 3.6f, isDark ? 0.050f : 0.022f},
+            {3.2f, 2.8f, 2.2f, isDark ? 0.060f : 0.026f},
+            {1.5f, 1.4f, 1.0f, isDark ? 0.065f : 0.028f},
+        };
+        for (const auto& s : shs) {
+            brush->SetColor(D2D1::ColorF(0.01f, 0.03f, 0.08f, s.a));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(card.left - s.ex, card.top + s.oy - s.ey * 0.35f,
+                                              card.right + s.ex, card.bottom + s.oy + s.ey * 0.65f),
+                                  r + s.ex * 0.35f, r + s.ey * 0.35f),
+                brush.Get());
+        }
+        brush->SetColor(isDark ? Rgba(30, 36, 49, 0.94f) : Rgba(252, 253, 255, 0.94f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, r, r), brush.Get());
+
+        itemRects.assign(items.size(), D2D1::RectF(0, 0, 0, 0));
+        float y = card.top + kPadV;
+        const D2D1_COLOR_F fg = isDark ? Rgba(248, 250, 252, 0.95f) : Rgba(15, 23, 42, 0.95f);
+        const D2D1_COLOR_F sepCol = isDark ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f);
+        const D2D1_COLOR_F dangerCol = isDark ? Rgba(251, 113, 133, 0.98f) : Rgba(220, 38, 38, 0.96f);
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.isSeparator) {
+                const float sy = std::round(y + kSepH * 0.5f) + 0.5f;
+                brush->SetColor(sepCol);
+                rt->DrawLine(D2D1::Point2F(card.left + 12.0f, sy), D2D1::Point2F(card.right - 12.0f, sy), brush.Get(), 1.0f);
+                y += kSepH;
+                continue;
+            }
+            const D2D1_RECT_F rc = D2D1::RectF(card.left + 6.0f, y, card.right - 6.0f, y + kRowH);
+            itemRects[i] = rc;
+            const bool hov = (static_cast<int>(i) == hoveredIdx);
+            if (hov) {
+                brush->SetColor(it.isDanger
+                    ? (isDark ? Rgba(244, 63, 94, 0.24f) : Rgba(239, 68, 68, 0.12f))
+                    : AccentBlue(isDark ? 0.26f : 0.13f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rc, 8.0f, 8.0f), brush.Get());
+            }
+            brush->SetColor(it.isDanger ? dangerCol : (hov ? (isDark ? Rgba(147, 197, 253) : AccentBlue()) : fg));
+            if (font) {
+                rt->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()), font.Get(),
+                              D2D1::RectF(rc.left + 11.0f, rc.top, rc.right - 10.0f, rc.bottom),
+                              brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            y += kRowH;
+        }
+
+        brush->SetColor(isDark ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.92f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.8f, card.top + 0.8f, card.right - 0.8f, card.bottom - 0.8f), r - 0.8f, r - 0.8f), brush.Get(), 1.0f);
+        brush->SetColor(isDark ? Rgba(0, 0, 0, 0.42f) : Rgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, r, r), brush.Get(), 0.9f);
+        surface.EndDrawAndPresent(true);
+    }
+};
+
+LRESULT CALLBACK FolderGlassMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    FolderGlassMenuState* st = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<FolderGlassMenuState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+    } else {
+        st = reinterpret_cast<FolderGlassMenuState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const float scale = st->surface.Scale() > 0.0f ? st->surface.Scale() : 1.0f;
+    switch (msg) {
+        case WM_TIMER:
+            if (wParam == FolderGlassMenuState::kTimerOutside) {
+                const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                                  (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (down && !st->wasOutsideDown && (GetTickCount64() - st->openedAt > 120)) {
+                    POINT cur{};
+                    GetCursorPos(&cur);
+                    RECT rc{};
+                    GetWindowRect(hwnd, &rc);
+                    if (!PtInRect(&rc, cur)) {
+                        st->done = true;
+                        return 0;
+                    }
+                }
+                st->wasOutsideDown = down;
+            }
+            break;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { st->done = true; return 0; }
+            break;
+        case WM_MOUSEMOVE: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            int hov = -1;
+            for (size_t i = 0; i < st->items.size(); ++i) {
+                if (!st->items[i].isSeparator && PtInRectF(st->itemRects[i], dx, dy)) {
+                    hov = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (hov != st->hoveredIdx) {
+                st->hoveredIdx = hov;
+                st->Render();
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
+            const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            for (size_t i = 0; i < st->items.size(); ++i) {
+                if (!st->items[i].isSeparator && PtInRectF(st->itemRects[i], dx, dy)) {
+                    st->selectedId = st->items[i].id;
+                    break;
+                }
+            }
+            st->done = true;
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && (GetTickCount64() - st->openedAt > 100)) {
+                st->done = true;
+                return 0;
+            }
+            break;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+UINT RunFolderGlassMenu(
+    D2DContext& ctx,
+    HINSTANCE hInstance,
+    bool isDark,
+    float dpi,
+    POINT screenPt,
+    std::vector<FolderMenuEntry> items) {
+    FolderGlassMenuState st;
+    st.ctx = &ctx;
+    st.isDark = isDark;
+    st.items = std::move(items);
+    st.openedAt = GetTickCount64();
+
+    const float scale = dpi > 0.0f ? dpi / 96.0f : 1.0f;
+    const int pxW = static_cast<int>(std::ceil((FolderGlassMenuState::kMenuW + FolderGlassMenuState::kPad * 2.0f) * scale));
+    const int pxH = static_cast<int>(std::ceil((st.ContentHeight() + FolderGlassMenuState::kPad * 2.0f) * scale));
+
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcWork = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    int x = screenPt.x - static_cast<int>(std::round(FolderGlassMenuState::kPad * scale));
+    int y = screenPt.y - static_cast<int>(std::round(FolderGlassMenuState::kPad * scale));
+    if (x + pxW > mi.rcWork.right) x = mi.rcWork.right - pxW;
+    if (y + pxH > mi.rcWork.bottom) y = screenPt.y - pxH + static_cast<int>(std::round(FolderGlassMenuState::kPad * scale));
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+
+    if (FAILED(st.surface.Create(
+            ctx, hInstance,
+            L"DeskGridNativeV2_FolderGlassMenu",
+            L"FolderGlassMenu",
+            x, y, pxW, pxH,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            &FolderGlassMenuWndProc,
+            &st))) {
+        return 0;
+    }
+    st.surface.SetDpi(dpi > 0.0f ? dpi : 96.0f);
+    st.Render();
+    st.surface.Show(SW_SHOW);
+    SetForegroundWindow(st.surface.Handle());
+    SetTimer(st.surface.Handle(), FolderGlassMenuState::kTimerOutside, 20, nullptr);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(st.surface.Handle(), FolderGlassMenuState::kTimerOutside);
+    const UINT sel = st.selectedId;
+    st.brush.Reset();
+    st.font.Reset();
+    st.surface.Destroy();
+    return sel;
+}
+
 } // namespace
 
 FolderStackPopup::FolderStackPopup(D2DContext& ctx)
@@ -853,34 +1100,130 @@ void FolderStackPopup::ReleaseResources() {
     fontIconTag_.Reset();
 }
 
+bool FolderStackPopup::CopyPathToClipboard(HWND ownerHwnd, const std::wstring& path) {
+    if (path.empty()) return false;
+    if (!OpenClipboard(ownerHwnd)) return false;
+    EmptyClipboard();
+
+    const size_t bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
+    HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+    if (!hDrop) {
+        CloseClipboard();
+        return false;
+    }
+    auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop));
+    if (df) {
+        df->pFiles = sizeof(DROPFILES);
+        df->fWide = TRUE;
+        wchar_t* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES));
+        wmemcpy(dst, path.c_str(), path.size());
+        GlobalUnlock(hDrop);
+        if (!SetClipboardData(CF_HDROP, hDrop)) {
+            GlobalFree(hDrop);
+            CloseClipboard();
+            return false;
+        }
+    } else {
+        GlobalFree(hDrop);
+        CloseClipboard();
+        return false;
+    }
+
+    HGLOBAL hEff = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (hEff) {
+        if (auto* pe = static_cast<DWORD*>(GlobalLock(hEff))) {
+            *pe = DROPEFFECT_COPY;
+            GlobalUnlock(hEff);
+            const UINT cfEff = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+            if (!SetClipboardData(cfEff, hEff)) {
+                GlobalFree(hEff);
+            }
+        } else {
+            GlobalFree(hEff);
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
+bool FolderStackPopup::ReadPathsFromClipboard(HWND ownerHwnd, std::vector<std::wstring>& outPaths) {
+    outPaths.clear();
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return false;
+    if (!OpenClipboard(ownerHwnd)) return false;
+    HANDLE hData = GetClipboardData(CF_HDROP);
+    if (hData) {
+        HDROP hDrop = static_cast<HDROP>(GlobalLock(hData));
+        if (hDrop) {
+            const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                if (len == 0) continue;
+                std::wstring p(len, L'\0');
+                DragQueryFileW(hDrop, i, p.data(), len + 1);
+                outPaths.push_back(std::move(p));
+            }
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+    return !outPaths.empty();
+}
+
+bool FolderStackPopup::DeletePathToRecycleBin(HWND ownerHwnd, const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring from = path;
+    from.push_back(L'\0');
+    from.push_back(L'\0');
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = ownerHwnd;
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    const int rc = SHFileOperationW(&op);
+    std::error_code ec;
+    return rc == 0 || !std::filesystem::exists(path, ec);
+}
+
 void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
     if (idx >= entries_.size() || !surface_.Handle()) return;
     const StackEntry item = entries_[idx];
-
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
+    const std::wstring targetPath = !item.fullPath.empty() ? item.fullPath : item.openDirPath;
+    const bool inSubdir = !navStack_.empty() && !navStack_.back().isHubRoot;
 
     constexpr UINT kCmdOpen = 1;
     constexpr UINT kCmdLocate = 2;
-    constexpr UINT kCmdRestore = 3;
-    constexpr UINT kCmdRemove = 4;
+    constexpr UINT kCmdCopy = 3;
+    constexpr UINT kCmdDuplicate = 4;
+    constexpr UINT kCmdRestore = 5;
+    constexpr UINT kCmdRemove = 6;
+    constexpr UINT kCmdDelete = 7;
 
-    AppendMenuW(menu, MF_STRING, kCmdOpen, item.isDir ? L"浏览文件夹" : L"打开文件");
-    AppendMenuW(menu, MF_STRING, kCmdLocate, L"在资源管理器中定位");
+    std::vector<FolderMenuEntry> items;
+    items.push_back({kCmdOpen, item.isDir ? L"浏览文件夹" : L"打开文件", false, false});
+    items.push_back({kCmdLocate, L"在资源管理器中定位", false, false});
+    items.push_back({0, L"", true, false});
+    if (!targetPath.empty()) {
+        items.push_back({kCmdCopy, L"复制", false, false});
+        if (inSubdir) {
+            items.push_back({kCmdDuplicate, L"创建副本", false, false});
+        }
+    }
+    items.push_back({0, L"", true, false});
     if (!item.organizerEntryId.empty()) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdRestore, L"还原到桌面");
+        items.push_back({kCmdRestore, L"还原到桌面", false, false});
     } else if (!item.pinnedItemId.empty()) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdRemove, L"从文件夹中移出");
+        items.push_back({kCmdRemove, L"从文件夹中移出", false, false});
+    }
+    if (!targetPath.empty()) {
+        items.push_back({kCmdDelete, L"移入回收站", false, true});
     }
 
     menuOpen_ = true;
-    SetForegroundWindow(surface_.Handle());
-    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, surface_.Handle(), nullptr);
-    PostMessageW(surface_.Handle(), WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    const UINT cmd = RunFolderGlassMenu(ctx_, hInstance_, isDark_, surface_.Dpi(), screenPt, std::move(items));
     menuOpen_ = false;
+    if (visible_ && surface_.Handle()) {
+        SetForegroundWindow(surface_.Handle());
+    }
 
     if (cmd == kCmdOpen) {
         if (item.isDir && !item.openDirPath.empty()) {
@@ -899,6 +1242,15 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
             const std::wstring arg = L"/select,\"" + target + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
         }
+    } else if (cmd == kCmdCopy) {
+        CopyPathToClipboard(surface_.Handle(), targetPath);
+    } else if (cmd == kCmdDuplicate && inSubdir && !targetPath.empty()) {
+        std::filesystem::path src(targetPath);
+        PendingDropOp op{targetPath, src.parent_path().wstring(), src.filename().wstring(), false, item.isDir};
+        ExecuteFileOp(op, /*replaceExisting=*/false, /*autoRename=*/true);
+        LoadCurrentDirectory();
+        PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+        Render(true);
     } else if (cmd == kCmdRestore && !item.organizerEntryId.empty()) {
         DesktopOrganizer::Instance().RestoreEntryById(item.organizerEntryId);
         if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
@@ -910,6 +1262,57 @@ void FolderStackPopup::ShowItemContextMenu(size_t idx, POINT screenPt) {
         LoadCurrentDirectory();
         PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
         Render(true);
+    } else if (cmd == kCmdDelete && !targetPath.empty()) {
+        if (DeletePathToRecycleBin(surface_.Handle(), targetPath)) {
+            if (!item.organizerEntryId.empty()) {
+                DesktopOrganizer::Instance().RemoveEntryById(item.organizerEntryId);
+            } else if (!item.pinnedItemId.empty() && callbacks_.onRemovePinnedItem) {
+                callbacks_.onRemovePinnedItem(item.pinnedItemId);
+            }
+            if (callbacks_.onEntriesChanged) callbacks_.onEntriesChanged();
+            LoadCurrentDirectory();
+            PositionWindow(lastAnchorPx_, surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f);
+            Render(true);
+        }
+    }
+}
+
+void FolderStackPopup::ShowBlankContextMenu(POINT screenPt) {
+    if (!surface_.Handle()) return;
+    constexpr UINT kCmdPaste = 10;
+    constexpr UINT kCmdOpenDir = 11;
+    const bool isHub = navStack_.empty() || navStack_.back().isHubRoot;
+    const bool hasClip = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+
+    std::vector<FolderMenuEntry> items;
+    if (hasClip) {
+        items.push_back({kCmdPaste, L"粘贴", false, false});
+        items.push_back({0, L"", true, false});
+    }
+    items.push_back({kCmdOpenDir, isHub ? L"打开收纳目录" : L"在资源管理器中打开", false, false});
+
+    menuOpen_ = true;
+    const UINT cmd = RunFolderGlassMenu(ctx_, hInstance_, isDark_, surface_.Dpi(), screenPt, std::move(items));
+    menuOpen_ = false;
+    if (visible_ && surface_.Handle()) {
+        SetForegroundWindow(surface_.Handle());
+    }
+
+    if (cmd == kCmdPaste) {
+        std::vector<std::wstring> clipPaths;
+        if (ReadPathsFromClipboard(surface_.Handle(), clipPaths)) {
+            HandleDroppedFiles(clipPaths, POINT{}, /*shiftDown=*/false, /*ctrlDown=*/true);
+        }
+    } else if (cmd == kCmdOpenDir) {
+        const std::wstring dir = isHub
+            ? (callbacks_.getStorageDir ? callbacks_.getStorageDir() : L"")
+            : navStack_.back().path;
+        Hide();
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
     }
 }
 
@@ -972,6 +1375,13 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 LoadCurrentDirectory();
                 PositionWindow(lastAnchorPx_, scale);
                 Render(true);
+                return 0;
+            }
+            if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) != 0 && !IsConflictActive()) {
+                std::vector<std::wstring> clipPaths;
+                if (ReadPathsFromClipboard(hwnd, clipPaths)) {
+                    HandleDroppedFiles(clipPaths, POINT{}, /*shiftDown=*/false, /*ctrlDown=*/true);
+                }
                 return 0;
             }
             break;
@@ -1136,17 +1546,19 @@ LRESULT FolderStackPopup::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case WM_RBUTTONUP: {
+            if (IsConflictActive()) return 0;
             const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             const float dy = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ClientToScreen(hwnd, &sp);
             for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
                 if (it->id == "item" && PtInRectF(it->rect, dx, dy) &&
                     it->index >= 0 && static_cast<size_t>(it->index) < entries_.size()) {
-                    POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-                    ClientToScreen(hwnd, &sp);
                     ShowItemContextMenu(static_cast<size_t>(it->index), sp);
                     return 0;
                 }
             }
+            ShowBlankContextMenu(sp);
             return 0;
         }
         default:

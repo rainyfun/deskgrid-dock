@@ -37,6 +37,8 @@ public:
     static std::filesystem::path UserDesktopDir();
     static std::filesystem::path PublicDesktopDir();
     static std::filesystem::path ResolveStorageDir(const std::string& configuredDir);
+    static std::filesystem::path ResolveFilesStorageDir(const std::string& configuredDir);
+    void EnsureFilesSubdirMigrated(const std::string& configuredDir);
     static std::filesystem::path ManifestPath();
     static OrganizeCategory ClassifyPath(const std::wstring& path);
     static std::wstring CategorySubdirName(OrganizeCategory cat);

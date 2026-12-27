@@ -201,6 +201,7 @@ private:
     bool hiddenByFullscreen_ = false;
     bool autoHideRevealed_ = false;
     ULONGLONG autoHideHoldUntil_ = 0;
+    ULONGLONG autoHideEdgeSince_ = 0;
     bool manualRevealActive_ = false;
     ULONGLONG manualRevealUntil_ = 0;
     bool menuBarHiddenByFs_ = false;
