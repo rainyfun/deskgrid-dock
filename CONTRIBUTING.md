@@ -17,7 +17,7 @@
 
 ```powershell
 # 1. 克隆仓库
-git clone https://github.com/lanwang02/deskgrid-dock.git
+git clone https://github.com/rainyfun/deskgrid-dock.git
 cd deskgrid-dock
 
 # 2. 使用构建脚本编译并运行单元测试（支持 Release / Debug）
