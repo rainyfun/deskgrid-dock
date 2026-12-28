@@ -4728,6 +4728,7 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
     trayMenuOpen_ = true;
     AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置…");
     AppendMenuW(menu, MF_STRING, kCmdRestoreTaskbar, L"一键恢复系统任务栏");
+    AppendMenuW(menu, MF_STRING, kCmdCleanUninstall, L"彻底清理并卸载…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出 DeskGrid");
 
@@ -4759,6 +4760,22 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
             onRestoreTaskbar_();
         } else {
             TaskbarShield::Instance().ForceRestoreIfCloaked();
+        }
+    } else if (cmd == kCmdCleanUninstall) {
+        const int answer = MessageBoxW(
+            surface_.Handle(),
+            L"确定要彻底清理并卸载 DeskGrid 吗？\n\n"
+            L"将自动执行以下操作：\n"
+            L"1. 恢复系统任务栏与顶部工作区\n"
+            L"2. 将所有已收纳的桌面图标还原回桌面\n"
+            L"3. 移除开机自启项、快捷方式与卸载注册表项\n"
+            L"4. 删除本机配置数据（%APPDATA%\\deskgrid-dock-native）及空的收纳目录\n"
+            L"5. 退出程序并自动删除当前可执行文件\n\n"
+            L"注：仅删除空的收纳目录，不会删除您原有的桌面文件。",
+            L"彻底清理并卸载 DeskGrid",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+        if (answer == IDYES && onCleanUninstall_) {
+            onCleanUninstall_();
         }
     } else if (cmd == kCmdQuit) {
         PostQuitMessage(0);

@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <ShObjIdl.h>
+#include <ShlObj.h>
 #include <Psapi.h>
 #include <dwmapi.h>
 #include <ole2.h>
@@ -236,6 +237,97 @@ void ApplyLaunchAtLogin(bool enable) {
     RegCloseKey(hKey);
 }
 
+void PerformCleanUninstallArtifacts(const std::string& organizeStorageDir, bool scheduleSelfDelete) {
+    // 1. Clean up orphaned AppBar and restore Windows taskbar.
+    dg::MenuBarWindow::CleanupOrphanedAppBar();
+    dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
+
+    // 2. Remove all known autostart Run key entries.
+    HKEY hRunKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hRunKey) == ERROR_SUCCESS) {
+        RegDeleteValueW(hRunKey, L"DeskGridDockNative");
+        RegDeleteValueW(hRunKey, L"DeskGridDock");
+        RegDeleteValueW(hRunKey, L"DeskGrid");
+        RegCloseKey(hRunKey);
+    }
+
+    // 3. Remove per-user uninstall registry entry and shortcuts (safe for both portable and installed builds).
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DeskGrid");
+
+    std::error_code ec;
+    const auto userDesk = dg::DesktopOrganizer::UserDesktopDir();
+    if (!userDesk.empty()) {
+        std::filesystem::remove(userDesk / L"DeskGrid.lnk", ec);
+    }
+
+    PWSTR appDataRaw = nullptr;
+    std::filesystem::path appDataDir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appDataRaw)) && appDataRaw) {
+        appDataDir = std::filesystem::path(appDataRaw);
+        CoTaskMemFree(appDataRaw);
+    }
+    if (!appDataDir.empty()) {
+        std::filesystem::remove_all(appDataDir / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" / L"DeskGrid", ec);
+    }
+
+    // 4. Remove organizer storage directories ONLY if completely empty (never delete user files).
+    const auto filesDir = dg::DesktopOrganizer::ResolveFilesStorageDir(organizeStorageDir);
+    if (!filesDir.empty() && std::filesystem::exists(filesDir, ec)) {
+        std::filesystem::remove(filesDir, ec);
+    }
+    const auto storageDir = dg::DesktopOrganizer::ResolveStorageDir(organizeStorageDir);
+    if (!storageDir.empty() && std::filesystem::exists(storageDir, ec)) {
+        std::filesystem::remove(storageDir, ec);
+    }
+
+    // 5. Remove %APPDATA%\deskgrid-dock-native (config, manifest, logs, backups).
+    // IMPORTANT: Do NOT call dg::Logger after this point or it would recreate the directory.
+    if (!appDataDir.empty()) {
+        std::filesystem::remove_all(appDataDir / L"deskgrid-dock-native", ec);
+    }
+
+    // 6. Optionally schedule delayed self-deletion after this process exits.
+    if (scheduleSelfDelete) {
+        wchar_t exeBuf[MAX_PATH * 2]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
+        if (len > 0 && len < std::size(exeBuf)) {
+            const std::filesystem::path exePath(std::wstring(exeBuf, len));
+            bool isInstalledLayout = false;
+            std::filesystem::path installDir;
+
+            PWSTR localAppDataRaw = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppDataRaw)) && localAppDataRaw) {
+                installDir = std::filesystem::path(localAppDataRaw) / L"Programs" / L"DeskGrid";
+                CoTaskMemFree(localAppDataRaw);
+                if (_wcsicmp(exePath.parent_path().wstring().c_str(), installDir.wstring().c_str()) == 0) {
+                    isInstalledLayout = true;
+                }
+            }
+
+            std::wstring cmdLine;
+            if (isInstalledLayout) {
+                const std::wstring dirStr = installDir.wstring();
+                cmdLine = L"cmd.exe /c ping 127.0.0.1 -n 3 >nul"
+                          L" & del /f /q \"" + (installDir / L"DeskGrid.exe").wstring() + L"\""
+                          L" & del /f /q \"" + (installDir / L"Uninstall-DeskGrid.ps1").wstring() + L"\""
+                          L" & del /f /q \"" + (installDir / L"卸载 DeskGrid.cmd").wstring() + L"\""
+                          L" & rmdir \"" + dirStr + L"\"";
+            } else {
+                cmdLine = L"cmd.exe /c ping 127.0.0.1 -n 3 >nul & del /f /q \"" + exePath.wstring() + L"\"";
+            }
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+}
+
 constexpr int kHotkeyOpenSettings = 1;
 constexpr int kHotkeyDockReveal = 2;
 constexpr int kHotkeySpotlight = 3;
@@ -409,6 +501,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool restoreDesktopAndExit = false;
     bool quitRunning = false;
     bool restoreTaskbarAndExit = false;
+    bool cleanUninstallAndExit = false;
+    bool selfDeleteOnClean = false;
     std::wstring elevatedBatchPath;
     bool forceDark = false;
     bool showError = false;
@@ -459,6 +553,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 quitRunning = true;
             } else if (arg == L"--restore-taskbar") {
                 restoreTaskbarAndExit = true;
+            } else if (arg == L"--clean-uninstall") {
+                cleanUninstallAndExit = true;
+            } else if (arg == L"--self-delete") {
+                selfDeleteOnClean = true;
             } else if (arg == L"--elevated-move-batch" && i + 1 < argc) {
                 elevatedBatchPath = argv[++i];
             } else if (arg == L"--tab" && i + 1 < argc) {
@@ -539,6 +637,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
         dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
         WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}}.dump() + "\n");
+        if (comOwned) OleUninitialize();
+        return 0;
+    }
+
+    if (cleanUninstallAndExit) {
+        HWND dockHwnd = FindWindowW(L"DeskGridNativeV2_DockWindow", nullptr);
+        if (dockHwnd) {
+            PostMessageW(dockHwnd, WM_CLOSE, 0, 0);
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            while (GetTickCount64() < deadline) {
+                if (!IsWindow(dockHwnd)) break;
+                Sleep(50);
+            }
+        }
+        dg::AppConfig cleanCfg;
+        dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cleanCfg);
+        dg::DesktopOrganizer::Instance().LoadManifest();
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        PerformCleanUninstallArtifacts(cleanCfg.settings.organizeStorageDir, selfDeleteOnClean);
+        WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}, {"selfDelete", selfDeleteOnClean}}.dump() + "\n");
         if (comOwned) OleUninitialize();
         return 0;
     }
@@ -1034,12 +1152,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     });
     dock.SetReloadCallback(reloadAll);
     dock.SetOpenSettingsCallback(openSettings);
+    bool cleanUninstallOnExit = false;
     dock.SetRestoreTaskbarCallback([&]() {
         dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
         cfg.settings.hideTaskbar = false;
         syncFromDock();
         dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
         settingsWin.UpdateSettingsSnapshot(cfg.settings);
+    });
+    dock.SetCleanUninstallCallback([&]() {
+        cleanUninstallOnExit = true;
+        PostQuitMessage(0);
     });
     dock.SetAdjustingSettingsCallback([&]() { return settingsWin.IsDraggingSlider(); });
 
@@ -1268,13 +1391,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!dg::DesktopOrganizer::Instance().Entries().empty()) {
         const auto exitEntries = dg::DesktopOrganizer::Instance().Entries();
         const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
-        if (restored > 0) {
-            dock.PurgeOrganizedItems(exitEntries);
-            dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(true);
+        if (!cleanUninstallOnExit) {
+            if (restored > 0) {
+                dock.PurgeOrganizedItems(exitEntries);
+                dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(true);
+            }
+            dg::Logger::Instance().Info("Restored " + std::to_string(restored) + " organized desktop items on exit");
         }
-        dg::Logger::Instance().Info("Restored " + std::to_string(restored) + " organized desktop items on exit");
     }
     dock.Destroy();
+    if (cleanUninstallOnExit) {
+        PerformCleanUninstallArtifacts(cfg.settings.organizeStorageDir, /*scheduleSelfDelete=*/true);
+    }
 
     if (comOwned) OleUninitialize();
     return 0;

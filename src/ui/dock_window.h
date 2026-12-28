@@ -61,6 +61,7 @@ public:
     void SetReloadCallback(std::function<void()> cb) { onReloadCallback_ = std::move(cb); }
     void SetOpenSettingsCallback(std::function<void()> cb) { onOpenSettings_ = std::move(cb); }
     void SetRestoreTaskbarCallback(std::function<void()> cb) { onRestoreTaskbar_ = std::move(cb); }
+    void SetCleanUninstallCallback(std::function<void()> cb) { onCleanUninstall_ = std::move(cb); }
     void SetAdjustingSettingsCallback(std::function<bool()> cb) { isAdjustingSettings_ = std::move(cb); }
     void SetOpenSpotlightCallback(std::function<void()> cb) { onOpenSpotlight_ = std::move(cb); }
     void SetFullscreenChangedCallback(std::function<void(bool hideMenuBar)> cb) { onFullscreenChanged_ = std::move(cb); }
@@ -273,6 +274,7 @@ private:
     std::function<void()> onReloadCallback_;
     std::function<void()> onOpenSettings_;
     std::function<void()> onRestoreTaskbar_;
+    std::function<void()> onCleanUninstall_;
     std::function<bool()> isAdjustingSettings_;
     std::function<void()> onOpenSpotlight_;
     std::function<void(bool hideMenuBar)> onFullscreenChanged_;
@@ -314,6 +316,7 @@ private:
     static constexpr UINT kCmdReloadConfig = 2012;
     static constexpr UINT kCmdOpenSettings = 2013;
     static constexpr UINT kCmdRestoreTaskbar = 2014;
+    static constexpr UINT kCmdCleanUninstall = 2015;
     static constexpr UINT kCmdQuit = 2099;
 };
 
