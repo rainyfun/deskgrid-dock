@@ -591,6 +591,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         cfg.items.push_back(dg::DockItem{"explorer", "app", "此电脑", "explorer.exe", nlohmann::json::object()});
     }
 
+    // Keep autostart Run key in sync with the current executable path (handles moved/renamed portable builds).
+    ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
+
     // 2. Apply taskbar Zero-Flash Triple Shield FIRST (before registering top AppBar).
     if (cfg.settings.hideTaskbar) {
         dg::TaskbarShield::Instance().Hide();

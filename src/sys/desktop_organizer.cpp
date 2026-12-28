@@ -1497,6 +1497,7 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     const auto userDesk = UserDesktopDir();
 
     std::vector<std::pair<std::wstring, POINT>> posTargets;
+    std::vector<std::wstring> restoredPaths;
     std::vector<OrganizedEntry> remaining;
     struct PendingRestore {
         std::wstring from;
@@ -1521,6 +1522,7 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         for (auto& item : pendingFallback) {
             if (MoveFileCrossVolumeSafe(item.from, item.to)) {
                 ++restored;
+                restoredPaths.push_back(item.to);
                 if (item.entry.hasDesktopPos) {
                     posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
                 }
@@ -1540,6 +1542,7 @@ int DesktopOrganizer::RestoreAllToDesktop() {
             for (auto& item : pendingElevated) {
                 if (std::filesystem::exists(item.to, ec)) {
                     ++restored;
+                    restoredPaths.push_back(item.to);
                     if (item.entry.hasDesktopPos) {
                         posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
                     }
@@ -1581,6 +1584,14 @@ int DesktopOrganizer::RestoreAllToDesktop() {
             RestoreDesktopIconPositions(posTargets, /*alreadyClientCoords=*/true);
         }
         redrawGuard.Release();
+
+        // Notify Explorer after redraw resumes so shortcut icons reload instead of staying blank.
+        for (const auto& p : restoredPaths) {
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, p.c_str(), nullptr);
+        }
+        if (!userDesk.empty()) {
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, userDesk.wstring().c_str(), nullptr);
+        }
     } else {
         entries_.clear();
         SaveManifest();
