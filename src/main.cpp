@@ -55,6 +55,19 @@ void WriteStdoutLine(const std::string& line) {
     }
 }
 
+LONG WINAPI DeskGridUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    unsigned long code = 0;
+    if (ep && ep->ExceptionRecord) {
+        code = ep->ExceptionRecord->ExceptionCode;
+    }
+    char buf[128]{};
+    snprintf(buf, sizeof(buf), "Unhandled exception 0x%08lX - cleaning up AppBar and taskbar", code);
+    dg::Logger::Instance().Error(buf);
+    dg::MenuBarWindow::CleanupOrphanedAppBar();
+    dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int RunSmoke(HINSTANCE hInstance) {
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -514,6 +527,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     if (restoreTaskbarAndExit) {
+        dg::MenuBarWindow::CleanupOrphanedAppBar();
         dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
         WriteStdoutLine(nlohmann::json{{"ok", true}}.dump() + "\n");
         if (comOwned) OleUninitialize();
@@ -523,6 +537,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (restoreDesktopAndExit) {
         dg::DesktopOrganizer::Instance().LoadManifest();
         const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
         WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}}.dump() + "\n");
         if (comOwned) OleUninitialize();
         return 0;
@@ -570,10 +585,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
+    SetUnhandledExceptionFilter(DeskGridUnhandledExceptionFilter);
     dg::Logger::Instance().Info("DeskGrid v1.0.0 starting");
 
-    // 1. Recover any orphaned taskbar backup from an abnormal prior exit.
+    // 1. Recover any orphaned taskbar backup and AppBar from an abnormal prior exit.
     dg::TaskbarShield::Instance().RecoverOrphanBackupOnBoot();
+    dg::MenuBarWindow::CleanupOrphanedAppBar();
 
     dg::D2DContext ctx;
     if (FAILED(ctx.Initialize())) {
@@ -1033,6 +1050,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 2;
     }
 
+    if (dg::DesktopOrganizer::Instance().ShouldRestoreOrganizedOnStartup()) {
+        dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
+        const int organized = dg::DesktopOrganizer::Instance().OrganizeDesktopAll(cfg.settings.organizeStorageDir);
+        if (organized > 0) {
+            dock.PinSnapshotEntries();
+            syncFromDock();
+            dg::Logger::Instance().Info("Auto-restored organized desktop state on startup (" + std::to_string(organized) + " items)");
+        }
+    }
+
     menuCbs.onThemeChanged = [&](bool isDark) {
         dock.SetDarkTheme(isDark);
         widgets.SetDarkTheme(isDark, true);
@@ -1140,6 +1167,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     MSG msg{};
     bool running = true;
     auto lastTick = std::chrono::steady_clock::now();
+    auto safeDispatch = [](const MSG& m) {
+        try {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        } catch (const std::exception& ex) {
+            dg::Logger::Instance().Error(std::string("Uncaught exception in message loop: ") + ex.what());
+        } catch (...) {
+            dg::Logger::Instance().Error("Uncaught unknown exception in message loop");
+        }
+    };
 
     while (running) {
         if (!dock.IsAnimating()) {
@@ -1152,8 +1189,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 lastTick = std::chrono::steady_clock::now();
                 continue;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            safeDispatch(msg);
             lastTick = std::chrono::steady_clock::now();
             continue;
         }
@@ -1169,8 +1205,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 else if (msg.wParam == kHotkeySpotlight) openSpotlight();
                 continue;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            safeDispatch(msg);
         }
         if (!running) break;
 
@@ -1202,8 +1237,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                 else if (msg.wParam == kHotkeySpotlight) openSpotlight();
                                 continue;
                             }
-                            TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
+                            safeDispatch(msg);
                         }
                     }
                 }
@@ -1234,7 +1268,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!dg::DesktopOrganizer::Instance().Entries().empty()) {
         const auto exitEntries = dg::DesktopOrganizer::Instance().Entries();
         const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
-        if (restored > 0) dock.PurgeOrganizedItems(exitEntries);
+        if (restored > 0) {
+            dock.PurgeOrganizedItems(exitEntries);
+            dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(true);
+        }
         dg::Logger::Instance().Info("Restored " + std::to_string(restored) + " organized desktop items on exit");
     }
     dock.Destroy();

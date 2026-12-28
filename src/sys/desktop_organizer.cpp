@@ -508,7 +508,7 @@ bool DesktopOrganizer::RunElevatedMoveBatch(const std::vector<std::pair<std::wst
     {
         std::ofstream ofs(std::filesystem::path(jsonPath), std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
-        const std::string text = arr.dump();
+        const std::string text = arr.dump(-1, ' ', false, json::error_handler_t::replace);
         ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
 
@@ -758,7 +758,14 @@ std::vector<std::string> DesktopOrganizer::TakeSnapshotPinnedIds() {
     return out;
 }
 
+void DesktopOrganizer::SetRestoreOrganizedOnStartup(bool enable) {
+    if (restoreOrganizedOnStartup_ == enable) return;
+    restoreOrganizedOnStartup_ = enable;
+    SaveManifest();
+}
+
 void DesktopOrganizer::LoadManifest() {
+    restoreOrganizedOnStartup_ = false;
     lastSession_.clear();
     entries_.clear();
     customGroups_.clear();
@@ -773,6 +780,7 @@ void DesktopOrganizer::LoadManifest() {
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     try {
         const json root = json::parse(content);
+        restoreOrganizedOnStartup_ = root.value("restoreOrganizedOnStartup", false);
         if (root.contains("customGroups") && root["customGroups"].is_array()) {
             for (const auto& g : root["customGroups"]) {
                 if (g.is_string()) {
@@ -834,53 +842,58 @@ void DesktopOrganizer::LoadManifest() {
 bool DesktopOrganizer::SaveManifest() const {
     const auto mp = ManifestPath();
     if (mp.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(mp.parent_path(), ec);
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(mp.parent_path(), ec);
 
-    json arr = json::array();
-    for (const auto& e : entries_) {
-        arr.push_back({
-            {"id", e.id},
-            {"displayName", AppLauncher::WideToUtf8(e.displayName)},
-            {"originalPath", AppLauncher::WideToUtf8(e.originalPath)},
-            {"archivedPath", AppLauncher::WideToUtf8(e.archivedPath)},
-            {"category", CategoryToJson(e.category)},
-            {"hasDesktopPos", e.hasDesktopPos},
-            {"desktopX", e.desktopX},
-            {"desktopY", e.desktopY},
-            {"pinnedToDock", e.pinnedToDock},
-            {"customGroup", e.customGroup},
-        });
-    }
-    json groupsArr = json::array();
-    for (const auto& g : customGroups_) {
-        groupsArr.push_back(g);
-    }
-    json pinnedArr = json::array();
-    for (const auto& g : dockPinnedGroups_) {
-        pinnedArr.push_back(g);
-    }
-    json sessionArr = json::array();
-    for (const auto& r : lastSession_) {
-        sessionArr.push_back({{"key", r.key}, {"customGroup", r.customGroup}, {"pinnedToDock", r.pinnedToDock}});
-    }
-    json root = {
-        {"version", 2},
-        {"lastSession", std::move(sessionArr)},
-        {"customGroups", std::move(groupsArr)},
-        {"dockPinnedGroups", std::move(pinnedArr)},
-        {"entries", std::move(arr)},
-    };
-    const std::string text = root.dump(2);
+        json arr = json::array();
+        for (const auto& e : entries_) {
+            arr.push_back({
+                {"id", e.id},
+                {"displayName", AppLauncher::WideToUtf8(e.displayName)},
+                {"originalPath", AppLauncher::WideToUtf8(e.originalPath)},
+                {"archivedPath", AppLauncher::WideToUtf8(e.archivedPath)},
+                {"category", CategoryToJson(e.category)},
+                {"hasDesktopPos", e.hasDesktopPos},
+                {"desktopX", e.desktopX},
+                {"desktopY", e.desktopY},
+                {"pinnedToDock", e.pinnedToDock},
+                {"customGroup", e.customGroup},
+            });
+        }
+        json groupsArr = json::array();
+        for (const auto& g : customGroups_) {
+            groupsArr.push_back(g);
+        }
+        json pinnedArr = json::array();
+        for (const auto& g : dockPinnedGroups_) {
+            pinnedArr.push_back(g);
+        }
+        json sessionArr = json::array();
+        for (const auto& r : lastSession_) {
+            sessionArr.push_back({{"key", r.key}, {"customGroup", r.customGroup}, {"pinnedToDock", r.pinnedToDock}});
+        }
+        json root = {
+            {"version", 2},
+            {"restoreOrganizedOnStartup", restoreOrganizedOnStartup_},
+            {"lastSession", std::move(sessionArr)},
+            {"customGroups", std::move(groupsArr)},
+            {"dockPinnedGroups", std::move(pinnedArr)},
+            {"entries", std::move(arr)},
+        };
+        const std::string text = root.dump(2, ' ', false, json::error_handler_t::replace);
 
-    const std::filesystem::path tmp = mp.wstring() + L".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) return false;
-        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        const std::filesystem::path tmp = mp.wstring() + L".tmp";
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return false;
+            ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        }
+        return MoveFileExW(tmp.wstring().c_str(), mp.wstring().c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    } catch (...) {
+        return false;
     }
-    return MoveFileExW(tmp.wstring().c_str(), mp.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
 size_t DesktopOrganizer::CountByCustomGroup(const std::string& groupName) const {

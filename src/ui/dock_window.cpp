@@ -2990,6 +2990,7 @@ void DockWindow::ToggleOrganizerPopup(const std::string& initialGroup) {
     cbs.onRestoreAll = [this]() {
         const auto entries = DesktopOrganizer::Instance().Entries();
         if (DesktopOrganizer::Instance().RestoreAllToDesktop() > 0) {
+            DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
             if (PurgeOrganizedItems(entries)) {
                 ReloadConfig(config_);
             } else {

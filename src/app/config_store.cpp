@@ -389,7 +389,7 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
     MergeExtra(widgetsJson, config.widgets.extra);
     root["widgets"] = std::move(widgetsJson);
 
-    return root.dump(indent);
+    return root.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 bool ConfigStore::LoadReadOnly(const std::filesystem::path& path, AppConfig& out, std::string* errorOut) {

@@ -123,6 +123,8 @@ public:
     // Ids of entries re-pinned from the last-session snapshot; caller adds them to the Dock.
     std::vector<std::string> TakeSnapshotPinnedIds();
     const std::vector<SessionRecord>& LastSession() const { return lastSession_; }
+    bool ShouldRestoreOrganizedOnStartup() const { return restoreOrganizedOnStartup_; }
+    void SetRestoreOrganizedOnStartup(bool enable);
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
     void SyncPinnedStates(const std::vector<std::wstring>& dockPaths);
 
@@ -137,11 +139,12 @@ private:
     void RecordSession(const OrganizedEntry& e);
     void ApplySession(OrganizedEntry& e);
 
-    std::vector<SessionRecord> lastSession_;
-    std::vector<std::string> snapshotPinnedIds_;
     std::vector<OrganizedEntry> entries_;
     std::vector<std::string> customGroups_;
     std::vector<std::string> dockPinnedGroups_;
+    bool restoreOrganizedOnStartup_ = false;
+    std::vector<SessionRecord> lastSession_;
+    std::vector<std::string> snapshotPinnedIds_;
 };
 
 } // namespace dg

@@ -1,6 +1,7 @@
 param(
     [ValidateSet('Release', 'Debug')]
-    [string]$Config = 'Release'
+    [string]$Config = 'Release',
+    [switch]$Clean
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,10 @@ $cmakeBin = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMak
 $ninjaBin = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
 
 $buildDir = Join-Path $root 'build'
+if ($Clean -and (Test-Path $buildDir)) {
+    Write-Host "Cleaning build directory: $buildDir"
+    Remove-Item -Path $buildDir -Recurse -Force
+}
 
 $cmdLine = "call `"$devCmd`" -arch=x64 -host_arch=x64 && cmake -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && cmake --build `"$buildDir`" && ctest --test-dir `"$buildDir`" --output-on-failure"
 
