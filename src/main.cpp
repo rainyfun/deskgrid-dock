@@ -234,6 +234,17 @@ void ApplyLaunchAtLogin(bool enable) {
                 reinterpret_cast<const BYTE*>(quoted.c_str()),
                 static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
         }
+        // Eliminate Windows' default ~10s artificial delay for HKCU\Run startup items.
+        HKEY hSer = nullptr;
+        if (RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize",
+                0, nullptr, 0, KEY_SET_VALUE, nullptr, &hSer, nullptr) == ERROR_SUCCESS && hSer) {
+            const DWORD zero = 0;
+            RegSetValueExW(hSer, L"StartupDelayInMSec", 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+            RegCloseKey(hSer);
+        }
     } else {
         RegDeleteValueW(hKey, L"DeskGridDockNative");
     }
@@ -756,6 +767,35 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Keep autostart Run key in sync with the current executable path (handles moved/renamed portable builds).
     ApplyLaunchAtLogin(cfg.settings.launchAtLogin);
 
+    // Pre-organize desktop BEFORE initializing/showing Dock so it renders once with final icons (no flash or double-reload).
+    if (dg::DesktopOrganizer::Instance().ShouldRestoreOrganizedOnStartup()) {
+        dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
+        const int organized = dg::DesktopOrganizer::Instance().OrganizeDesktopAll(cfg.settings.organizeStorageDir);
+        if (organized > 0) {
+            const auto pinnedIds = dg::DesktopOrganizer::Instance().TakeSnapshotPinnedIds();
+            bool itemsChanged = false;
+            for (const auto& id : pinnedIds) {
+                const auto* e = dg::DesktopOrganizer::Instance().FindById(id);
+                if (!e) continue;
+                const bool exists = std::any_of(cfg.items.begin(), cfg.items.end(), [&](const dg::DockItem& it) {
+                    return _wcsicmp(dg::AppLauncher::Utf8ToWide(it.path).c_str(), e->archivedPath.c_str()) == 0;
+                });
+                if (exists) continue;
+                dg::DockItem item;
+                item.id = "org_" + e->id;
+                item.type = "app";
+                item.name = dg::AppLauncher::WideToUtf8(e->displayName);
+                item.path = dg::AppLauncher::WideToUtf8(e->archivedPath);
+                cfg.items.push_back(std::move(item));
+                itemsChanged = true;
+            }
+            if (itemsChanged) {
+                dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
+            }
+            dg::Logger::Instance().Info("Auto-restored organized desktop state on startup (" + std::to_string(organized) + " items)");
+        }
+    }
+
     // 2. Apply taskbar Zero-Flash Triple Shield FIRST (before registering top AppBar).
     if (cfg.settings.hideTaskbar) {
         dg::TaskbarShield::Instance().Hide();
@@ -1194,21 +1234,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     });
     dock.SetAdjustingSettingsCallback([&]() { return settingsWin.IsDraggingSlider(); });
 
-    if (!dock.Initialize(hInstance, cfg, /*showWindow=*/true, /*addTrayIcon=*/true)) {
+    // Off-screen prepare Dock & MenuBar first, then reveal all UI surfaces together in one clean pass.
+    if (!dock.Initialize(hInstance, cfg, /*showWindow=*/false, /*addTrayIcon=*/true)) {
         dg::Logger::Instance().Error("Failed to initialize DockWindow");
         dg::TaskbarShield::Instance().Restore();
         if (comOwned) OleUninitialize();
         return 2;
-    }
-
-    if (dg::DesktopOrganizer::Instance().ShouldRestoreOrganizedOnStartup()) {
-        dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
-        const int organized = dg::DesktopOrganizer::Instance().OrganizeDesktopAll(cfg.settings.organizeStorageDir);
-        if (organized > 0) {
-            dock.PinSnapshotEntries();
-            syncFromDock();
-            dg::Logger::Instance().Info("Auto-restored organized desktop state on startup (" + std::to_string(organized) + " items)");
-        }
     }
 
     menuCbs.onThemeChanged = [&](bool isDark) {
@@ -1256,7 +1287,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         initBarOpts.showSeconds = cfg.settings.topBarShowSeconds;
         initBarOpts.hideOnFullscreen = cfg.settings.topBarHideOnFullscreen;
         menubar.SetOptions(initBarOpts, false);
-        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/true, menuCbs);
+        menubar.Initialize(hInstance, dock.IsDarkTheme(), /*registerAppBar=*/true, /*showWindow=*/false, menuCbs);
+    }
+
+    // Atomic single-frame reveal of prepared Dock & MenuBar, followed by pre-rendered desktop widgets.
+    dock.RevealPrepared();
+    if (cfg.settings.topMenuBar) {
+        menubar.RevealPrepared();
     }
     dg::DesktopWidgetsCallbacks widgetCbs;
     widgetCbs.onOpenWeatherLocation = [&]() {

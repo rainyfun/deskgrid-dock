@@ -212,20 +212,26 @@ bool MenuBarWindow::Initialize(
     RenderFrame(showWindow);
 
     if (showWindow) {
-        surface_.Show(SW_SHOWNOACTIVATE);
-        SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
-        SetTimer(surface_.Handle(), kTimerFgWatch, 300, nullptr);
-        if (options_.showSeconds) {
-            SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
-        }
-        weather_ = CalendarWeather::Instance().GetCachedWeather();
-        if (weather_.locationMode != LocationMode::Unset) {
-            CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
-        }
+        RevealPrepared();
     }
     return true;
+}
+
+void MenuBarWindow::RevealPrepared() {
+    if (!surface_.Handle()) return;
+    RenderFrame(true);
+    surface_.Show(SW_SHOWNOACTIVATE);
+    SetWindowPos(surface_.Handle(), HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(surface_.Handle(), kTimerPoll, 1500, nullptr);
+    SetTimer(surface_.Handle(), kTimerFgWatch, 300, nullptr);
+    if (options_.showSeconds) {
+        SetTimer(surface_.Handle(), kTimerClockSec, 1000, nullptr);
+    }
+    weather_ = CalendarWeather::Instance().GetCachedWeather();
+    if (weather_.locationMode != LocationMode::Unset) {
+        CalendarWeather::Instance().RefreshWeatherAsync(surface_.Handle(), kWmWeatherDone, false);
+    }
 }
 
 void MenuBarWindow::Destroy() {

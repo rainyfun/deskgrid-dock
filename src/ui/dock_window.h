@@ -51,6 +51,7 @@ public:
         bool addTrayIcon = true);
 
     void Destroy();
+    void RevealPrepared();
 
     void ReloadConfig(const AppConfig& config);
     void ShowAndRaise();

@@ -119,7 +119,7 @@ private:
     void LoadState();
     void SaveState() const;
     void ApplyDefaultLayout();
-    void CreateOrUpdateCardWindow(WidgetCard& card);
+    void CreateOrUpdateCardWindow(WidgetCard& card, bool showImmediately = true);
     void DestroyCardWindow(WidgetCard& card);
     void ClampCardToWorkArea(WidgetCard& card);
     void ResolveOverlap(WidgetCard& moved);

@@ -294,7 +294,7 @@ bool MoveFileCrossVolumeSafe(const std::filesystem::path& src, const std::filesy
     std::error_code ec;
     std::filesystem::create_directories(dst.parent_path(), ec);
     if (MoveFileExW(src.wstring().c_str(), dst.wstring().c_str(),
-                    MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
+                    MOVEFILE_COPY_ALLOWED)) {
         return true;
     }
     // Cross-volume directory fallback via SHFileOperationW (handles folders reliably).
@@ -1075,6 +1075,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
     if (roots.empty()) return 0;
 
     const auto desktopPositions = SnapshotDesktopIconPositions();
+    DesktopRedrawGuard redrawGuard(FindDesktopSysListView());
     std::error_code ec;
     int moved = 0;
 
@@ -1150,6 +1151,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
         SaveManifest();
         NotifyAllDesktopsUpdated();
     }
+    redrawGuard.Release();
     return moved;
 }
 

@@ -1993,22 +1993,28 @@ bool DockWindow::Initialize(HINSTANCE hInstance, const AppConfig& config, bool s
     RenderFrame(showWindow);
 
     if (showWindow) {
-        showProgress_ = 1.0;
-        showVel_ = 0.0;
-        surfaceShown_ = true;
-        auto* dt = new DockDropTarget(this);
-        if (SUCCEEDED(RegisterDragDrop(surface_.Handle(), dt))) {
-            dropTarget_ = dt;
-        } else {
-            dt->Release();
-            DragAcceptFiles(surface_.Handle(), TRUE);
-        }
-        surface_.Show(SW_SHOWNOACTIVATE);
-        SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
-        SetTimer(surface_.Handle(), kTimerFgCheck, 100, nullptr);
+        RevealPrepared();
     }
 
     return true;
+}
+
+void DockWindow::RevealPrepared() {
+    if (!surface_.Handle() || surfaceShown_) return;
+    showProgress_ = 1.0;
+    showVel_ = 0.0;
+    surfaceShown_ = true;
+    auto* dt = new DockDropTarget(this);
+    if (SUCCEEDED(RegisterDragDrop(surface_.Handle(), dt))) {
+        dropTarget_ = dt;
+    } else {
+        dt->Release();
+        DragAcceptFiles(surface_.Handle(), TRUE);
+    }
+    RenderFrame(true);
+    surface_.Show(SW_SHOWNOACTIVATE);
+    SetTimer(surface_.Handle(), kTimerPoll, 1000, nullptr);
+    SetTimer(surface_.Handle(), kTimerFgCheck, 100, nullptr);
 }
 
 void DockWindow::Destroy() {

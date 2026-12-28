@@ -68,6 +68,7 @@ public:
         MenuBarCallbacks callbacks = {});
 
     void Destroy();
+    void RevealPrepared();
 
     void SetDarkTheme(bool isDark, bool redraw = true);
     void SetOptions(const MenuBarOptions& opts, bool redraw = true);

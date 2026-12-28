@@ -1548,13 +1548,19 @@ bool DesktopWidgetsManager::Initialize(
         mediaSnap_ = MediaController::Instance().GetSnapshot();
         for (auto& c : cards_) {
             if (c.enabled) {
-                CreateOrUpdateCardWindow(c);
+                CreateOrUpdateCardWindow(c, /*showImmediately=*/false);
             }
         }
         ResolveOverlap(cards_[0]);
         for (auto& c : cards_) {
             if (c.enabled && c.created) {
                 RenderCard(c, true);
+            }
+        }
+        for (auto& c : cards_) {
+            if (c.enabled && c.created && c.surface.Handle()) {
+                SetWindowPos(c.surface.Handle(), HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
         EnforceDesktopIconExclusion(true);
@@ -1892,7 +1898,7 @@ void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
     }
 }
 
-void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
+void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card, bool showImmediately) {
     const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
     const D2D1_SIZE_F szDip = SizeDipFor(card.size);
@@ -1900,6 +1906,7 @@ void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
     const int hPx = static_cast<int>(std::lround(szDip.height * scale));
     ClampCardToWorkArea(card);
 
+    const UINT showFlag = showImmediately ? SWP_SHOWWINDOW : 0;
     if (!card.created) {
         const std::wstring cls = L"DeskGridNativeV2_Widget_" + AppLauncher::Utf8ToWide(card.key);
         if (FAILED(card.surface.Create(
@@ -1915,12 +1922,12 @@ void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card) {
         card.created = true;
         card.surface.SetDpi(dpi);
         card.surface.SyncPosition(card.x, card.y);
-        SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | showFlag);
     } else {
         card.surface.SetDpi(dpi);
         card.surface.SyncPosition(card.x, card.y);
         card.surface.Resize(wPx, hPx);
-        SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(card.surface.Handle(), HWND_BOTTOM, card.x, card.y, wPx, hPx, SWP_NOACTIVATE | showFlag);
     }
 }
 
