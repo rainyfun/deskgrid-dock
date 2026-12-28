@@ -723,6 +723,177 @@ void DesktopOrganizer::PlaceDesktopIconAtScreenPoint(const std::wstring& fileNam
     PlaceDesktopIconAtClientPoint(fileName, clientPt);
 }
 
+int DesktopOrganizer::MoveDesktopIconsAwayFromRects(const std::vector<RECT>& forbiddenScreenRects) {
+    if (forbiddenScreenRects.empty()) return 0;
+
+    HWND lv = FindDesktopSysListView();
+    if (!lv || !IsWindow(lv)) return 0;
+
+    ComPtr<IFolderView> fv;
+    ComPtr<IShellFolder> sf;
+    if (!GetDesktopFolderView(fv, sf)) return 0;
+
+    // Respect Windows auto-arrange; never fight the shell in a rearrange loop.
+    ComPtr<IFolderView2> fv2;
+    if (SUCCEEDED(fv.As(&fv2)) && fv2) {
+        DWORD folderFlags = 0;
+        if (SUCCEEDED(fv2->GetCurrentFolderFlags(&folderFlags)) && (folderFlags & FWF_AUTOARRANGE) != 0) {
+            return 0;
+        }
+    }
+
+    const UINT dpi = GetDpiForWindow(lv);
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    const DWORD spacing = ListView_GetItemSpacing(lv, FALSE);
+    int cellW = static_cast<int>(LOWORD(spacing));
+    int cellH = static_cast<int>(HIWORD(spacing));
+    if (cellW < 48) cellW = static_cast<int>(std::lround(90.0f * scale));
+    if (cellH < 48) cellH = static_cast<int>(std::lround(104.0f * scale));
+    const int iconW = static_cast<int>(std::lround(76.0f * scale));
+    const int iconH = static_cast<int>(std::lround(88.0f * scale));
+    const int pad = static_cast<int>(std::lround(8.0f * scale));
+
+    RECT wa{};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    }
+    POINT waTL{wa.left, wa.top};
+    POINT waBR{wa.right, wa.bottom};
+    ScreenToClient(lv, &waTL);
+    ScreenToClient(lv, &waBR);
+
+    const int minX = static_cast<int>(waTL.x) + static_cast<int>(std::lround(14.0f * scale));
+    const int minY = static_cast<int>(waTL.y) + static_cast<int>(std::lround(14.0f * scale));
+    const int maxX = (std::max)(minX, static_cast<int>(waBR.x) - cellW - static_cast<int>(std::lround(10.0f * scale)));
+    const int maxY = (std::max)(minY, static_cast<int>(waBR.y) - cellH - static_cast<int>(std::lround(96.0f * scale)));
+
+    std::vector<RECT> forbiddenClient;
+    forbiddenClient.reserve(forbiddenScreenRects.size());
+    for (const auto& sr : forbiddenScreenRects) {
+        POINT tl{sr.left, sr.top};
+        POINT br{sr.right, sr.bottom};
+        ScreenToClient(lv, &tl);
+        ScreenToClient(lv, &br);
+        forbiddenClient.push_back(RECT{tl.x - pad, tl.y - pad, br.x + pad, br.y + pad});
+    }
+
+    auto rectsOverlap = [](const RECT& a, const RECT& b) {
+        return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    };
+    auto hitsForbidden = [&](const RECT& r) {
+        for (const auto& f : forbiddenClient) {
+            if (rectsOverlap(r, f)) return true;
+        }
+        return false;
+    };
+
+    int count = 0;
+    if (FAILED(fv->ItemCount(SVGIO_ALLVIEW, &count)) || count <= 0) return 0;
+
+    struct ConflictingItem {
+        PITEMID_CHILD pidl = nullptr;
+        POINT pt{};
+    };
+    std::vector<POINT> occupiedPts;
+    std::vector<ConflictingItem> conflicting;
+    occupiedPts.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count; ++i) {
+        PITEMID_CHILD pidl = nullptr;
+        if (FAILED(fv->Item(i, &pidl)) || !pidl) continue;
+        POINT pt{};
+        if (FAILED(fv->GetItemPosition(pidl, &pt))) {
+            CoTaskMemFree(pidl);
+            continue;
+        }
+        const RECT iconRc{pt.x, pt.y, pt.x + iconW, pt.y + iconH};
+        if (hitsForbidden(iconRc)) {
+            conflicting.push_back({pidl, pt});
+        } else {
+            occupiedPts.push_back(pt);
+            CoTaskMemFree(pidl);
+        }
+    }
+
+    if (conflicting.empty()) return 0;
+
+    std::sort(conflicting.begin(), conflicting.end(), [](const ConflictingItem& a, const ConflictingItem& b) {
+        if (a.pt.x != b.pt.x) return a.pt.x < b.pt.x;
+        return a.pt.y < b.pt.y;
+    });
+
+    // Align grid origin to existing safe icons when available, otherwise use safe work-area origin.
+    int gridOriginX = minX;
+    int gridOriginY = minY;
+    if (!occupiedPts.empty()) {
+        int bestX = occupiedPts[0].x;
+        int bestY = occupiedPts[0].y;
+        for (const auto& op : occupiedPts) {
+            if (op.x >= minX - cellW && op.x < bestX) bestX = op.x;
+            if (op.y >= minY - cellH && op.y < bestY) bestY = op.y;
+        }
+        const int colShift = ((bestX - minX) % cellW + cellW) % cellW;
+        const int rowShift = ((bestY - minY) % cellH + cellH) % cellH;
+        gridOriginX = minX + (colShift < cellW / 2 ? colShift : 0);
+        gridOriginY = minY + (rowShift < cellH / 2 ? rowShift : 0);
+    }
+
+    const int minDistX = static_cast<int>(std::lround(cellW * 0.72));
+    const int minDistY = static_cast<int>(std::lround(cellH * 0.72));
+    auto isOccupied = [&](int x, int y) {
+        for (const auto& op : occupiedPts) {
+            if (std::abs(x - static_cast<int>(op.x)) < minDistX &&
+                std::abs(y - static_cast<int>(op.y)) < minDistY) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<PCUITEMID_CHILD> pidls;
+    std::vector<POINT> targetPts;
+    pidls.reserve(conflicting.size());
+    targetPts.reserve(conflicting.size());
+
+    for (const auto& item : conflicting) {
+        bool placed = false;
+        POINT chosen = item.pt;
+        // Column-major scan (left-to-right, top-to-bottom), matching Windows desktop convention.
+        for (int gx = gridOriginX; gx <= maxX && !placed; gx += cellW) {
+            for (int gy = gridOriginY; gy <= maxY; gy += cellH) {
+                const RECT candRc{gx, gy, gx + iconW, gy + iconH};
+                if (hitsForbidden(candRc)) continue;
+                if (isOccupied(gx, gy)) continue;
+                chosen = POINT{gx, gy};
+                placed = true;
+                break;
+            }
+        }
+        if (placed) {
+            pidls.push_back(item.pidl);
+            targetPts.push_back(chosen);
+            occupiedPts.push_back(chosen);
+        }
+    }
+
+    int movedCount = 0;
+    if (!pidls.empty()) {
+        const HRESULT hr = fv->SelectAndPositionItems(
+            static_cast<UINT>(pidls.size()),
+            pidls.data(),
+            targetPts.data(),
+            SVSI_POSITIONITEM);
+        if (SUCCEEDED(hr)) {
+            movedCount = static_cast<int>(pidls.size());
+        }
+    }
+
+    for (const auto& item : conflicting) {
+        CoTaskMemFree(item.pidl);
+    }
+    return movedCount;
+}
+
 std::string DesktopOrganizer::SessionKey(const std::wstring& pathOrName) {
     return AppLauncher::WideToUtf8(NormalizeLower(std::filesystem::path(pathOrName).filename().wstring()));
 }

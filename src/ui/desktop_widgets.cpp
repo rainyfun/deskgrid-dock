@@ -1757,8 +1757,6 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         return false;
     };
 
-    const auto obstacles = CollectDesktopIconScreenRects(scale);
-
     // Step A: Figma/macOS-style magnetic edge & small-gap (14 DIP) snap for `moved`.
     // Allows free fine positioning anywhere — NO forced full-card jumps!
     if (moved.enabled && moved.created) {
@@ -1796,8 +1794,9 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         ClampCardToWorkArea(moved);
     }
 
-    // Step B: Free-coordinate zero-overlap placement (desktop icons strictly higher priority).
-    auto placeAvoidingAll = [&](WidgetCard& c, const std::vector<RECT>& placed) {
+    // Step B: Free-coordinate zero-overlap placement among widgets ONLY.
+    // Widgets have higher priority than desktop icons — icons yield via EnforceDesktopIconExclusion().
+    auto placeAvoidingWidgets = [&](WidgetCard& c, const std::vector<RECT>& placed) {
         const SIZE sz = sizePxOf(c);
         const int origX = c.x;
         const int origY = c.y;
@@ -1807,7 +1806,7 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
 
         const RECT curRc = rectAt(c.x, c.y, sz);
-        if (!overlapsAny(curRc, placed) && CountOverlaps(curRc, obstacles) == 0) {
+        if (!overlapsAny(curRc, placed)) {
             applyPos(c);
             return rectAt(c.x, c.y, sz);
         }
@@ -1815,7 +1814,7 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
         bool found = false;
         int bestX = c.x;
         int bestY = c.y;
-        long long bestScore = (1LL << 60);
+        long long bestDist = (1LL << 60);
 
         auto tryCandidate = [&](int cx, int cy) {
             const int px = std::clamp(cx, minX, maxX);
@@ -1824,10 +1823,9 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
             if (!overlapsAny(cand, placed)) {
                 const long long dist = std::llabs(static_cast<long long>(px) - origX) +
                                        std::llabs(static_cast<long long>(py) - origY);
-                const long long score = static_cast<long long>(CountOverlaps(cand, obstacles)) * 1000000LL + dist;
-                if (!found || score < bestScore) {
+                if (!found || dist < bestDist) {
                     found = true;
-                    bestScore = score;
+                    bestDist = dist;
                     bestX = px;
                     bestY = py;
                 }
@@ -1845,14 +1843,7 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
             tryCandidate(p.left - sz.cx - gap, p.bottom - sz.cy);
             tryCandidate(p.right + gap, p.bottom - sz.cy);
         }
-        for (const auto& ob : obstacles) {
-            if (!RectsOverlap(curRc, ob)) continue;
-            tryCandidate(ob.right + gap, origY);
-            tryCandidate(ob.left - sz.cx - gap, origY);
-            tryCandidate(origX, ob.bottom + gap);
-            tryCandidate(origX, ob.top - sz.cy - gap);
-        }
-        if (!found || bestScore >= 1000000LL) {
+        if (!found) {
             const int step = (std::max)(16, static_cast<int>(std::lround(20.0f * scale)));
             for (int y = minTop; y <= maxY; y += step) {
                 for (int x = maxX; x >= minX; x -= step) {
@@ -1868,34 +1859,33 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
 
     std::vector<RECT> placed;
     if (moved.enabled && moved.created) {
-        placed.push_back(placeAvoidingAll(moved, placed));
+        placed.push_back(placeAvoidingWidgets(moved, placed));
     }
     for (auto& c : cards_) {
         if (&c == &moved || !c.enabled || !c.created) continue;
-        placed.push_back(placeAvoidingAll(c, placed));
+        placed.push_back(placeAvoidingWidgets(c, placed));
     }
 }
 
 void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
-    // Desktop icons & files have strictly higher priority than widgets.
-    // NEVER move desktop icons — if an icon now occupies a widget's space, the WIDGET yields instead!
+    // Widget cards stay anchored where the user placed them; any overlapping desktop icon yields instead.
     if (!enabled_) return;
     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
     (void)forceAll;
-    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
-    const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
-    const auto obstacles = CollectDesktopIconScreenRects(scale);
-    if (obstacles.empty()) return;
 
-    for (auto& c : cards_) {
+    std::vector<RECT> cardRects;
+    cardRects.reserve(6);
+    for (const auto& c : cards_) {
+        if (c.dragging) return;
         if (!c.enabled || !c.created || !c.surface.Handle()) continue;
         RECT rc{};
-        if (GetWindowRect(c.surface.Handle(), &rc) && CountOverlaps(rc, obstacles) > 0) {
-            ResolveOverlap(c);
-            SaveState();
-            return;
+        if (GetWindowRect(c.surface.Handle(), &rc)) {
+            cardRects.push_back(rc);
         }
     }
+    if (cardRects.empty()) return;
+
+    DesktopOrganizer::MoveDesktopIconsAwayFromRects(cardRects);
 }
 
 void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card, bool showImmediately) {

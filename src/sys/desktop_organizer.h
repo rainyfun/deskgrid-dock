@@ -61,6 +61,7 @@ public:
     static void PlaceDesktopIconAtScreenPoint(const std::wstring& fileName, POINT screenPt);
     static void PlaceDesktopIconAtClientPoint(const std::wstring& fileName, POINT clientPt);
     static void RestoreDesktopIconPositions(const std::vector<std::pair<std::wstring, POINT>>& targets, bool alreadyClientCoords = true);
+    static int MoveDesktopIconsAwayFromRects(const std::vector<RECT>& forbiddenScreenRects);
 
     void LoadManifest();
     bool SaveManifest() const;
