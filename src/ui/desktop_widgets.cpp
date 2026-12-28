@@ -1567,11 +1567,15 @@ bool DesktopWidgetsManager::Initialize(
         SaveState();
     }
     EnsureTickTimer();
+    if (enabled_) {
+        StartDesktopWatcher();
+    }
     return true;
 }
 
 void DesktopWidgetsManager::Destroy() {
     if (!initialized_) return;
+    StopDesktopWatcher();
     MediaController::Instance().Stop();
     cachedArtworkBmp_.Reset();
     cachedArtworkHash_ = 0;
@@ -1603,8 +1607,10 @@ void DesktopWidgetsManager::SetEnabled(bool enabled) {
             }
         }
         EnsureTickTimer();
+        StartDesktopWatcher();
         EnforceDesktopIconExclusion(true);
     } else {
+        StopDesktopWatcher();
         MediaController::Instance().Stop();
         if (tickHostHwnd_ && IsWindow(tickHostHwnd_)) {
             KillTimer(tickHostHwnd_, kTimerTick);
@@ -1888,6 +1894,175 @@ void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
     DesktopOrganizer::MoveDesktopIconsAwayFromRects(cardRects);
 }
 
+void DesktopWidgetsManager::StartDesktopWatcher() {
+    if (!enabled_ || desktopWatchRunning_.load()) return;
+    if (!tickHostHwnd_ || !IsWindow(tickHostHwnd_)) return;
+
+    if (!desktopWatchStop_) {
+        desktopWatchStop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(desktopWatchStop_);
+    }
+    if (!desktopWatchStop_) return;
+
+    desktopWatchPosted_.store(false);
+    desktopWatchRunning_.store(true);
+    desktopWatchThread_ = std::thread([this]() {
+        DesktopWatchLoop();
+    });
+}
+
+void DesktopWidgetsManager::StopDesktopWatcher() {
+    if (!desktopWatchRunning_.load() && !desktopWatchThread_.joinable()) {
+        if (desktopWatchStop_) {
+            CloseHandle(desktopWatchStop_);
+            desktopWatchStop_ = nullptr;
+        }
+        return;
+    }
+    desktopWatchRunning_.store(false);
+    if (desktopWatchStop_) {
+        SetEvent(desktopWatchStop_);
+    }
+    if (desktopWatchThread_.joinable()) {
+        desktopWatchThread_.join();
+    }
+    if (desktopWatchStop_) {
+        CloseHandle(desktopWatchStop_);
+        desktopWatchStop_ = nullptr;
+    }
+    desktopWatchPosted_.store(false);
+}
+
+void DesktopWidgetsManager::DesktopWatchLoop() {
+    struct WatchEntry {
+        HANDLE hDir = INVALID_HANDLE_VALUE;
+        HANDLE hEvent = nullptr;
+        OVERLAPPED ov{};
+        std::vector<uint8_t> buf;
+    };
+
+    std::vector<std::filesystem::path> dirs;
+    const auto userDesk = DesktopOrganizer::UserDesktopDir();
+    if (!userDesk.empty()) dirs.push_back(userDesk);
+    const auto pubDesk = DesktopOrganizer::PublicDesktopDir();
+    if (!pubDesk.empty() && (userDesk.empty() || _wcsicmp(pubDesk.wstring().c_str(), userDesk.wstring().c_str()) != 0)) {
+        dirs.push_back(pubDesk);
+    }
+
+    std::vector<WatchEntry> entries;
+    entries.reserve(dirs.size());
+    for (const auto& d : dirs) {
+        HANDLE hDir = CreateFileW(
+            d.wstring().c_str(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (hDir == INVALID_HANDLE_VALUE) continue;
+        HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hEv) {
+            CloseHandle(hDir);
+            continue;
+        }
+        WatchEntry we;
+        we.hDir = hDir;
+        we.hEvent = hEv;
+        we.buf.resize(16 * 1024);
+        entries.push_back(std::move(we));
+    }
+
+    if (entries.empty()) {
+        desktopWatchRunning_.store(false);
+        return;
+    }
+
+    auto issueWatch = [](WatchEntry& we) -> bool {
+        ResetEvent(we.hEvent);
+        we.ov = OVERLAPPED{};
+        we.ov.hEvent = we.hEvent;
+        DWORD dummy = 0;
+        const BOOL ok = ReadDirectoryChangesW(
+            we.hDir,
+            we.buf.data(),
+            static_cast<DWORD>(we.buf.size()),
+            FALSE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            &dummy,
+            &we.ov,
+            nullptr);
+        return ok != FALSE || GetLastError() == ERROR_IO_PENDING;
+    };
+
+    for (auto& we : entries) {
+        issueWatch(we);
+    }
+
+    std::vector<HANDLE> waitHandles;
+    waitHandles.reserve(1 + entries.size());
+    waitHandles.push_back(desktopWatchStop_);
+    for (const auto& we : entries) {
+        waitHandles.push_back(we.hEvent);
+    }
+
+    while (desktopWatchRunning_.load()) {
+        const DWORD wr = WaitForMultipleObjects(
+            static_cast<DWORD>(waitHandles.size()),
+            waitHandles.data(),
+            FALSE,
+            INFINITE);
+        if (wr == WAIT_OBJECT_0 || !desktopWatchRunning_.load()) {
+            break;
+        }
+        if (wr > WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + waitHandles.size()) {
+            const size_t idx = static_cast<size_t>(wr - WAIT_OBJECT_0 - 1);
+            WatchEntry& we = entries[idx];
+            DWORD transferred = 0;
+            bool shouldNotify = false;
+            if (GetOverlappedResult(we.hDir, &we.ov, &transferred, FALSE) && transferred > 0) {
+                const uint8_t* ptr = we.buf.data();
+                while (true) {
+                    const auto* fni = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(ptr);
+                    if (fni->Action == FILE_ACTION_ADDED || fni->Action == FILE_ACTION_RENAMED_NEW_NAME) {
+                        std::wstring name(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+                        const std::wstring base = std::filesystem::path(name).filename().wstring();
+                        if (_wcsicmp(base.c_str(), L"desktop.ini") != 0 &&
+                            _wcsicmp(base.c_str(), L"thumbs.db") != 0) {
+                            shouldNotify = true;
+                        }
+                    }
+                    if (fni->NextEntryOffset == 0) break;
+                    ptr += fni->NextEntryOffset;
+                }
+            }
+            if (shouldNotify && !desktopWatchPosted_.exchange(true)) {
+                HWND host = tickHostHwnd_;
+                if (host && IsWindow(host)) {
+                    PostMessageW(host, kWmDesktopFileAdded, 0, 0);
+                } else {
+                    desktopWatchPosted_.store(false);
+                }
+            }
+            if (desktopWatchRunning_.load()) {
+                issueWatch(we);
+            }
+        } else {
+            break;
+        }
+    }
+
+    for (auto& we : entries) {
+        CancelIoEx(we.hDir, &we.ov);
+        DWORD dummy = 0;
+        GetOverlappedResult(we.hDir, &we.ov, &dummy, TRUE);
+        CloseHandle(we.hEvent);
+        CloseHandle(we.hDir);
+    }
+    desktopWatchRunning_.store(false);
+}
+
 void DesktopWidgetsManager::CreateOrUpdateCardWindow(WidgetCard& card, bool showImmediately) {
     const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
     const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
@@ -2160,6 +2335,24 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             weather_ = CalendarWeather::Instance().GetCachedWeather();
             if (cards_[1].created) RenderCard(cards_[1], true);
             return 0;
+        case kWmDesktopFileAdded: {
+            desktopWatchPosted_.store(false);
+            if (!enabled_ || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return 0;
+            std::vector<RECT> cardRects;
+            cardRects.reserve(6);
+            for (const auto& c : cards_) {
+                if (c.dragging) return 0;
+                if (!c.enabled || !c.created || !c.surface.Handle()) continue;
+                RECT rc{};
+                if (GetWindowRect(c.surface.Handle(), &rc)) {
+                    cardRects.push_back(rc);
+                }
+            }
+            if (!cardRects.empty()) {
+                DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(cardRects, 220);
+            }
+            return 0;
+        }
         case WM_MOUSEMOVE: {
             if (card.scrubMode != 0 && card.kind == WidgetKind::Media) {
                 const float dx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;

@@ -774,7 +774,16 @@ int DesktopOrganizer::MoveDesktopIconsAwayFromRects(const std::vector<RECT>& for
         POINT br{sr.right, sr.bottom};
         ScreenToClient(lv, &tl);
         ScreenToClient(lv, &br);
-        forbiddenClient.push_back(RECT{tl.x - pad, tl.y - pad, br.x + pad, br.y + pad});
+        LONG fl = tl.x - pad;
+        LONG ft = tl.y - pad;
+        // Seal narrow gaps between top-left origin and cards so newly dropped icons never slip in.
+        if (fl - minX < cellW) {
+            fl = (std::min)(0L, static_cast<LONG>(minX - pad));
+        }
+        if (ft - minY < cellH) {
+            ft = (std::min)(0L, static_cast<LONG>(minY - pad));
+        }
+        forbiddenClient.push_back(RECT{fl, ft, br.x + pad, br.y + pad});
     }
 
     auto rectsOverlap = [](const RECT& a, const RECT& b) {
@@ -892,6 +901,48 @@ int DesktopOrganizer::MoveDesktopIconsAwayFromRects(const std::vector<RECT>& for
         CoTaskMemFree(item.pidl);
     }
     return movedCount;
+}
+
+int DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(
+    const std::vector<RECT>& forbiddenScreenRects,
+    int maxWaitMs) {
+    if (forbiddenScreenRects.empty()) return 0;
+
+    HWND lv = FindDesktopSysListView();
+    if (!lv || !IsWindow(lv)) return 0;
+
+    // Fast-path check for Windows auto-arrange before freezing desktop redraw.
+    ComPtr<IFolderView> fv;
+    ComPtr<IShellFolder> sf;
+    if (GetDesktopFolderView(fv, sf)) {
+        ComPtr<IFolderView2> fv2;
+        if (SUCCEEDED(fv.As(&fv2)) && fv2) {
+            DWORD folderFlags = 0;
+            if (SUCCEEDED(fv2->GetCurrentFolderFlags(&folderFlags)) && (folderFlags & FWF_AUTOARRANGE) != 0) {
+                return 0;
+            }
+        }
+    }
+
+    DesktopRedrawGuard redrawGuard(lv);
+    int totalMoved = 0;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(20, maxWaitMs));
+    while (true) {
+        const int n = MoveDesktopIconsAwayFromRects(forbiddenScreenRects);
+        totalMoved += n;
+        if (n > 0) {
+            // Brief follow-up sweep catches a second file landing in the same batch.
+            Sleep(15);
+            totalMoved += MoveDesktopIconsAwayFromRects(forbiddenScreenRects);
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            break;
+        }
+        Sleep(12);
+    }
+    redrawGuard.Release();
+    return totalMoved;
 }
 
 std::string DesktopOrganizer::SessionKey(const std::wstring& pathOrName) {

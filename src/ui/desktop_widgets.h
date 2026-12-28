@@ -3,10 +3,12 @@
 #include <Windows.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gfx/d2d_context.h"
@@ -130,6 +132,9 @@ private:
     void ShowTodoTooltip(const WidgetCard& card, const std::wstring& fullText, const D2D1_RECT_F& rowRectDip);
     void HideTodoTooltip();
     void EnsureTickTimer();
+    void StartDesktopWatcher();
+    void StopDesktopWatcher();
+    void DesktopWatchLoop();
     void EnsureFonts();
     void ReleaseFonts();
 
@@ -217,6 +222,10 @@ private:
     D2D1_RECT_F hoverTodoRect_{};
 
     HWND tickHostHwnd_ = nullptr;
+    HANDLE desktopWatchStop_ = nullptr;
+    std::thread desktopWatchThread_;
+    std::atomic<bool> desktopWatchRunning_{false};
+    std::atomic<bool> desktopWatchPosted_{false};
 
     WeatherSnapshot weather_{};
     MonitorSnapshot mon_{};
@@ -257,6 +266,7 @@ private:
     static constexpr UINT_PTR kTimerMediaAnim = 3;
     static constexpr UINT_PTR kTimerMediaFeedback = 4;
     static constexpr UINT kWmWeatherDone = WM_APP + 211;
+    static constexpr UINT kWmDesktopFileAdded = WM_APP + 212;
 };
 
 } // namespace dg
