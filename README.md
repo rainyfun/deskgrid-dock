@@ -98,6 +98,8 @@
 
 直接双击运行发布包中的 `DeskGrid-v1.0.0.exe` 即可启动。
 
+> **便携版安全删除提示**：便携版默认仍将配置保存在 `%APPDATA%\deskgrid-dock-native`（而非 `.exe` 同目录）。删除便携版前，建议先在设置中关闭「开机自启」（如已开启；软件默认关闭）并**正常退出程序**（确保系统任务栏恢复且已收纳的桌面图标全部还原），再删除可执行文件。若直接删除，下次开机不会弹窗报错，但注册表中会残留无效启动项；如需彻底清除配置，可一并删除 `%APPDATA%\deskgrid-dock-native` 目录。
+
 ### 方式二：正式安装（推荐）
 
 双击运行发布包中的 **`安装 DeskGrid v1.0.0.cmd`**（或运行 [`packaging/Install-DeskGrid.ps1`](packaging/Install-DeskGrid.ps1)）：
@@ -207,9 +209,11 @@ ctest --test-dir build --output-on-failure
 
 ### 打包发布压缩包
 
-将编译生成的发布可执行文件放置于 `release\DeskGrid-v1.0.0.exe` 后，运行 [`packaging/Build-ReleaseZip.ps1`](packaging/Build-ReleaseZip.ps1)：
+将编译产物复制到 `release\DeskGrid-v1.0.0.exe` 后，运行 [`packaging/Build-ReleaseZip.ps1`](packaging/Build-ReleaseZip.ps1)：
 
 ```powershell
+New-Item -ItemType Directory -Path release -Force | Out-Null
+Copy-Item build\deskgrid_native.exe release\DeskGrid-v1.0.0.exe -Force
 powershell -ExecutionPolicy Bypass -File packaging/Build-ReleaseZip.ps1
 ```
 
