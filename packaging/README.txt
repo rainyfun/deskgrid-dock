@@ -10,6 +10,7 @@ DeskGrid v1.0.0 (Windows x64 原生桌面 Dock 与状态栏)
 
 使用方式：
 1. 便携免安装：直接双击运行 DeskGrid-v1.0.0.exe。
+   （如需彻底移除便携版，可右键系统托盘图标选择「彻底清理并卸载…」）
 2. 正式安装：双击「安装 DeskGrid v1.0.0.cmd」，无需管理员权限。
 3. 安全卸载：在 Windows「设置 -> 应用 -> 已安装的应用」中找到 DeskGrid 卸载，
    或双击安装目录中的「卸载 DeskGrid.cmd」。
@@ -18,6 +19,8 @@ DeskGrid v1.0.0 (Windows x64 原生桌面 Dock 与状态栏)
 - 优雅退出：      DeskGrid.exe --quit
 - 恢复系统任务栏：DeskGrid.exe --restore-taskbar
 - 还原桌面收纳：  DeskGrid.exe --restore-desktop
+- 彻底清理并卸载：DeskGrid.exe --clean-uninstall
+  （附带 --self-delete 可同时删除自身可执行文件；仅删除空的收纳目录）
 
 默认配置目录：%APPDATA%\deskgrid-dock-native
 （卸载默认保留配置备份，如需一并删除可运行：Uninstall-DeskGrid.ps1 -PurgeData）

@@ -78,7 +78,7 @@
 - **自定义分组与 Dock 抽屉**：支持新建、重命名、删除、拖拽排序自定义分组，并可将分组置顶为 Dock 右侧多堆叠抽屉，切换零延迟。
 - **Folder Hub**：统一管理文件夹与文档，支持文件夹/文件图标角标区分、液态玻璃右键菜单（复制、粘贴、重命名、删除）、同名冲突行内提示与子文件夹拖入。
 - **安全还原保障**：程序退出或执行卸载时自动还原已收纳的桌面图标与系统任务栏状态，并同步清理 Dock 中对应的收纳应用。
-- **收纳状态记忆**：还原时会记录每个文件所属的自定义分组与 Dock 固定状态；之后再次收纳同名文件，会自动回到原分组并重新固定到 Dock（若原分组已被删除则不恢复分组；重新固定的应用排在 Dock 末尾）。
+- **收纳状态记忆**：还原时会记录每个文件所属的自定义分组与 Dock 固定状态；之后再次收纳同名文件，会自动回到原分组并重新固定到 Dock（若原分组已被删除则不恢复分组；重新固定的应用排在 Dock 末尾）。若退出程序前处于已收纳状态，下次启动会自动恢复退出前的收纳、分组与 Dock 固定状态；若主动点击「全部还原到桌面」或执行 `--restore-desktop`，下次启动则保持桌面原样。
 
 ### 原生设置中心与备份
 
@@ -195,6 +195,9 @@ DeskGrid.exe --smoke
 ```powershell
 # Release 构建并运行测试（默认）
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Config Release
+
+# 修改头文件后推荐：清空 build\ 执行全量干净重建
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Config Release -Clean
 
 # Debug 构建并运行测试
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Config Debug
