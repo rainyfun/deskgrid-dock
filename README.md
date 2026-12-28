@@ -92,8 +92,11 @@
 
 ### 系统要求
 
-- **操作系统**：Windows 10 / 11（64 位 `x64`）
+- **操作系统**：Windows 10（64 位 `x64`，已实测）；Windows 11（64 位 `x64`，**暂未实测**）
 - **运行依赖**：无额外运行时依赖（静态链接 MSVC 运行库）
+
+> [!NOTE]
+> **测试状态与反馈邀请**：DeskGrid 目前仅在 Windows 10 环境下完成了实测，尚未在 Windows 11 上测试。任务栏隐藏、顶部状态栏、托盘聚合等系统级交互在 Windows 11 下可能存在兼容性差异。诚挚欢迎更多使用 Windows 11、多屏或高分屏环境的朋友参与测试，并通过 [GitHub Issues](https://github.com/rainyfun/deskgrid-dock/issues) 提交问题反馈与改进建议！
 
 ### 方式一：便携免安装
 

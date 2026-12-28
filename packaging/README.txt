@@ -24,3 +24,7 @@ DeskGrid v1.0.0 (Windows x64 原生桌面 Dock 与状态栏)
 
 默认配置目录：%APPDATA%\deskgrid-dock-native
 （卸载默认保留配置备份，如需一并删除可运行：Uninstall-DeskGrid.ps1 -PurgeData）
+
+测试状态说明：
+- 当前版本仅在 Windows 10 x64 完成实测，Windows 11 暂未实测。
+- 欢迎更多朋友参与测试，并前往 https://github.com/rainyfun/deskgrid-dock/issues 反馈问题与建议。
