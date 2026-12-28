@@ -13,6 +13,7 @@
 #include "app/logger.h"
 #include "app/resource.h"
 #include "sys/taskbar_shield.h"
+#include "ui/glass_confirm_dialog.h"
 
 namespace dg {
 
@@ -4762,19 +4763,20 @@ void DockWindow::ShowTrayContextMenu(const POINT* anchorPt) {
             TaskbarShield::Instance().ForceRestoreIfCloaked();
         }
     } else if (cmd == kCmdCleanUninstall) {
-        const int answer = MessageBoxW(
-            surface_.Handle(),
-            L"确定要彻底清理并卸载 DeskGrid 吗？\n\n"
+        GlassConfirmOptions opts;
+        opts.title = L"确定要彻底清理并卸载 DeskGrid 吗？";
+        opts.message =
             L"将自动执行以下操作：\n"
             L"1. 恢复系统任务栏与顶部工作区\n"
             L"2. 将所有已收纳的桌面图标还原回桌面\n"
             L"3. 移除开机自启项、快捷方式与卸载注册表项\n"
-            L"4. 删除本机配置数据（%APPDATA%\\deskgrid-dock-native）及空的收纳目录\n"
+            L"4. 删除本机配置数据及空的收纳目录\n"
             L"5. 退出程序并自动删除当前可执行文件\n\n"
-            L"注：仅删除空的收纳目录，不会删除您原有的桌面文件。",
-            L"彻底清理并卸载 DeskGrid",
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
-        if (answer == IDYES && onCleanUninstall_) {
+            L"注：仅删除空的收纳目录，不会删除您原有的桌面文件。";
+        opts.confirmLabel = L"彻底卸载";
+        opts.icon = GlassConfirmIcon::Warning;
+        opts.dangerConfirm = true;
+        if (ShowGlassConfirmDialog(ctx_, hInstance_, isDark_, surface_.Dpi(), opts) && onCleanUninstall_) {
             onCleanUninstall_();
         }
     } else if (cmd == kCmdQuit) {

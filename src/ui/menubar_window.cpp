@@ -20,6 +20,7 @@
 
 #include "app/logger.h"
 #include "sys/app_launcher.h"
+#include "ui/glass_confirm_dialog.h"
 
 namespace dg {
 
@@ -1222,26 +1223,32 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
         }
     } else if (hit.id == "power-logoff" || hit.id == "power-restart" || hit.id == "power-shutdown") {
         SystemPowerAction action = SystemPowerAction::LogOff;
-        const wchar_t* title = L"注销账户";
-        const wchar_t* body = L"确定要注销当前 Windows 账户吗？\n\n未保存的工作可能会丢失。";
+        GlassConfirmOptions opts;
+        opts.title = L"确认注销？";
+        opts.message = L"将关闭所有前后台运行中的程序并注销，请确保您的工作文档均已保存。";
+        opts.confirmLabel = L"注销";
+        opts.icon = GlassConfirmIcon::LogOff;
+        opts.dangerConfirm = false;
         if (hit.id == "power-restart") {
             action = SystemPowerAction::Restart;
-            title = L"重新启动电脑";
-            body = L"确定要立即重新启动电脑吗？\n\n重启前 DeskGrid 将自动还原桌面收纳并保存状态，以便下次开机恢复。";
+            opts.title = L"确认重启？";
+            opts.message = L"将关闭所有前后台运行中的程序并重启，请确保您的工作文档均已保存。";
+            opts.confirmLabel = L"重新启动";
+            opts.icon = GlassConfirmIcon::Restart;
+            opts.dangerConfirm = false;
         } else if (hit.id == "power-shutdown") {
             action = SystemPowerAction::ShutDown;
-            title = L"关机";
-            body = L"确定要立即关闭电脑吗？\n\n关机前 DeskGrid 将自动还原桌面收纳并保存状态，以便下次开机恢复。";
+            opts.title = L"确认关机？";
+            opts.message = L"将关闭所有前后台运行中的程序并关机，请确保您的工作文档均已保存。";
+            opts.confirmLabel = L"关机";
+            opts.icon = GlassConfirmIcon::PowerOff;
+            opts.dangerConfirm = true;
         }
         ClosePopup();
         modalOpen_ = true;
-        const int answer = MessageBoxW(
-            surface_.Handle(),
-            body,
-            title,
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+        const bool confirmed = ShowGlassConfirmDialog(ctx_, hInstance_, isDark_, surface_.Dpi(), opts);
         modalOpen_ = false;
-        if (answer == IDYES) {
+        if (confirmed) {
             if (callbacks_.onSystemPowerAction) {
                 callbacks_.onSystemPowerAction(action);
             } else {

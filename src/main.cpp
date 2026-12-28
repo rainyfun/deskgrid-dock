@@ -31,6 +31,7 @@
 #include "ui/dock_window.h"
 #include "ui/desktop_widgets.h"
 #include "ui/folder_stack_popup.h"
+#include "ui/glass_confirm_dialog.h"
 #include "ui/group_drawer_popup.h"
 #include "ui/menubar_window.h"
 #include "ui/organizer_popup.h"
@@ -498,6 +499,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderGroupDrawerPreview = false;
     bool renderWidgetsPreview = false;
     bool renderSpotlightPreview = false;
+    bool renderConfirmPreview = false;
     bool previewFolderSplit = false;
     bool previewEmptyBar = false;
     bool restoreDesktopAndExit = false;
@@ -544,6 +546,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-spotlight-preview" && i + 1 < argc) {
                 renderSpotlightPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-confirm-preview" && i + 1 < argc) {
+                renderConfirmPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--folder") {
                 previewFolderSplit = true;
@@ -695,6 +700,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (renderSettingsPreview) {
         const int rc = RunRenderSettingsPreview(hInstance, previewPath, forceDark, tabName);
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
+    if (renderConfirmPreview) {
+        int rc = 2;
+        {
+            dg::D2DContext ctx;
+            if (SUCCEEDED(ctx.Initialize())) {
+                dg::GlassConfirmOptions opts;
+                opts.title = L"确认关机？";
+                opts.message = L"将关闭所有前后台运行中的程序并关机，请确保您的工作文档均已保存。";
+                opts.confirmLabel = L"关机";
+                opts.icon = dg::GlassConfirmIcon::PowerOff;
+                opts.dangerConfirm = true;
+                const bool saved = dg::RenderGlassConfirmDialogPreview(ctx, hInstance, forceDark, opts, previewPath);
+                WriteStdoutLine(nlohmann::json{{"ok", saved}}.dump() + "\n");
+                rc = saved ? 0 : 5;
+            }
+        }
         if (comOwned) OleUninitialize();
         return rc;
     }

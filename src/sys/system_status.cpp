@@ -1598,6 +1598,55 @@ bool EnableShutdownPrivilege() {
     return ok;
 }
 
+bool IsProtectedShellProcess(DWORD pid) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return true;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t pathBuf[MAX_PATH * 2]{};
+    DWORD sz = static_cast<DWORD>(std::size(pathBuf));
+    bool protectedProc = false;
+    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+        std::wstring base = std::filesystem::path(std::wstring(pathBuf, sz)).filename().wstring();
+        std::transform(base.begin(), base.end(), base.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(towlower(ch));
+        });
+        if (base == L"explorer.exe" ||
+            base == L"dwm.exe" ||
+            base == L"shellexperiencehost.exe" ||
+            base == L"startmenuexperiencehost.exe" ||
+            base == L"searchhost.exe" ||
+            base == L"textinputhost.exe") {
+            protectedProc = true;
+        }
+    }
+    CloseHandle(hProc);
+    return protectedProc;
+}
+
+BOOL CALLBACK CloseUserWindowProc(HWND hwnd, LPARAM lParam) {
+    (void)lParam;
+    if (!hwnd || !IsWindow(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (IsProtectedShellProcess(pid)) return TRUE;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) > 0) {
+        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+            return TRUE;
+        }
+    }
+    if (IsWindowVisible(hwnd)) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    return TRUE;
+}
+
+void CloseUserApplicationsBeforePowerAction() {
+    EnumWindows(&CloseUserWindowProc, 0);
+    Sleep(250);
+}
+
 } // namespace
 
 bool SystemStatus::ExecutePowerAction(SystemPowerAction action) {
@@ -1605,13 +1654,16 @@ bool SystemStatus::ExecutePowerAction(SystemPowerAction action) {
         case SystemPowerAction::Sleep:
             return SetSuspendState(FALSE, FALSE, FALSE) != FALSE;
         case SystemPowerAction::LogOff:
-            return ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+            CloseUserApplicationsBeforePowerAction();
+            return ExitWindowsEx(EWX_LOGOFF | EWX_FORCE, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
         case SystemPowerAction::Restart:
+            CloseUserApplicationsBeforePowerAction();
             EnableShutdownPrivilege();
-            return ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+            return ExitWindowsEx(EWX_REBOOT | EWX_FORCE, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
         case SystemPowerAction::ShutDown:
+            CloseUserApplicationsBeforePowerAction();
             EnableShutdownPrivilege();
-            return ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+            return ExitWindowsEx(EWX_POWEROFF | EWX_FORCE, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
     }
     return false;
 }
