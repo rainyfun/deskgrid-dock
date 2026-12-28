@@ -18,7 +18,8 @@
 
 ### Changed
 - **开机自启提速与原子化亮相**：开启开机自启时同步写入 `StartupDelayInMSec = 0` 消除 Windows 默认 ~10 秒启动延迟；`OrganizeDesktopAll` 移除同步刷盘标志 `MOVEFILE_WRITE_THROUGH` 并增加桌面 ListView 重绘冻结（消除左上角图标残留闪烁）；启动自动收纳前置到 Dock 初始化之前，Dock、顶部状态栏与桌面小组件改为全量离屏预渲染后同帧同步亮相。
-- **桌面图标自动避让小组件卡片**：翻转重叠优先级——桌面小组件卡片位置固定不被新图标推走，新增 `ReadDirectoryChangesW` 实时桌面目录监听与 `DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze`（瞬间冻结重绘并密封左上角贴边缝隙），新安装应用或下载文件落地瞬间即直接移至避开所有卡片的空闲网格位置，不先在左上角闪烁叠加（开启 Windows 自动排列时不强行冲突）。
+- **桌面图标自动避让小组件卡片**：翻转重叠优先级——桌面小组件卡片位置固定不被新图标推走，通过 `ReadDirectoryChangesW` 实时桌面目录监听、后台线程即刻预冻结桌面重绘与 `MoveDesktopIconsAwayFromRectsWithFreeze`（含安全解冻兜底并密封左上角贴边缝隙），新安装应用或下载文件落地后尽可能在绘制前移至避开所有卡片的空闲网格位置（开启 Windows 自动排列时不强行冲突）。
+- **修复媒体控制卡片播放/暂停按钮回弹双闪**：新增 `playHoldUntil_` 乐观状态锁窗并即时同步频谱动画定时器，防止旧 SMTC 快照在切换瞬间把按钮打回旧图标导致反复闪动。
 
 ### Fixed
 - 修复「全部还原」及退出自动还原后，Dock 中仍残留已还原应用的问题：现在按条目 id 与路径（忽略大小写与斜杠）匹配清理，并清除指向已不存在文件的收纳项。
