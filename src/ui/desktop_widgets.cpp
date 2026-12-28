@@ -1576,6 +1576,7 @@ bool DesktopWidgetsManager::Initialize(
 void DesktopWidgetsManager::Destroy() {
     if (!initialized_) return;
     StopDesktopWatcher();
+    DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
     MediaController::Instance().Stop();
     cachedArtworkBmp_.Reset();
     cachedArtworkHash_ = 0;
@@ -1932,6 +1933,7 @@ void DesktopWidgetsManager::StopDesktopWatcher() {
         desktopWatchStop_ = nullptr;
     }
     desktopWatchPosted_.store(false);
+    DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
 }
 
 void DesktopWidgetsManager::DesktopWatchLoop() {
@@ -2040,7 +2042,16 @@ void DesktopWidgetsManager::DesktopWatchLoop() {
             if (shouldNotify && !desktopWatchPosted_.exchange(true)) {
                 HWND host = tickHostHwnd_;
                 if (host && IsWindow(host)) {
-                    PostMessageW(host, kWmDesktopFileAdded, 0, 0);
+                    const bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                    if (!lbtnDown) {
+                        DesktopOrganizer::FreezeDesktopRedrawImmediate();
+                    }
+                    if (!PostMessageW(host, kWmDesktopFileAdded, 0, 0)) {
+                        if (!lbtnDown) {
+                            DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
+                        }
+                        desktopWatchPosted_.store(false);
+                    }
                 } else {
                     desktopWatchPosted_.store(false);
                 }
@@ -2263,6 +2274,14 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 const bool heldMuted = mediaSnap_.appMuted;
                 const bool holdVol = (cards_[5].scrubMode == 2) || (GetTickCount64() < volHoldUntil_);
                 mediaSnap_ = MediaController::Instance().GetSnapshot();
+                const ULONGLONG nowTick = GetTickCount64();
+                if (nowTick < playHoldUntil_ && mediaSnap_.hasSession) {
+                    if (mediaSnap_.isPlaying == heldIsPlaying_) {
+                        playHoldUntil_ = 0;
+                    } else {
+                        mediaSnap_.isPlaying = heldIsPlaying_;
+                    }
+                }
                 if (holdSeek && mediaSnap_.hasSession) {
                     mediaSnap_.positionSec = std::clamp(heldPos, 0.0, mediaSnap_.durationSec > 0.0 ? mediaSnap_.durationSec : heldPos);
                 }
@@ -2314,6 +2333,9 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                 RenderCard(card, true);
             } else if (wParam == kTimerMediaFeedback && card.kind == WidgetKind::Media) {
                 const ULONGLONG now = GetTickCount64();
+                if (now < playHoldUntil_ && mediaSnap_.hasSession) {
+                    mediaSnap_.isPlaying = heldIsPlaying_;
+                }
                 if (!mediaPressId_.empty() && now >= mediaFlashUntil_) {
                     mediaPressId_.clear();
                 }
@@ -2337,11 +2359,17 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             return 0;
         case kWmDesktopFileAdded: {
             desktopWatchPosted_.store(false);
-            if (!enabled_ || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return 0;
+            if (!enabled_ || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
+                return 0;
+            }
             std::vector<RECT> cardRects;
             cardRects.reserve(6);
             for (const auto& c : cards_) {
-                if (c.dragging) return 0;
+                if (c.dragging) {
+                    DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
+                    return 0;
+                }
                 if (!c.enabled || !c.created || !c.surface.Handle()) continue;
                 RECT rc{};
                 if (GetWindowRect(c.surface.Handle(), &rc)) {
@@ -2350,6 +2378,8 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             }
             if (!cardRects.empty()) {
                 DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(cardRects, 220);
+            } else {
+                DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
             }
             return 0;
         }
@@ -2551,7 +2581,16 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
                     return 0;
                 }
                 if (it->id == "media-toggle") {
-                    mediaSnap_.isPlaying = !mediaSnap_.isPlaying;
+                    const bool nextPlaying = !mediaSnap_.isPlaying;
+                    mediaSnap_.isPlaying = nextPlaying;
+                    heldIsPlaying_ = nextPlaying;
+                    playHoldUntil_ = GetTickCount64() + 1800ULL;
+                    if (nextPlaying) {
+                        SetTimer(hwnd, kTimerMediaAnim, 33, nullptr);
+                    } else {
+                        KillTimer(hwnd, kTimerMediaAnim);
+                        mediaVisEnergy_ = 0.0f;
+                    }
                     mediaPressId_ = "media-toggle";
                     mediaFlashUntil_ = GetTickCount64() + 180ULL;
                     SetTimer(hwnd, kTimerMediaFeedback, 120, nullptr);

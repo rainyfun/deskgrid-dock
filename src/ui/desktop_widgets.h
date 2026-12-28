@@ -202,6 +202,8 @@ private:
     // SMTC Media artwork cache & live audio rhythm state
     MediaSnapshot mediaSnap_{};
     ULONGLONG seekHoldUntil_ = 0;
+    ULONGLONG playHoldUntil_ = 0;
+    bool heldIsPlaying_ = false;
     std::string mediaHoverId_;
     std::string mediaPressId_;
     ULONGLONG mediaFlashUntil_ = 0;

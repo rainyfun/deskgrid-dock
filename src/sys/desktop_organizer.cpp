@@ -906,7 +906,10 @@ int DesktopOrganizer::MoveDesktopIconsAwayFromRects(const std::vector<RECT>& for
 int DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(
     const std::vector<RECT>& forbiddenScreenRects,
     int maxWaitMs) {
-    if (forbiddenScreenRects.empty()) return 0;
+    if (forbiddenScreenRects.empty()) {
+        UnfreezeDesktopRedrawImmediate();
+        return 0;
+    }
 
     HWND lv = FindDesktopSysListView();
     if (!lv || !IsWindow(lv)) return 0;
@@ -919,6 +922,7 @@ int DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(
         if (SUCCEEDED(fv.As(&fv2)) && fv2) {
             DWORD folderFlags = 0;
             if (SUCCEEDED(fv2->GetCurrentFolderFlags(&folderFlags)) && (folderFlags & FWF_AUTOARRANGE) != 0) {
+                UnfreezeDesktopRedrawImmediate();
                 return 0;
             }
         }
@@ -943,6 +947,21 @@ int DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(
     }
     redrawGuard.Release();
     return totalMoved;
+}
+
+void DesktopOrganizer::FreezeDesktopRedrawImmediate() {
+    HWND lv = FindDesktopSysListView();
+    if (!lv || !IsWindow(lv)) return;
+    DWORD_PTR dummy = 0;
+    SendMessageTimeoutW(lv, WM_SETREDRAW, FALSE, 0, SMTO_ABORTIFHUNG, 25, &dummy);
+}
+
+void DesktopOrganizer::UnfreezeDesktopRedrawImmediate() {
+    HWND lv = FindDesktopSysListView();
+    if (!lv || !IsWindow(lv)) return;
+    DWORD_PTR dummy = 0;
+    SendMessageTimeoutW(lv, WM_SETREDRAW, TRUE, 0, SMTO_ABORTIFHUNG, 25, &dummy);
+    RedrawWindow(lv, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 std::string DesktopOrganizer::SessionKey(const std::wstring& pathOrName) {

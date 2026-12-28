@@ -63,6 +63,8 @@ public:
     static void RestoreDesktopIconPositions(const std::vector<std::pair<std::wstring, POINT>>& targets, bool alreadyClientCoords = true);
     static int MoveDesktopIconsAwayFromRects(const std::vector<RECT>& forbiddenScreenRects);
     static int MoveDesktopIconsAwayFromRectsWithFreeze(const std::vector<RECT>& forbiddenScreenRects, int maxWaitMs = 220);
+    static void FreezeDesktopRedrawImmediate();
+    static void UnfreezeDesktopRedrawImmediate();
 
     void LoadManifest();
     bool SaveManifest() const;
