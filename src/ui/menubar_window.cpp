@@ -637,6 +637,8 @@ void MenuBarWindow::OnPollTick() {
 
 void MenuBarWindow::BuildBarHitLayout(float winW) {
     barHits_.clear();
+    // Left-anchored system power menu trigger (macOS-style top-left placement).
+    barHits_.push_back({"power", D2D1::RectF(8.0f, 3.0f, 36.0f, kBarHeightDip - 3.0f)});
     float x = winW - 8.0f;
 
     auto pushRight = [&](const char* id, float width) {
@@ -768,6 +770,10 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             }
             rightEdge = winW - 96.0f;
             break;
+        case MenuBarPopup::Power: {
+            const float top = kBarHeightDip + 6.0f;
+            return D2D1::RectF(10.0f, top, 10.0f + 216.0f, top + 200.0f);
+        }
         default:
             return D2D1::RectF(0, 0, 0, 0);
     }
@@ -863,7 +869,8 @@ void MenuBarWindow::OnLeftButtonUp(int px, int py) {
     if (dipY <= kBarHeightDip) {
         for (const auto& h : barHits_) {
             if (!PointInRectF(h.rect, dipX, dipY)) continue;
-            if (h.id == "tray") OpenPopup(MenuBarPopup::Tray);
+            if (h.id == "power") OpenPopup(MenuBarPopup::Power);
+            else if (h.id == "tray") OpenPopup(MenuBarPopup::Tray);
             else if (h.id == "network") OpenPopup(MenuBarPopup::Network);
             else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
             else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
@@ -1206,6 +1213,41 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
     } else if (hit.id == "cc-quit") {
         ClosePopup();
         if (callbacks_.onQuit) callbacks_.onQuit();
+    } else if (hit.id == "power-sleep") {
+        ClosePopup();
+        if (callbacks_.onSystemPowerAction) {
+            callbacks_.onSystemPowerAction(SystemPowerAction::Sleep);
+        } else {
+            ss.ExecutePowerAction(SystemPowerAction::Sleep);
+        }
+    } else if (hit.id == "power-logoff" || hit.id == "power-restart" || hit.id == "power-shutdown") {
+        SystemPowerAction action = SystemPowerAction::LogOff;
+        const wchar_t* title = L"注销账户";
+        const wchar_t* body = L"确定要注销当前 Windows 账户吗？\n\n未保存的工作可能会丢失。";
+        if (hit.id == "power-restart") {
+            action = SystemPowerAction::Restart;
+            title = L"重新启动电脑";
+            body = L"确定要立即重新启动电脑吗？\n\n重启前 DeskGrid 将自动还原桌面收纳并保存状态，以便下次开机恢复。";
+        } else if (hit.id == "power-shutdown") {
+            action = SystemPowerAction::ShutDown;
+            title = L"关机";
+            body = L"确定要立即关闭电脑吗？\n\n关机前 DeskGrid 将自动还原桌面收纳并保存状态，以便下次开机恢复。";
+        }
+        ClosePopup();
+        modalOpen_ = true;
+        const int answer = MessageBoxW(
+            surface_.Handle(),
+            body,
+            title,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+        modalOpen_ = false;
+        if (answer == IDYES) {
+            if (callbacks_.onSystemPowerAction) {
+                callbacks_.onSystemPowerAction(action);
+            } else {
+                ss.ExecutePowerAction(action);
+            }
+        }
     }
 }
 
@@ -2715,6 +2757,77 @@ void MenuBarWindow::DrawMoonGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, f
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + r * 0.42f, cy - r * 0.28f), r * 0.82f, r * 0.82f), brush_.Get());
 }
 
+void MenuBarWindow::DrawPowerGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
+    ID2D1Factory* factory = ctx_.D2DFactory();
+    const float r = size * 0.44f;
+    const float gapDeg = 38.0f;
+    const float startRad = (-90.0f + gapDeg) * 3.14159265f / 180.0f;
+    const float endRad = (-90.0f - gapDeg) * 3.14159265f / 180.0f;
+    const D2D1_POINT_2F pStart = D2D1::Point2F(cx + std::cos(startRad) * r, cy + std::sin(startRad) * r);
+    const D2D1_POINT_2F pEnd = D2D1::Point2F(cx + std::cos(endRad) * r, cy + std::sin(endRad) * r);
+
+    brush_->SetColor(color);
+    ComPtr<ID2D1PathGeometry> geo;
+    if (factory && SUCCEEDED(factory->CreatePathGeometry(&geo)) && geo) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(geo->Open(&sink)) && sink) {
+            sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                pEnd, D2D1::SizeF(r, r), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), brush_.Get(), 1.45f);
+        }
+    }
+    rt->DrawLine(
+        D2D1::Point2F(cx, cy - r - 1.2f),
+        D2D1::Point2F(cx, cy - 0.6f),
+        brush_.Get(), 1.45f);
+}
+
+void MenuBarWindow::DrawRestartGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
+    ID2D1Factory* factory = ctx_.D2DFactory();
+    const float r = size * 0.43f;
+    const float startRad = -45.0f * 3.14159265f / 180.0f;
+    const float endRad = -110.0f * 3.14159265f / 180.0f;
+    const D2D1_POINT_2F pStart = D2D1::Point2F(cx + std::cos(startRad) * r, cy + std::sin(startRad) * r);
+    const D2D1_POINT_2F pEnd = D2D1::Point2F(cx + std::cos(endRad) * r, cy + std::sin(endRad) * r);
+
+    brush_->SetColor(color);
+    ComPtr<ID2D1PathGeometry> geo;
+    if (factory && SUCCEEDED(factory->CreatePathGeometry(&geo)) && geo) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(geo->Open(&sink)) && sink) {
+            sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                pEnd, D2D1::SizeF(r, r), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), brush_.Get(), 1.4f);
+        }
+    }
+    // Arrowhead at pEnd pointing clockwise along tangent
+    rt->DrawLine(pEnd, D2D1::Point2F(pEnd.x - 3.6f, pEnd.y - 0.8f), brush_.Get(), 1.4f);
+    rt->DrawLine(pEnd, D2D1::Point2F(pEnd.x - 0.6f, pEnd.y + 3.4f), brush_.Get(), 1.4f);
+}
+
+void MenuBarWindow::DrawLogOffGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
+    const float hs = size * 0.44f;
+    brush_->SetColor(color);
+    // Open door frame on the left
+    rt->DrawLine(D2D1::Point2F(cx - hs, cy - hs), D2D1::Point2F(cx - 0.6f, cy - hs), brush_.Get(), 1.35f);
+    rt->DrawLine(D2D1::Point2F(cx - hs, cy - hs), D2D1::Point2F(cx - hs, cy + hs), brush_.Get(), 1.35f);
+    rt->DrawLine(D2D1::Point2F(cx - hs, cy + hs), D2D1::Point2F(cx - 0.6f, cy + hs), brush_.Get(), 1.35f);
+    // Rightward arrow exiting the frame
+    const float ax0 = cx - 2.0f;
+    const float ax1 = cx + hs + 0.6f;
+    rt->DrawLine(D2D1::Point2F(ax0, cy), D2D1::Point2F(ax1, cy), brush_.Get(), 1.35f);
+    rt->DrawLine(D2D1::Point2F(ax1, cy), D2D1::Point2F(ax1 - 3.0f, cy - 2.8f), brush_.Get(), 1.35f);
+    rt->DrawLine(D2D1::Point2F(ax1, cy), D2D1::Point2F(ax1 - 3.0f, cy + 2.8f), brush_.Get(), 1.35f);
+}
+
 void MenuBarWindow::DrawSunGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color) {
     brush_->SetColor(color);
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.52f, r * 0.52f), brush_.Get());
@@ -2864,6 +2977,70 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
         brush_->SetColor(col);
         rt->DrawTextW(t.c_str(), static_cast<UINT32>(t.size()), f, r, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
+
+    if (popup_ == MenuBarPopup::Power) {
+        const float padX = 8.0f;
+        float y = pr.top + 8.0f;
+        drawText(L"电源", fontSub_.Get(), D2D1::RectF(pr.left + 16.0f, y, pr.right - 16.0f, y + 22.0f), muted);
+        y += 24.0f;
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + 12.0f, y + 2.0f), D2D1::Point2F(pr.right - 12.0f, y + 2.0f), brush_.Get(), 1.0f);
+        y += 6.0f;
+
+        auto drawSleepMoonOutline = [&](float mcx, float mcy, float mr, D2D1_COLOR_F col) {
+            ID2D1Factory* factory = ctx_.D2DFactory();
+            ComPtr<ID2D1PathGeometry> geo;
+            if (!factory || FAILED(factory->CreatePathGeometry(&geo)) || !geo) return;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (FAILED(geo->Open(&sink)) || !sink) return;
+            const D2D1_POINT_2F p1 = D2D1::Point2F(mcx + mr * 0.22f, mcy - mr * 0.92f);
+            const D2D1_POINT_2F p2 = D2D1::Point2F(mcx + mr * 0.92f, mcy + mr * 0.28f);
+            sink->BeginFigure(p1, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(p2, D2D1::SizeF(mr, mr), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(mr * 0.86f, mr * 0.86f), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            brush_->SetColor(col);
+            rt->DrawGeometry(geo.Get(), brush_.Get(), 1.4f);
+        };
+
+        auto drawPowerRow = [&](const char* id, const wchar_t* label, const wchar_t* hint, bool danger, int iconKind) {
+            const D2D1_RECT_F row = D2D1::RectF(pr.left + padX, y, pr.right - padX, y + 36.0f);
+            popupHits_.push_back({id, row, -1, -1});
+            const bool hov = (hoveredPopupId_ == id);
+            if (hov) {
+                brush_->SetColor(danger ? Rgba(239, 68, 68, isDark_ ? 0.22f : 0.12f) : hoverBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(row, 9.0f, 9.0f), brush_.Get());
+            }
+            const D2D1_COLOR_F rowCol = danger ? Rgba(239, 68, 68, 0.95f) : fg;
+            const float icx = row.left + 20.0f;
+            const float icy = (row.top + row.bottom) * 0.5f;
+            if (iconKind == 0) drawSleepMoonOutline(icx, icy, 6.2f, rowCol);
+            else if (iconKind == 1) DrawLogOffGlyph(rt, icx, icy, 13.5f, rowCol);
+            else if (iconKind == 2) DrawRestartGlyph(rt, icx, icy, 13.5f, rowCol);
+            else DrawPowerGlyph(rt, icx, icy, 13.5f, rowCol);
+
+            drawText(label, fontBody_.Get(), D2D1::RectF(row.left + 38.0f, row.top, row.right - 44.0f, row.bottom), rowCol);
+            if (hint && hint[0] != L'\0' && fontSub_) {
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                drawText(hint, fontSub_.Get(), D2D1::RectF(row.right - 48.0f, row.top, row.right - 12.0f, row.bottom), muted);
+                fontSub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            y += 36.0f;
+        };
+
+        drawPowerRow("power-sleep", L"睡眠", L"立即", false, 0);
+        drawPowerRow("power-logoff", L"注销…", L"", false, 1);
+
+        y += 3.0f;
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + 12.0f, y), D2D1::Point2F(pr.right - 12.0f, y), brush_.Get(), 1.0f);
+        y += 5.0f;
+
+        drawPowerRow("power-restart", L"重新启动…", L"", false, 2);
+        drawPowerRow("power-shutdown", L"关机…", L"", true, 3);
+        return;
+    }
 
     if (popup_ == MenuBarPopup::ControlCenter) {
         const float pad = 12.0f;
@@ -3780,12 +3957,12 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
     const D2D1_COLOR_F hoverBg = isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(15, 23, 42, 0.08f);
     const D2D1_COLOR_F activeBg = isDark_ ? Rgba(255, 255, 255, 0.20f) : Rgba(15, 23, 42, 0.13f);
 
-    // Left: Active app name ONLY.
+    // Left: Active app name (offset to leave breathing room for top-left power icon).
     if (fontBarBold_ && !activeAppName_.empty()) {
         brush_->SetColor(fg);
         rt->DrawTextW(activeAppName_.c_str(), static_cast<UINT32>(activeAppName_.size()),
                       fontBarBold_.Get(),
-                      D2D1::RectF(14.0f, 0.0f, 320.0f, kBarHeightDip),
+                      D2D1::RectF(44.0f, 0.0f, 340.0f, kBarHeightDip),
                       brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
@@ -3793,6 +3970,7 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
     BuildBarHitLayout(winW);
     for (const auto& h : barHits_) {
         const bool isActive =
+            (h.id == "power" && popup_ == MenuBarPopup::Power) ||
             (h.id == "tray" && popup_ == MenuBarPopup::Tray) ||
             (h.id == "network" && popup_ == MenuBarPopup::Network) ||
             (h.id == "battery" && popup_ == MenuBarPopup::Battery) ||
@@ -3808,7 +3986,9 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
         const float cx = (h.rect.left + h.rect.right) * 0.5f;
         const float cy = (h.rect.top + h.rect.bottom) * 0.5f;
 
-        if (h.id == "tray") {
+        if (h.id == "power") {
+            DrawPowerGlyph(rt, cx, cy, 13.5f, fg);
+        } else if (h.id == "tray") {
             DrawTrayChevron(rt, cx, cy, fg);
         } else if (h.id == "ime") {
             const D2D1_RECT_F box = D2D1::RectF(cx - 8.5f, cy - 8.0f, cx + 8.5f, cy + 8.0f);

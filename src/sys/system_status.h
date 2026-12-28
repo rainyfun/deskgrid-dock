@@ -57,6 +57,13 @@ struct NetworkState {
     GUID wifiInterfaceGuid{};
 };
 
+enum class SystemPowerAction {
+    Sleep,
+    LogOff,
+    Restart,
+    ShutDown,
+};
+
 struct ImeState {
     bool isChinese = false;
     std::wstring label = L"英";
@@ -118,6 +125,7 @@ public:
     bool ToggleShowDesktop(DWORD selfPid);
     bool IsDesktopShown() const { return desktopShown_; }
     void OpenMsSettings(const wchar_t* uri);
+    bool ExecutePowerAction(SystemPowerAction action);
 
 private:
     SystemStatus() = default;

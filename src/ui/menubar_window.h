@@ -24,6 +24,7 @@ enum class MenuBarPopup {
     ControlCenter,
     Clock,
     Weather,
+    Power,
 };
 
 struct MenuBarOptions {
@@ -43,6 +44,7 @@ struct MenuBarCallbacks {
     std::function<void()> onOpenSettings;
     std::function<void()> onWeatherUpdated;
     std::function<void(POINT anchorPt)> onSelfTrayContextMenu;
+    std::function<void(SystemPowerAction action)> onSystemPowerAction;
     std::function<void()> onQuit;
     std::function<double()> getDisplayHz;
     std::function<double()> getTargetHz;
@@ -153,6 +155,9 @@ private:
     void DrawControlCenterGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color);
     void DrawDesktopGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool restored);
     void DrawMoonGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
+    void DrawPowerGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
+    void DrawRestartGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
+    void DrawLogOffGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
     void DrawSunGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
     void DrawWeatherGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int wmoCode, bool isDay);
     void DrawTrayChevron(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color);

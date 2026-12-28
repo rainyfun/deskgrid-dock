@@ -1576,4 +1576,44 @@ void SystemStatus::OpenMsSettings(const wchar_t* uri) {
     ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+namespace {
+
+bool EnableShutdownPrivilege() {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken) || !hToken) {
+        return false;
+    }
+    TOKEN_PRIVILEGES tp{};
+    LUID luid{};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(ERROR_SUCCESS);
+        ok = AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr) != FALSE &&
+             GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(hToken);
+    return ok;
+}
+
+} // namespace
+
+bool SystemStatus::ExecutePowerAction(SystemPowerAction action) {
+    switch (action) {
+        case SystemPowerAction::Sleep:
+            return SetSuspendState(FALSE, FALSE, FALSE) != FALSE;
+        case SystemPowerAction::LogOff:
+            return ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+        case SystemPowerAction::Restart:
+            EnableShutdownPrivilege();
+            return ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+        case SystemPowerAction::ShutDown:
+            EnableShutdownPrivilege();
+            return ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) != FALSE;
+    }
+    return false;
+}
+
 } // namespace dg

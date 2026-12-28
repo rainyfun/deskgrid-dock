@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -197,6 +198,7 @@ int RunRenderMenuBarPreview(
     else if (popupName == L"network") popup = dg::MenuBarPopup::Network;
     else if (popupName == L"clock") popup = dg::MenuBarPopup::Clock;
     else if (popupName == L"weather") popup = dg::MenuBarPopup::Weather;
+    else if (popupName == L"power") popup = dg::MenuBarPopup::Power;
     else if (popupName == L"none") popup = dg::MenuBarPopup::None;
 
     dg::MenuBarCallbacks cbs;
@@ -1153,6 +1155,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dock.SetReloadCallback(reloadAll);
     dock.SetOpenSettingsCallback(openSettings);
     bool cleanUninstallOnExit = false;
+    std::optional<dg::SystemPowerAction> pendingPowerAction;
     dock.SetRestoreTaskbarCallback([&]() {
         dg::TaskbarShield::Instance().ForceRestoreIfCloaked();
         cfg.settings.hideTaskbar = false;
@@ -1201,6 +1204,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     };
     menuCbs.onSelfTrayContextMenu = [&](POINT anchorPt) {
         dock.ShowTrayContextMenu(&anchorPt);
+    };
+    menuCbs.onSystemPowerAction = [&](dg::SystemPowerAction action) {
+        if (action == dg::SystemPowerAction::Sleep) {
+            dg::SystemStatus::Instance().ExecutePowerAction(action);
+            return;
+        }
+        pendingPowerAction = action;
+        PostQuitMessage(0);
     };
     menuCbs.onQuit = []() {
         PostQuitMessage(0);
@@ -1402,6 +1413,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dock.Destroy();
     if (cleanUninstallOnExit) {
         PerformCleanUninstallArtifacts(cfg.settings.organizeStorageDir, /*scheduleSelfDelete=*/true);
+    }
+
+    if (pendingPowerAction.has_value()) {
+        dg::SystemStatus::Instance().ExecutePowerAction(*pendingPowerAction);
     }
 
     if (comOwned) OleUninitialize();
