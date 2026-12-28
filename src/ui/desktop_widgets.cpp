@@ -1874,9 +1874,274 @@ void DesktopWidgetsManager::ResolveOverlap(WidgetCard& moved) {
     }
 }
 
+void DesktopWidgetsManager::BeginOrganizerRestore() {
+    restoreSuppressDepth_.fetch_add(1);
+    suppressWatcherUntil_.store(GetTickCount64() + 5000ULL);
+    DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
+}
+
+void DesktopWidgetsManager::EndOrganizerRestore(bool restoredAny) {
+    int prev = restoreSuppressDepth_.load();
+    while (prev > 0 && !restoreSuppressDepth_.compare_exchange_weak(prev, prev - 1)) {
+    }
+    suppressWatcherUntil_.store(GetTickCount64() + 1800ULL);
+    if (restoredAny && initialized_ && enabled_) {
+        RelocateCardsAfterDesktopRestore();
+    }
+}
+
+DesktopWidgetsManager::RestoreRelocateResult DesktopWidgetsManager::PlanRelocationAfterRestore(
+    const std::vector<RestoreRelocateCardInput>& cards,
+    const std::vector<RECT>& desktopIconRects,
+    const RECT& workArea,
+    float scale) {
+    RestoreRelocateResult result;
+    result.newPositions.resize(cards.size());
+    result.moved.assign(cards.size(), false);
+    for (size_t i = 0; i < cards.size(); ++i) {
+        result.newPositions[i] = POINT{cards[i].x, cards[i].y};
+    }
+    if (cards.empty() || desktopIconRects.empty()) {
+        return result;
+    }
+
+    const float safeScale = (scale > 0.1f) ? scale : 1.0f;
+    const BentoGrid grid(workArea, safeScale, kUnitDip, kGapDip);
+    const int gap = static_cast<int>(std::lround(kGapDip * safeScale));
+    const int pad = static_cast<int>(std::lround(8.0f * safeScale));
+    const int minTop = workArea.top + static_cast<int>(std::lround(32.0f * safeScale));
+    const int maxBot = workArea.bottom - static_cast<int>(std::lround(88.0f * safeScale));
+    const int minX = static_cast<int>(workArea.left) + static_cast<int>(std::lround(8.0f * safeScale));
+    const int iconCellW = static_cast<int>(std::lround(90.0f * safeScale));
+    const int iconCellH = static_cast<int>(std::lround(104.0f * safeScale));
+    const int iconOriginX = static_cast<int>(workArea.left) + static_cast<int>(std::lround(14.0f * safeScale));
+    const int iconOriginY = static_cast<int>(workArea.top) + static_cast<int>(std::lround(14.0f * safeScale));
+
+    auto sizePxOf = [&](WidgetSize szKind) -> SIZE {
+        const D2D1_SIZE_F sz = SizeDipFor(szKind);
+        return SIZE{
+            static_cast<LONG>(std::lround(sz.width * safeScale)),
+            static_cast<LONG>(std::lround(sz.height * safeScale))};
+    };
+    auto rectAt = [](int x, int y, SIZE sz) -> RECT {
+        return RECT{x, y, x + sz.cx, y + sz.cy};
+    };
+    auto expandedForIcons = [&](const RECT& rc) -> RECT {
+        LONG fl = rc.left - pad;
+        LONG ft = rc.top - pad;
+        if (fl - iconOriginX < iconCellW) {
+            fl = (std::min)(static_cast<LONG>(workArea.left), static_cast<LONG>(iconOriginX - pad));
+        }
+        if (ft - iconOriginY < iconCellH) {
+            ft = (std::min)(static_cast<LONG>(workArea.top), static_cast<LONG>(iconOriginY - pad));
+        }
+        return RECT{fl, ft, rc.right + pad, rc.bottom + pad};
+    };
+    auto expandedForCards = [&](const RECT& rc) -> RECT {
+        return RECT{rc.left, rc.top, rc.right + gap, rc.bottom + gap};
+    };
+    auto overlapsAny = [](const RECT& rc, const std::vector<RECT>& list) {
+        for (const auto& r : list) {
+            if (RectsOverlap(rc, r)) return true;
+        }
+        return false;
+    };
+
+    std::vector<RECT> placedCards;
+    std::vector<size_t> conflicting;
+
+    for (size_t i = 0; i < cards.size(); ++i) {
+        // Hidden cards stay untouched and never reserve space.
+        if (!cards[i].enabled) continue;
+        const SIZE sz = sizePxOf(cards[i].size);
+        const RECT rc = rectAt(cards[i].x, cards[i].y, sz);
+        if (overlapsAny(expandedForIcons(rc), desktopIconRects)) {
+            conflicting.push_back(i);
+        } else {
+            placedCards.push_back(expandedForCards(rc));
+        }
+    }
+
+    if (conflicting.empty()) {
+        return result;
+    }
+
+    std::sort(conflicting.begin(), conflicting.end(), [&](size_t a, size_t b) {
+        if (cards[a].y != cards[b].y) return cards[a].y < cards[b].y;
+        if (cards[a].x != cards[b].x) return cards[a].x < cards[b].x;
+        return a < b;
+    });
+
+    auto overlapsPlaced = [&](const RECT& cand) {
+        const RECT candExp = expandedForCards(cand);
+        for (const auto& p : placedCards) {
+            if (RectsOverlap(candExp, p)) return true;
+        }
+        return false;
+    };
+
+    for (size_t idx : conflicting) {
+        const SIZE sz = sizePxOf(cards[idx].size);
+        const int maxX = (std::max)(minX, static_cast<int>(workArea.right - sz.cx - std::lround(8.0f * safeScale)));
+        const int maxY = (std::max)(minTop, maxBot - static_cast<int>(sz.cy));
+        const int spanC = BentoGrid::SpanCols(cards[idx].size);
+        const int spanR = BentoGrid::SpanRows(cards[idx].size);
+        const int maxCol = (std::max)(0, grid.cols - spanC);
+        const int maxRow = (std::max)(0, grid.rows - spanR);
+
+        bool foundClear = false;
+        POINT chosen = result.newPositions[idx];
+
+        // Priority 1a: Rightmost 2-column zone on the Bento grid (top-to-bottom, right-to-left).
+        const int rightZoneStart = (std::max)(0, grid.cols - 2);
+        for (int row = 0; row <= maxRow && !foundClear; ++row) {
+            for (int col = maxCol; col >= rightZoneStart; --col) {
+                const POINT p = grid.CellToPos(col, row);
+                const RECT cand = rectAt(
+                    std::clamp(static_cast<int>(p.x), minX, maxX),
+                    std::clamp(static_cast<int>(p.y), minTop, maxY),
+                    sz);
+                if (overlapsPlaced(cand)) continue;
+                if (CountOverlaps(expandedForIcons(cand), desktopIconRects) == 0) {
+                    chosen = POINT{cand.left, cand.top};
+                    foundClear = true;
+                    break;
+                }
+            }
+        }
+
+        // Priority 1b: Remaining grid columns scanning right-to-left.
+        for (int col = maxCol; col >= 0 && !foundClear; --col) {
+            for (int row = 0; row <= maxRow; ++row) {
+                const POINT p = grid.CellToPos(col, row);
+                const RECT cand = rectAt(
+                    std::clamp(static_cast<int>(p.x), minX, maxX),
+                    std::clamp(static_cast<int>(p.y), minTop, maxY),
+                    sz);
+                if (overlapsPlaced(cand)) continue;
+                if (CountOverlaps(expandedForIcons(cand), desktopIconRects) == 0) {
+                    chosen = POINT{cand.left, cand.top};
+                    foundClear = true;
+                    break;
+                }
+            }
+        }
+
+        // Priority 1c: Fine-grained scan from right-to-left, top-to-bottom for any clear spot.
+        if (!foundClear) {
+            const int step = (std::max)(16, static_cast<int>(std::lround(24.0f * safeScale)));
+            for (int x = maxX; x >= minX && !foundClear; x -= step) {
+                for (int y = minTop; y <= maxY; y += step) {
+                    const RECT cand = rectAt(x, y, sz);
+                    if (overlapsPlaced(cand)) continue;
+                    if (CountOverlaps(expandedForIcons(cand), desktopIconRects) == 0) {
+                        chosen = POINT{x, y};
+                        foundClear = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Priority 2: Right side also has icons -> pick rightmost Bento slot with fewest overlapping icons,
+        // then ask the caller to move those obstructing icons aside.
+        if (!foundClear) {
+            bool haveFallback = false;
+            int bestHits = INT_MAX;
+            int bestX = -1;
+            int bestY = INT_MAX;
+            for (int col = maxCol; col >= 0; --col) {
+                for (int row = 0; row <= maxRow; ++row) {
+                    const POINT p = grid.CellToPos(col, row);
+                    const RECT cand = rectAt(
+                        std::clamp(static_cast<int>(p.x), minX, maxX),
+                        std::clamp(static_cast<int>(p.y), minTop, maxY),
+                        sz);
+                    if (overlapsPlaced(cand)) continue;
+                    const int hits = CountOverlaps(expandedForIcons(cand), desktopIconRects);
+                    if (!haveFallback ||
+                        hits < bestHits ||
+                        (hits == bestHits && cand.left > bestX) ||
+                        (hits == bestHits && cand.left == bestX && cand.top < bestY)) {
+                        haveFallback = true;
+                        bestHits = hits;
+                        bestX = cand.left;
+                        bestY = cand.top;
+                    }
+                }
+            }
+            if (haveFallback) {
+                chosen = POINT{bestX, bestY};
+                if (bestHits > 0) {
+                    result.needMoveObstructingIcons = true;
+                }
+            } else {
+                result.needMoveObstructingIcons = true;
+            }
+        }
+
+        result.newPositions[idx] = chosen;
+        result.moved[idx] = (chosen.x != cards[idx].x || chosen.y != cards[idx].y);
+        placedCards.push_back(expandedForCards(rectAt(chosen.x, chosen.y, sz)));
+    }
+
+    return result;
+}
+
+void DesktopWidgetsManager::RelocateCardsAfterDesktopRestore() {
+    if (!initialized_ || !enabled_) return;
+    const RECT wa = GetPrimaryWorkArea();
+    const float dpi = static_cast<float>(LayeredSurface::QueryPrimaryMonitorDpi());
+    const float scale = (dpi > 0.0f ? dpi : 96.0f) / 96.0f;
+    const auto iconRects = CollectDesktopIconScreenRects(scale);
+    if (iconRects.empty()) return;
+
+    std::vector<RestoreRelocateCardInput> inputs;
+    inputs.reserve(6);
+    for (const auto& c : cards_) {
+        const bool isShown = c.enabled && c.created && c.surface.Handle() != nullptr;
+        inputs.push_back({isShown, c.size, c.x, c.y});
+    }
+
+    const RestoreRelocateResult plan = PlanRelocationAfterRestore(inputs, iconRects, wa, scale);
+
+    bool anyMoved = false;
+    for (size_t i = 0; i < 6; ++i) {
+        if (!plan.moved[i]) continue;
+        WidgetCard& c = cards_[i];
+        if (!c.enabled || !c.created || !c.surface.Handle()) continue;
+        c.x = static_cast<int>(plan.newPositions[i].x);
+        c.y = static_cast<int>(plan.newPositions[i].y);
+        c.surface.SyncPosition(c.x, c.y);
+        // Never pass SWP_SHOWWINDOW — keep hidden cards hidden.
+        SetWindowPos(c.surface.Handle(), HWND_BOTTOM, c.x, c.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        anyMoved = true;
+    }
+
+    if (anyMoved) {
+        SaveState();
+    }
+
+    if (plan.needMoveObstructingIcons) {
+        std::vector<RECT> visibleCardRects;
+        visibleCardRects.reserve(6);
+        for (const auto& c : cards_) {
+            if (!c.enabled || !c.created || !c.surface.Handle()) continue;
+            RECT rc{};
+            if (GetWindowRect(c.surface.Handle(), &rc)) {
+                visibleCardRects.push_back(rc);
+            }
+        }
+        if (!visibleCardRects.empty()) {
+            DesktopOrganizer::MoveDesktopIconsAwayFromRectsWithFreeze(visibleCardRects, 180);
+        }
+    }
+}
+
 void DesktopWidgetsManager::EnforceDesktopIconExclusion(bool forceAll) {
     // Widget cards stay anchored where the user placed them; any overlapping desktop icon yields instead.
     if (!enabled_) return;
+    if (restoreSuppressDepth_.load() > 0 || GetTickCount64() < suppressWatcherUntil_.load()) return;
     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
     (void)forceAll;
 
@@ -2039,7 +2304,9 @@ void DesktopWidgetsManager::DesktopWatchLoop() {
                     ptr += fni->NextEntryOffset;
                 }
             }
-            if (shouldNotify && !desktopWatchPosted_.exchange(true)) {
+            const bool restoreSuppressed =
+                restoreSuppressDepth_.load() > 0 || GetTickCount64() < suppressWatcherUntil_.load();
+            if (shouldNotify && !restoreSuppressed && !desktopWatchPosted_.exchange(true)) {
                 HWND host = tickHostHwnd_;
                 if (host && IsWindow(host)) {
                     const bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -2126,8 +2393,9 @@ void DesktopWidgetsManager::DestroyCardWindow(WidgetCard& card) {
 }
 
 void DesktopWidgetsManager::HideTodoTooltip() {
-    if (todoTipVisible_ && todoTipSurface_.Handle()) {
+    if (todoTipSurface_.Handle()) {
         ShowWindow(todoTipSurface_.Handle(), SW_HIDE);
+        todoTipSurface_.Destroy();
     }
     todoTipVisible_ = false;
 }
@@ -2359,7 +2627,10 @@ LRESULT DesktopWidgetsManager::HandleCardMessage(WidgetCard& card, HWND hwnd, UI
             return 0;
         case kWmDesktopFileAdded: {
             desktopWatchPosted_.store(false);
-            if (!enabled_ || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+            if (!enabled_ ||
+                restoreSuppressDepth_.load() > 0 ||
+                GetTickCount64() < suppressWatcherUntil_.load() ||
+                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
                 DesktopOrganizer::UnfreezeDesktopRedrawImmediate();
                 return 0;
             }

@@ -31,6 +31,7 @@ public:
         void* userData = nullptr);
 
     void Destroy();
+    void ReleaseTransientBuffers();
 
     HRESULT Resize(int width, int height);
     void SetPosition(int x, int y);
@@ -59,6 +60,7 @@ public:
     static UINT QueryWindowDpi(HWND hwnd);
 
 private:
+    HRESULT EnsureRenderTargetAndBacking();
     HRESULT CreateBackingBuffer(int width, int height);
     void ReleaseBackingBuffer();
     static LRESULT CALLBACK DefaultWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

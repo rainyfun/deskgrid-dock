@@ -189,15 +189,50 @@ void LayeredSurface::ReleaseBackingBuffer() {
     bits_ = nullptr;
 }
 
+HRESULT LayeredSurface::EnsureRenderTargetAndBacking() {
+    if (!ctx_ || !ctx_->IsInitialized() || !hwnd_) {
+        return E_UNEXPECTED;
+    }
+    if (!renderTarget_) {
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            dpi_,
+            dpi_,
+            D2D1_RENDER_TARGET_USAGE_NONE,
+            D2D1_FEATURE_LEVEL_DEFAULT);
+        HRESULT hr = ctx_->D2DFactory()->CreateDCRenderTarget(&props, &renderTarget_);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        renderTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        renderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    if (!dib_ || !memDC_) {
+        return CreateBackingBuffer(width_, height_);
+    }
+    return S_OK;
+}
+
+void LayeredSurface::ReleaseTransientBuffers() {
+    if (drawing_) return;
+    ReleaseBackingBuffer();
+    renderTarget_.Reset();
+}
+
 HRESULT LayeredSurface::Resize(int width, int height) {
     const int newW = (std::max)(width, 1);
     const int newH = (std::max)(height, 1);
-    if (newW == width_ && newH == height_ && dib_) {
+    const bool sizeChanged = (newW != width_ || newH != height_);
+    if (!sizeChanged && dib_ && renderTarget_) {
         return S_OK;
     }
     width_ = newW;
     height_ = newH;
-    return CreateBackingBuffer(width_, height_);
+    if (sizeChanged) {
+        ReleaseBackingBuffer();
+    }
+    return EnsureRenderTargetAndBacking();
 }
 
 void LayeredSurface::SetPosition(int x, int y) {
@@ -232,7 +267,10 @@ void LayeredSurface::SetDpi(float dpi) {
 }
 
 ID2D1DCRenderTarget* LayeredSurface::BeginDraw() {
-    if (!renderTarget_ || !memDC_ || drawing_) return nullptr;
+    if (drawing_) return nullptr;
+    if (!renderTarget_ || !memDC_ || !dib_) {
+        if (FAILED(EnsureRenderTargetAndBacking())) return nullptr;
+    }
     renderTarget_->SetDpi(dpi_, dpi_);
     renderTarget_->BeginDraw();
     drawing_ = true;

@@ -1005,6 +1005,28 @@ void DesktopOrganizer::SetRestoreOrganizedOnStartup(bool enable) {
     SaveManifest();
 }
 
+void DesktopOrganizer::SetRestoreLifecycleCallbacks(
+    std::function<void()> onBefore,
+    std::function<void(int restoredCount)> onAfter) {
+    onBeforeRestore_ = std::move(onBefore);
+    onAfterRestore_ = std::move(onAfter);
+}
+
+namespace {
+struct RestoreLifecycleScope {
+    const std::function<void(int)>& onAfter;
+    int count = 0;
+
+    RestoreLifecycleScope(const std::function<void()>& onBefore, const std::function<void(int)>& onAfterFn)
+        : onAfter(onAfterFn) {
+        if (onBefore) onBefore();
+    }
+    ~RestoreLifecycleScope() {
+        if (onAfter) onAfter(count);
+    }
+};
+} // namespace
+
 void DesktopOrganizer::LoadManifest() {
     restoreOrganizedOnStartup_ = false;
     lastSession_.clear();
@@ -1481,6 +1503,7 @@ bool DesktopOrganizer::RestoreEntryById(
     if (it == entries_.end()) return false;
 
     const OrganizedEntry copy = *it;
+    RestoreLifecycleScope restoreScope(onBeforeRestore_, onAfterRestore_);
     RecordSession(copy);
     std::filesystem::path dstParent = std::filesystem::path(copy.originalPath).parent_path();
     if (dstParent.empty()) dstParent = UserDesktopDir();
@@ -1500,6 +1523,7 @@ bool DesktopOrganizer::RestoreEntryById(
         if (DropFileOntoDesktopAt(copy.archivedPath, dropDst, *targetScreenPt, landedPath)) {
             entries_.erase(it);
             SaveManifest();
+            restoreScope.count = 1;
             if (outRestoredPath) *outRestoredPath = landedPath;
             return true;
         }
@@ -1526,6 +1550,7 @@ bool DesktopOrganizer::RestoreEntryById(
         PlaceDesktopIconAtClientPoint(dstPath, POINT{copy.desktopX, copy.desktopY});
     }
     redrawGuard.Release();
+    restoreScope.count = 1;
 
     if (outRestoredPath) *outRestoredPath = dstPath;
     return true;
@@ -1749,6 +1774,7 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
 
 int DesktopOrganizer::RestoreAllToDesktop() {
     if (entries_.empty()) return 0;
+    RestoreLifecycleScope restoreScope(onBeforeRestore_, onAfterRestore_);
     HWND lv = FindDesktopSysListView();
     const auto userDesk = UserDesktopDir();
 
@@ -1852,6 +1878,7 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         entries_.clear();
         SaveManifest();
     }
+    restoreScope.count = restored;
     return restored;
 }
 

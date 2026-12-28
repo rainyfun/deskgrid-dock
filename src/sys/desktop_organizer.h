@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -129,6 +130,9 @@ public:
     const std::vector<SessionRecord>& LastSession() const { return lastSession_; }
     bool ShouldRestoreOrganizedOnStartup() const { return restoreOrganizedOnStartup_; }
     void SetRestoreOrganizedOnStartup(bool enable);
+    void SetRestoreLifecycleCallbacks(
+        std::function<void()> onBefore,
+        std::function<void(int restoredCount)> onAfter);
     void SetPinnedStateForPath(const std::wstring& path, bool pinned);
     void SyncPinnedStates(const std::vector<std::wstring>& dockPaths);
 
@@ -149,6 +153,8 @@ private:
     bool restoreOrganizedOnStartup_ = false;
     std::vector<SessionRecord> lastSession_;
     std::vector<std::string> snapshotPinnedIds_;
+    std::function<void()> onBeforeRestore_;
+    std::function<void(int restoredCount)> onAfterRestore_;
 };
 
 } // namespace dg

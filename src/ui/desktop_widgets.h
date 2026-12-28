@@ -68,6 +68,26 @@ public:
     bool IsCardEnabled(WidgetKind kind) const;
     void SetCardEnabled(WidgetKind kind, bool enabled);
 
+    struct RestoreRelocateCardInput {
+        bool enabled = true;
+        WidgetSize size = WidgetSize::S;
+        int x = 0;
+        int y = 0;
+    };
+    struct RestoreRelocateResult {
+        std::vector<POINT> newPositions;
+        std::vector<bool> moved;
+        bool needMoveObstructingIcons = false;
+    };
+
+    void BeginOrganizerRestore();
+    void EndOrganizerRestore(bool restoredAny);
+    static RestoreRelocateResult PlanRelocationAfterRestore(
+        const std::vector<RestoreRelocateCardInput>& cards,
+        const std::vector<RECT>& desktopIconRects,
+        const RECT& workArea,
+        float scale);
+
     static std::wstring StateFilePath();
     static D2D1_SIZE_F SizeDipFor(WidgetSize sz);
 
@@ -126,6 +146,7 @@ private:
     void ClampCardToWorkArea(WidgetCard& card);
     void ResolveOverlap(WidgetCard& moved);
     void EnforceDesktopIconExclusion(bool forceAll = false);
+    void RelocateCardsAfterDesktopRestore();
     void SampleMonitorMetrics();
     void RefreshWeatherState(bool triggerFetch);
     void ShowCardContextMenu(WidgetCard& card, POINT screenPt);
@@ -228,6 +249,8 @@ private:
     std::thread desktopWatchThread_;
     std::atomic<bool> desktopWatchRunning_{false};
     std::atomic<bool> desktopWatchPosted_{false};
+    std::atomic<int> restoreSuppressDepth_{0};
+    std::atomic<ULONGLONG> suppressWatcherUntil_{0};
 
     WeatherSnapshot weather_{};
     MonitorSnapshot mon_{};

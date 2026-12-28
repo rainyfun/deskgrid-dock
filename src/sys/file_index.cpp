@@ -4,8 +4,11 @@
 #include <ShlObj.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
+#include <limits>
 #include <queue>
+#include <string_view>
 #include <unordered_set>
 
 #include "sys/desktop_organizer.h"
@@ -28,6 +31,114 @@ std::wstring Utf8ToWideLocal(const std::string& utf8) {
     std::wstring out(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), n);
     return out;
+}
+
+std::wstring Utf8ViewToWide(std::string_view sv) {
+    if (sv.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), out.data(), n);
+    return out;
+}
+
+std::string WideToUtf8Local(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string ToLowerAsciiOrUtf8(std::string_view utf8, std::wstring& scratchW) {
+    bool allAscii = true;
+    for (unsigned char c : utf8) {
+        if (c >= 0x80) {
+            allAscii = false;
+            break;
+        }
+    }
+    if (allAscii) {
+        std::string out(utf8.size(), '\0');
+        for (size_t i = 0; i < utf8.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(utf8[i]);
+            out[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+        }
+        return out;
+    }
+    scratchW.clear();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return std::string(utf8);
+    scratchW.resize(static_cast<size_t>(n));
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), scratchW.data(), n);
+    for (auto& ch : scratchW) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return WideToUtf8Local(scratchW);
+}
+
+inline unsigned char AsciiLowerByte(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+inline bool ContainsAsciiCI(std::string_view hay, std::string_view needleLower) {
+    if (needleLower.empty()) return true;
+    if (needleLower.size() > hay.size()) return false;
+    const size_t limit = hay.size() - needleLower.size();
+    const unsigned char first = static_cast<unsigned char>(needleLower[0]);
+    for (size_t i = 0; i <= limit; ++i) {
+        if (AsciiLowerByte(static_cast<unsigned char>(hay[i])) != first) continue;
+        bool ok = true;
+        for (size_t j = 1; j < needleLower.size(); ++j) {
+            if (AsciiLowerByte(static_cast<unsigned char>(hay[i + j])) !=
+                static_cast<unsigned char>(needleLower[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+inline bool EqualsAsciiCI(std::string_view a, std::string_view bLower) {
+    if (a.size() != bLower.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (AsciiLowerByte(static_cast<unsigned char>(a[i])) != static_cast<unsigned char>(bLower[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool StartsWithAsciiCI(std::string_view a, std::string_view prefixLower) {
+    if (prefixLower.size() > a.size()) return false;
+    for (size_t i = 0; i < prefixLower.size(); ++i) {
+        if (AsciiLowerByte(static_cast<unsigned char>(a[i])) != static_cast<unsigned char>(prefixLower[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsAllAscii(std::string_view sv) {
+    for (unsigned char c : sv) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+inline bool EndsWithCI(std::string_view name, std::string_view extLower) {
+    if (extLower.size() > name.size()) return false;
+    const size_t start = name.size() - extLower.size();
+    for (size_t i = 0; i < extLower.size(); ++i) {
+        if (AsciiLowerByte(static_cast<unsigned char>(name[start + i])) !=
+            static_cast<unsigned char>(extLower[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::wstring TrimTrailingSlashes(std::wstring s) {
@@ -60,22 +171,31 @@ std::wstring GetKnownFolderW(REFKNOWNFOLDERID fid) {
     return res;
 }
 
-std::vector<std::wstring> SplitTokens(const std::wstring& q) {
-    std::vector<std::wstring> tokens;
+struct QueryToken {
+    std::string utf8Lower;
+    std::wstring wideLower;
+    bool isAscii = true;
+};
+
+std::vector<QueryToken> SplitTokens(const std::wstring& q) {
+    std::vector<QueryToken> tokens;
     std::wstring cur;
+    auto pushTok = [&]() {
+        if (cur.empty()) return;
+        std::wstring lo = ToLowerW(cur);
+        std::string u8 = WideToUtf8Local(lo);
+        const bool ascii = IsAllAscii(u8);
+        tokens.push_back({std::move(u8), std::move(lo), ascii});
+        cur.clear();
+    };
     for (wchar_t ch : q) {
         if (std::iswspace(ch)) {
-            if (!cur.empty()) {
-                tokens.push_back(ToLowerW(cur));
-                cur.clear();
-            }
+            pushTok();
         } else {
             cur.push_back(ch);
         }
     }
-    if (!cur.empty()) {
-        tokens.push_back(ToLowerW(cur));
-    }
+    pushTok();
     return tokens;
 }
 
@@ -84,6 +204,10 @@ wchar_t DriveLetterOf(const std::wstring& path) {
         return static_cast<wchar_t>(std::towupper(path[0]));
     }
     return 0;
+}
+
+uint8_t MakeFlags(bool isDir, uint8_t priority) {
+    return static_cast<uint8_t>((isDir ? 1u : 0u) | ((priority & 0x03u) << 2));
 }
 
 } // namespace
@@ -95,6 +219,15 @@ FileIndex& FileIndex::Instance() {
 
 FileIndex::~FileIndex() {
     Stop();
+}
+
+uint64_t FileIndex::HashPathLower(const std::wstring& pathLower) {
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t ch : pathLower) {
+        h ^= static_cast<uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 std::vector<std::wstring> FileIndex::EnumerateFixedDrives() {
@@ -178,7 +311,27 @@ bool FileIndex::ShouldSkipDir(const std::wstring& nameLower, bool skipAppData) {
         nameLower == L"__pycache__" ||
         nameLower == L"cmakefiles" ||
         nameLower == L"temp" ||
-        nameLower == L"tmp") {
+        nameLower == L"tmp" ||
+        nameLower == L".nuget" ||
+        nameLower == L".cargo" ||
+        nameLower == L".gradle" ||
+        nameLower == L".m2" ||
+        nameLower == L".npm" ||
+        nameLower == L".pnpm-store" ||
+        nameLower == L".yarn" ||
+        nameLower == L".venv" ||
+        nameLower == L"venv" ||
+        nameLower == L"site-packages" ||
+        nameLower == L".next" ||
+        nameLower == L".nuxt" ||
+        nameLower == L".idea" ||
+        nameLower == L".vscode" ||
+        nameLower == L"packages" ||
+        nameLower == L"obj" ||
+        nameLower == L"gpucache" ||
+        nameLower == L"code cache" ||
+        nameLower == L"shader_cache" ||
+        nameLower == L"crashdumps") {
         return true;
     }
     if (skipAppData && nameLower == L"appdata") {
@@ -196,8 +349,7 @@ bool FileIndex::PathHasSkippedSegment(const std::wstring& relPath, bool skipAppD
         if (!seg.empty()) {
             const std::wstring segLo = ToLowerW(std::move(seg));
             if (isLast && segLo == L"desktop.ini") return true;
-            if (!isLast && ShouldSkipDir(segLo, skipAppData)) return true;
-            if (isLast && ShouldSkipDir(segLo, skipAppData)) return true;
+            if (ShouldSkipDir(segLo, skipAppData)) return true;
         }
         if (isLast) break;
         start = sep + 1;
@@ -225,9 +377,13 @@ void FileIndex::RebuildNow() {
     {
         std::unique_lock lock(mutex_);
         nodes_.clear();
-        dirPathToIdx_.clear();
+        nodes_.shrink_to_fit();
+        namePool_.clear();
+        namePool_.shrink_to_fit();
+        dirHashToIdx_.clear();
         activeCount_.store(0, std::memory_order_relaxed);
     }
+    HeapCompact(GetProcessHeap(), 0);
     StartBackgroundScan();
 }
 
@@ -258,20 +414,72 @@ size_t FileIndex::IndexedCount() const {
     return activeCount_.load(std::memory_order_relaxed);
 }
 
+std::wstring FileIndex::NodeNameWideLocked(const Node& nd) const {
+    if (nd.nameLen == 0 || static_cast<size_t>(nd.nameOff) + nd.nameLen > namePool_.size()) {
+        return {};
+    }
+    return Utf8ViewToWide(std::string_view(namePool_.data() + nd.nameOff, nd.nameLen));
+}
+
+int32_t FileIndex::FindDirByPathLowerLocked(const std::wstring& dirPathLower) const {
+    const uint64_t h = HashPathLower(dirPathLower);
+    auto range = dirHashToIdx_.equal_range(h);
+    for (auto it = range.first; it != range.second; ++it) {
+        const int32_t idx = it->second;
+        if (idx < 0 || static_cast<size_t>(idx) >= nodes_.size()) continue;
+        if (!nodes_[static_cast<size_t>(idx)].IsDir()) continue;
+        const std::wstring rebuilt = ToLowerW(TrimTrailingSlashes(ReconstructPathLocked(idx)));
+        if (rebuilt == dirPathLower) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+void FileIndex::InsertDirHashLocked(const std::wstring& dirPathLower, int32_t nodeIdx) {
+    const uint64_t h = HashPathLower(dirPathLower);
+    auto range = dirHashToIdx_.equal_range(h);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == nodeIdx) return;
+    }
+    dirHashToIdx_.emplace(h, nodeIdx);
+}
+
+bool FileIndex::AppendNodeLocked(
+    std::vector<Node>& targetNodes,
+    std::string& targetPool,
+    int32_t parentIdx,
+    const std::wstring& name,
+    bool isDir,
+    uint8_t priority) {
+    const std::string utf8 = WideToUtf8Local(name);
+    if (utf8.size() > std::numeric_limits<uint16_t>::max()) return false;
+    if (targetPool.size() + utf8.size() > std::numeric_limits<uint32_t>::max()) return false;
+    const uint32_t off = static_cast<uint32_t>(targetPool.size());
+    targetPool.append(utf8);
+    Node nd;
+    nd.parentIdx = parentIdx;
+    nd.nameOff = off;
+    nd.nameLen = static_cast<uint16_t>(utf8.size());
+    nd.flags = MakeFlags(isDir, priority);
+    targetNodes.push_back(nd);
+    return true;
+}
+
 int32_t FileIndex::EnsureDirNodeLocked(const std::wstring& rawDirPath, uint8_t priority) {
     const std::wstring dirPath = TrimTrailingSlashes(rawDirPath);
     if (dirPath.empty()) return -1;
     const std::wstring dirLo = ToLowerW(dirPath);
-    auto it = dirPathToIdx_.find(dirLo);
-    if (it != dirPathToIdx_.end()) {
-        Node& nd = nodes_[static_cast<size_t>(it->second)];
-        if (nd.deleted) {
-            nd.deleted = false;
+    const int32_t existing = FindDirByPathLowerLocked(dirLo);
+    if (existing >= 0) {
+        Node& nd = nodes_[static_cast<size_t>(existing)];
+        if (nd.IsDeleted()) {
+            nd.SetDeleted(false);
             if (nd.parentIdx >= 0) {
                 activeCount_.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        return it->second;
+        return existing;
     }
 
     if (nodes_.size() >= kMaxNodes) return -1;
@@ -279,8 +487,8 @@ int32_t FileIndex::EnsureDirNodeLocked(const std::wstring& rawDirPath, uint8_t p
     // Drive root like "C:"
     if (dirPath.size() == 2 && dirPath[1] == L':') {
         const int32_t idx = static_cast<int32_t>(nodes_.size());
-        nodes_.push_back({-1, dirPath, dirLo, true, priority, false});
-        dirPathToIdx_[dirLo] = idx;
+        if (!AppendNodeLocked(nodes_, namePool_, -1, dirPath, true, priority)) return -1;
+        InsertDirHashLocked(dirLo, idx);
         return idx;
     }
 
@@ -288,8 +496,8 @@ int32_t FileIndex::EnsureDirNodeLocked(const std::wstring& rawDirPath, uint8_t p
     const std::wstring parentPath = SplitParent(dirPath, baseName);
     if (parentPath.empty()) {
         const int32_t idx = static_cast<int32_t>(nodes_.size());
-        nodes_.push_back({-1, dirPath, dirLo, true, priority, false});
-        dirPathToIdx_[dirLo] = idx;
+        if (!AppendNodeLocked(nodes_, namePool_, -1, dirPath, true, priority)) return -1;
+        InsertDirHashLocked(dirLo, idx);
         return idx;
     }
 
@@ -297,8 +505,8 @@ int32_t FileIndex::EnsureDirNodeLocked(const std::wstring& rawDirPath, uint8_t p
     if (parentIdx < 0 || nodes_.size() >= kMaxNodes) return -1;
 
     const int32_t idx = static_cast<int32_t>(nodes_.size());
-    nodes_.push_back({parentIdx, baseName, ToLowerW(baseName), true, priority, false});
-    dirPathToIdx_[dirLo] = idx;
+    if (!AppendNodeLocked(nodes_, namePool_, parentIdx, baseName, true, priority)) return -1;
+    InsertDirHashLocked(dirLo, idx);
     activeCount_.fetch_add(1, std::memory_order_relaxed);
     return idx;
 }
@@ -321,67 +529,67 @@ void FileIndex::ScanRootTree(const std::wstring& rawRoot, int maxDepth, uint8_t 
     {
         std::unique_lock lock(mutex_);
         if (nodes_.size() >= kMaxNodes) return;
-        auto it = dirPathToIdx_.find(rootLo);
-        if (it != dirPathToIdx_.end()) {
-            rootIdx = it->second;
-        } else {
-            rootIdx = static_cast<int32_t>(nodes_.size());
-            nodes_.push_back({-1, root, rootLo, true, priority, false});
-            dirPathToIdx_[rootLo] = rootIdx;
-        }
+        rootIdx = EnsureDirNodeLocked(root, priority);
+        if (rootIdx < 0) return;
     }
 
     std::queue<PendingDir> bfs;
     bfs.push({root, rootIdx, 0, priority});
 
-    std::vector<Node> batch;
-    std::vector<std::wstring> batchDirPathsLower;
-    batch.reserve(512);
-    batchDirPathsLower.reserve(64);
-
+    struct BatchItem {
+        int32_t parentIdx;
+        std::wstring name;
+        bool isDir;
+        uint8_t priority;
+    };
     struct BatchDirRef {
         int32_t localIdx;
         std::wstring pathLower;
     };
+    std::vector<BatchItem> batch;
     std::vector<BatchDirRef> batchDirs;
+    std::vector<PendingDir> newDirs;
+    batch.reserve(512);
     batchDirs.reserve(64);
+    newDirs.reserve(64);
 
-    auto flushBatch = [&](std::vector<PendingDir>* pendingDirs) {
+    auto flushBatch = [&]() {
         if (batch.empty()) return;
         std::unique_lock lock(mutex_);
         if (nodes_.size() >= kMaxNodes) {
             batch.clear();
             batchDirs.clear();
-            if (pendingDirs) pendingDirs->clear();
+            newDirs.clear();
             return;
         }
         const int32_t base = static_cast<int32_t>(nodes_.size());
         const size_t canAdd = (std::min)(batch.size(), kMaxNodes - nodes_.size());
-        nodes_.insert(nodes_.end(),
-                      std::make_move_iterator(batch.begin()),
-                      std::make_move_iterator(batch.begin() + static_cast<ptrdiff_t>(canAdd)));
-        activeCount_.fetch_add(canAdd, std::memory_order_relaxed);
-
+        size_t added = 0;
+        std::vector<int32_t> localToGlobal(canAdd, -1);
+        for (size_t i = 0; i < canAdd; ++i) {
+            const int32_t gIdx = static_cast<int32_t>(nodes_.size());
+            if (AppendNodeLocked(nodes_, namePool_, batch[i].parentIdx, batch[i].name, batch[i].isDir, batch[i].priority)) {
+                localToGlobal[i] = gIdx;
+                ++added;
+            }
+        }
+        activeCount_.fetch_add(added, std::memory_order_relaxed);
         for (const auto& bd : batchDirs) {
-            if (static_cast<size_t>(bd.localIdx) < canAdd) {
-                dirPathToIdx_[bd.pathLower] = base + bd.localIdx;
+            if (bd.localIdx >= 0 && static_cast<size_t>(bd.localIdx) < canAdd && localToGlobal[static_cast<size_t>(bd.localIdx)] >= 0) {
+                InsertDirHashLocked(bd.pathLower, localToGlobal[static_cast<size_t>(bd.localIdx)]);
             }
         }
-        if (pendingDirs) {
-            for (auto& pd : *pendingDirs) {
-                if (static_cast<size_t>(pd.nodeIdx) < canAdd) {
-                    pd.nodeIdx += base;
-                    bfs.push(std::move(pd));
-                }
+        for (auto& pd : newDirs) {
+            if (pd.nodeIdx >= 0 && static_cast<size_t>(pd.nodeIdx) < canAdd && localToGlobal[static_cast<size_t>(pd.nodeIdx)] >= 0) {
+                pd.nodeIdx = localToGlobal[static_cast<size_t>(pd.nodeIdx)];
+                bfs.push(std::move(pd));
             }
-            pendingDirs->clear();
         }
+        (void)base;
         batch.clear();
         batchDirs.clear();
+        newDirs.clear();
     };
-
-    std::vector<PendingDir> newDirs;
-    newDirs.reserve(64);
 
     while (!bfs.empty() && !stopRequested_.load(std::memory_order_relaxed)) {
         {
@@ -437,7 +645,7 @@ void FileIndex::ScanRootTree(const std::wstring& rawRoot, int maxDepth, uint8_t 
             }
 
             const int32_t localIdx = static_cast<int32_t>(batch.size());
-            batch.push_back({cur.nodeIdx, std::move(fname), std::move(fnameLo), isDir, cur.priority, false});
+            batch.push_back({cur.nodeIdx, std::move(fname), isDir, cur.priority});
 
             if (isDir) {
                 batchDirs.push_back({localIdx, std::move(fullChildLo)});
@@ -447,13 +655,13 @@ void FileIndex::ScanRootTree(const std::wstring& rawRoot, int maxDepth, uint8_t 
             }
 
             if (batch.size() >= 512) {
-                flushBatch(&newDirs);
+                flushBatch();
             }
         } while (FindNextFileW(hFind, &fd));
 
         FindClose(hFind);
         if (!batch.empty()) {
-            flushBatch(&newDirs);
+            flushBatch();
         }
     }
 }
@@ -485,11 +693,11 @@ void FileIndex::UpsertPath(const std::wstring& rawPath, uint8_t priority, bool s
         if (drv && !IsDriveEnabledLocked(drv)) return;
 
         if (isDir) {
-            auto it = dirPathToIdx_.find(normLo);
-            if (it != dirPathToIdx_.end()) {
-                Node& nd = nodes_[static_cast<size_t>(it->second)];
-                if (nd.deleted) {
-                    nd.deleted = false;
+            const int32_t existing = FindDirByPathLowerLocked(normLo);
+            if (existing >= 0) {
+                Node& nd = nodes_[static_cast<size_t>(existing)];
+                if (nd.IsDeleted()) {
+                    nd.SetDeleted(false);
                     if (nd.parentIdx >= 0) {
                         activeCount_.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -502,12 +710,18 @@ void FileIndex::UpsertPath(const std::wstring& rawPath, uint8_t priority, bool s
         const int32_t parentIdx = EnsureDirNodeLocked(parentPath, priority);
         if (parentIdx < 0 || nodes_.size() >= kMaxNodes) return;
 
-        // Avoid duplicate file entry under same parent
         if (!isDir) {
+            const std::string baseUtf8Lo = WideToUtf8Local(baseLo);
+            std::wstring scratch;
             for (auto& nd : nodes_) {
-                if (nd.parentIdx == parentIdx && !nd.isDir && nd.nameLower == baseLo) {
-                    if (nd.deleted) {
-                        nd.deleted = false;
+                if (nd.parentIdx != parentIdx || nd.IsDir()) continue;
+                const std::string_view sv(namePool_.data() + nd.nameOff, nd.nameLen);
+                bool eq = IsAllAscii(sv) && IsAllAscii(baseUtf8Lo)
+                    ? EqualsAsciiCI(sv, baseUtf8Lo)
+                    : (ToLowerAsciiOrUtf8(sv, scratch) == baseUtf8Lo);
+                if (eq) {
+                    if (nd.IsDeleted()) {
+                        nd.SetDeleted(false);
                         activeCount_.fetch_add(1, std::memory_order_relaxed);
                     }
                     return;
@@ -516,10 +730,10 @@ void FileIndex::UpsertPath(const std::wstring& rawPath, uint8_t priority, bool s
         }
 
         const int32_t newIdx = static_cast<int32_t>(nodes_.size());
-        nodes_.push_back({parentIdx, baseName, baseLo, isDir, priority, false});
+        if (!AppendNodeLocked(nodes_, namePool_, parentIdx, baseName, isDir, priority)) return;
         activeCount_.fetch_add(1, std::memory_order_relaxed);
         if (isDir) {
-            dirPathToIdx_[normLo] = newIdx;
+            InsertDirHashLocked(normLo, newIdx);
             insertedNewDir = !isReparse;
         }
     }
@@ -540,27 +754,36 @@ void FileIndex::MarkRemovedPath(const std::wstring& rawPath) {
     const std::wstring baseLo = ToLowerW(baseName);
 
     std::unique_lock lock(mutex_);
-    // Case 1: Known directory (mark directory and entire subtree deleted)
-    auto itDir = dirPathToIdx_.find(normLo);
-    if (itDir != dirPathToIdx_.end()) {
+    const int32_t targetDirIdx = FindDirByPathLowerLocked(normLo);
+    if (targetDirIdx >= 0) {
         std::unordered_set<int32_t> deletedDirs;
-        const std::wstring prefix = normLo + L"\\";
-        for (auto it = dirPathToIdx_.begin(); it != dirPathToIdx_.end();) {
-            if (it->first == normLo ||
-                (it->first.size() > prefix.size() && it->first.compare(0, prefix.size(), prefix) == 0)) {
-                deletedDirs.insert(it->second);
-                it = dirPathToIdx_.erase(it);
-            } else {
-                ++it;
+        deletedDirs.insert(targetDirIdx);
+        // Expand deletedDirs iteratively along parentIdx until stable.
+        bool added = true;
+        while (added) {
+            added = false;
+            for (size_t i = 0; i < nodes_.size(); ++i) {
+                Node& nd = nodes_[i];
+                if (nd.IsDeleted() || !nd.IsDir()) continue;
+                if (deletedDirs.count(nd.parentIdx) && deletedDirs.insert(static_cast<int32_t>(i)).second) {
+                    added = true;
+                }
             }
         }
         size_t removed = 0;
         for (size_t i = 0; i < nodes_.size(); ++i) {
             Node& nd = nodes_[i];
-            if (nd.deleted) continue;
+            if (nd.IsDeleted()) continue;
             if (deletedDirs.count(static_cast<int32_t>(i)) || deletedDirs.count(nd.parentIdx)) {
-                nd.deleted = true;
+                nd.SetDeleted(true);
                 if (nd.parentIdx >= 0) ++removed;
+            }
+        }
+        for (auto it = dirHashToIdx_.begin(); it != dirHashToIdx_.end();) {
+            if (deletedDirs.count(it->second)) {
+                it = dirHashToIdx_.erase(it);
+            } else {
+                ++it;
             }
         }
         if (removed > 0) {
@@ -570,13 +793,18 @@ void FileIndex::MarkRemovedPath(const std::wstring& rawPath) {
         return;
     }
 
-    // Case 2: File inside known parent directory
-    auto itParent = dirPathToIdx_.find(parentLo);
-    if (itParent == dirPathToIdx_.end()) return;
-    const int32_t pIdx = itParent->second;
+    const int32_t pIdx = FindDirByPathLowerLocked(parentLo);
+    if (pIdx < 0) return;
+    const std::string baseUtf8Lo = WideToUtf8Local(baseLo);
+    std::wstring scratch;
     for (auto& nd : nodes_) {
-        if (!nd.deleted && nd.parentIdx == pIdx && nd.nameLower == baseLo) {
-            nd.deleted = true;
+        if (nd.IsDeleted() || nd.parentIdx != pIdx) continue;
+        const std::string_view sv(namePool_.data() + nd.nameOff, nd.nameLen);
+        bool eq = IsAllAscii(sv) && IsAllAscii(baseUtf8Lo)
+            ? EqualsAsciiCI(sv, baseUtf8Lo)
+            : (ToLowerAsciiOrUtf8(sv, scratch) == baseUtf8Lo);
+        if (eq) {
+            nd.SetDeleted(true);
             if (nd.parentIdx >= 0) {
                 size_t cur = activeCount_.load(std::memory_order_relaxed);
                 if (cur > 0) activeCount_.store(cur - 1, std::memory_order_relaxed);
@@ -608,7 +836,7 @@ void FileIndex::WatcherThreadProc(std::wstring watchRoot, uint8_t priority, bool
         return;
     }
 
-    std::vector<BYTE> buffer(64 * 1024);
+    std::vector<BYTE> buffer(16 * 1024);
     HANDLE waitHandles[2] = {ovEvent, stopEvent_};
 
     while (!stopRequested_.load(std::memory_order_relaxed)) {
@@ -715,7 +943,6 @@ void FileIndex::StartWatchers() {
     GetWindowsDirectoryW(winDir, MAX_PATH);
     const wchar_t sysDrive = (winDir[0] ? static_cast<wchar_t>(std::towupper(winDir[0])) : L'C');
 
-    // User profile covers Desktop, Documents, Downloads, Pictures, Videos, Music, Start Menu
     const std::wstring userProf = GetKnownFolderW(FOLDERID_Profile);
     const std::wstring userProfLo = ToLowerW(TrimTrailingSlashes(userProf));
     addSpec(userProf, 2, true);
@@ -732,7 +959,6 @@ void FileIndex::StartWatchers() {
         addSpec(r, 2, true);
     }
 
-    // Watch all enabled non-system fixed drives at root
     const auto drives = EnumerateFixedDrives();
     for (const auto& d : drives) {
         if (d.empty() || d[0] == sysDrive) continue;
@@ -751,7 +977,6 @@ void FileIndex::StartWatchers() {
 void FileIndex::ScanThreadProc() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
-    // Phase 1: High-priority user shell folders (desktop, docs, downloads, media, start menu)
     const std::wstring phase1Roots[] = {
         DesktopOrganizer::UserDesktopDir().wstring(),
         DesktopOrganizer::PublicDesktopDir().wstring(),
@@ -773,7 +998,6 @@ void FileIndex::ScanThreadProc() {
         ScanRootTree(r, 6, 2, true);
     }
 
-    // Phase 2: All enabled fixed drives
     if (!stopRequested_.load(std::memory_order_relaxed)) {
         wchar_t winDir[MAX_PATH]{};
         GetWindowsDirectoryW(winDir, MAX_PATH);
@@ -799,6 +1023,13 @@ void FileIndex::ScanThreadProc() {
         }
     }
 
+    {
+        std::unique_lock lock(mutex_);
+        nodes_.shrink_to_fit();
+        namePool_.shrink_to_fit();
+    }
+    HeapCompact(GetProcessHeap(), 0);
+
     scanning_.store(false, std::memory_order_relaxed);
     if (!stopRequested_.load(std::memory_order_relaxed)) {
         StartWatchers();
@@ -807,20 +1038,28 @@ void FileIndex::ScanThreadProc() {
 
 std::wstring FileIndex::ReconstructPathLocked(int32_t idx) const {
     if (idx < 0 || static_cast<size_t>(idx) >= nodes_.size()) return {};
-    std::vector<const std::wstring*> parts;
+    std::vector<std::string_view> parts;
+    parts.reserve(12);
     int32_t cur = idx;
     int guard = 0;
     while (cur >= 0 && static_cast<size_t>(cur) < nodes_.size() && guard++ < 64) {
-        parts.push_back(&nodes_[static_cast<size_t>(cur)].name);
-        cur = nodes_[static_cast<size_t>(cur)].parentIdx;
+        const Node& nd = nodes_[static_cast<size_t>(cur)];
+        if (static_cast<size_t>(nd.nameOff) + nd.nameLen <= namePool_.size()) {
+            parts.emplace_back(namePool_.data() + nd.nameOff, nd.nameLen);
+        }
+        cur = nd.parentIdx;
     }
     if (parts.empty()) return {};
-    std::wstring out = *parts.back();
+    std::string combined;
+    size_t totalLen = parts.size();
+    for (const auto& p : parts) totalLen += p.size();
+    combined.reserve(totalLen);
+    combined.append(parts.back());
     for (int i = static_cast<int>(parts.size()) - 2; i >= 0; --i) {
-        if (!out.empty() && out.back() != L'\\') out.push_back(L'\\');
-        out += *parts[static_cast<size_t>(i)];
+        if (!combined.empty() && combined.back() != '\\') combined.push_back('\\');
+        combined.append(parts[static_cast<size_t>(i)]);
     }
-    return out;
+    return Utf8ViewToWide(combined);
 }
 
 std::vector<FileSearchHit> FileIndex::Search(const std::wstring& query, size_t maxResults) const {
@@ -834,51 +1073,82 @@ std::vector<FileSearchHit> FileIndex::Search(const std::wstring& query, size_t m
     std::vector<Cand> cands;
     cands.reserve(256);
 
+    std::wstring lowerScratch;
+    std::string lowerUtf8Scratch;
     std::shared_lock lock(mutex_);
     const size_t n = nodes_.size();
     for (size_t i = 0; i < n; ++i) {
         const Node& node = nodes_[i];
-        if (node.deleted || node.parentIdx < 0) continue;
+        if (node.IsDeleted() || node.parentIdx < 0) continue;
+        if (static_cast<size_t>(node.nameOff) + node.nameLen > namePool_.size()) continue;
+        const std::string_view nameView(namePool_.data() + node.nameOff, node.nameLen);
+        const bool nodeAscii = IsAllAscii(nameView);
 
         bool allMatch = true;
+        bool needLowerUtf8 = false;
         for (const auto& tk : tokens) {
-            if (node.nameLower.find(tk) == std::wstring::npos) {
-                allMatch = false;
+            if (nodeAscii && tk.isAscii) {
+                if (!ContainsAsciiCI(nameView, tk.utf8Lower)) {
+                    allMatch = false;
+                    break;
+                }
+            } else {
+                needLowerUtf8 = true;
                 break;
             }
         }
         if (!allMatch) continue;
 
-        int score = 60;
-        const std::wstring& firstTk = tokens[0];
-        if (node.nameLower == firstTk) {
-            score = 100;
-        } else if (node.nameLower.rfind(firstTk, 0) == 0) {
-            score = 84;
-        } else if (node.isDir && node.nameLower.find(firstTk) != std::wstring::npos) {
-            score = 70;
-        }
-        score += static_cast<int>(node.priority) * 6;
-        if (node.isDir) {
-            score += 6;
-        } else {
-            const size_t dot = node.nameLower.rfind(L'.');
-            if (dot != std::wstring::npos) {
-                const std::wstring ext = node.nameLower.substr(dot);
-                if (ext == L".lnk" || ext == L".url") {
-                    score += 18;
-                } else if (ext == L".exe") {
-                    score += 10;
-                } else if (ext == L".dll" || ext == L".sys" || ext == L".dat" || ext == L".db" ||
-                           ext == L".tmp" || ext == L".log" || ext == L".obj" || ext == L".pdb" ||
-                           ext == L".pak" || ext == L".bin" || ext == L".cache" || ext == L".manifest" ||
-                           ext == L".mui" || ext == L".cat" || ext == L".tlb" || ext == L".lib" ||
-                           ext == L".exp" || ext == L".node" || ext == L".asar") {
-                    score -= 25;
+        if (needLowerUtf8) {
+            lowerUtf8Scratch = ToLowerAsciiOrUtf8(nameView, lowerScratch);
+            for (const auto& tk : tokens) {
+                if (lowerUtf8Scratch.find(tk.utf8Lower) == std::string::npos) {
+                    allMatch = false;
+                    break;
                 }
             }
+            if (!allMatch) continue;
         }
-        if (node.name.size() <= 24) score += 3;
+
+        int score = 60;
+        const QueryToken& firstTk = tokens[0];
+        if (nodeAscii && firstTk.isAscii) {
+            if (EqualsAsciiCI(nameView, firstTk.utf8Lower)) {
+                score = 100;
+            } else if (StartsWithAsciiCI(nameView, firstTk.utf8Lower)) {
+                score = 84;
+            } else if (node.IsDir() && ContainsAsciiCI(nameView, firstTk.utf8Lower)) {
+                score = 70;
+            }
+        } else {
+            if (lowerUtf8Scratch == firstTk.utf8Lower) {
+                score = 100;
+            } else if (lowerUtf8Scratch.rfind(firstTk.utf8Lower, 0) == 0) {
+                score = 84;
+            } else if (node.IsDir() && lowerUtf8Scratch.find(firstTk.utf8Lower) != std::string::npos) {
+                score = 70;
+            }
+        }
+
+        score += static_cast<int>(node.Priority()) * 6;
+        if (node.IsDir()) {
+            score += 6;
+        } else if (nameView.find('.') != std::string_view::npos) {
+            if (EndsWithCI(nameView, ".lnk") || EndsWithCI(nameView, ".url")) {
+                score += 18;
+            } else if (EndsWithCI(nameView, ".exe")) {
+                score += 10;
+            } else if (EndsWithCI(nameView, ".dll") || EndsWithCI(nameView, ".sys") || EndsWithCI(nameView, ".dat") ||
+                       EndsWithCI(nameView, ".db") || EndsWithCI(nameView, ".tmp") || EndsWithCI(nameView, ".log") ||
+                       EndsWithCI(nameView, ".obj") || EndsWithCI(nameView, ".pdb") || EndsWithCI(nameView, ".pak") ||
+                       EndsWithCI(nameView, ".bin") || EndsWithCI(nameView, ".cache") || EndsWithCI(nameView, ".manifest") ||
+                       EndsWithCI(nameView, ".mui") || EndsWithCI(nameView, ".cat") || EndsWithCI(nameView, ".tlb") ||
+                       EndsWithCI(nameView, ".lib") || EndsWithCI(nameView, ".exp") || EndsWithCI(nameView, ".node") ||
+                       EndsWithCI(nameView, ".asar")) {
+                score -= 25;
+            }
+        }
+        if (nameView.size() <= 24) score += 3;
 
         cands.push_back({static_cast<int32_t>(i), score});
     }
@@ -903,7 +1173,7 @@ std::vector<FileSearchHit> FileIndex::Search(const std::wstring& query, size_t m
         if (full.empty()) continue;
         const std::wstring key = ToLowerW(full);
         if (!seenPaths.insert(key).second) continue;
-        out.push_back({nd.name, std::move(full), nd.isDir, cands[k].score});
+        out.push_back({NodeNameWideLocked(nd), std::move(full), nd.IsDir(), cands[k].score});
     }
     return out;
 }

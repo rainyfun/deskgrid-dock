@@ -1330,6 +1330,9 @@ void FolderStackPopup::Hide() {
     dropHover_ = false;
     dropTargetFolderIndex_ = -1;
     pendingConflicts_.clear();
+    entries_.clear();
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
 }
 
 void FolderStackPopup::Destroy() {

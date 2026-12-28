@@ -431,6 +431,10 @@ void GroupDrawerPopup::Hide() {
     pressIdx_ = -1;
     dragCurIdx_ = -1;
     dragging_ = false;
+    iconCache_.clear();
+    entries_.clear();
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
 }
 
 void GroupDrawerPopup::Destroy() {

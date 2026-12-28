@@ -1904,6 +1904,11 @@ struct WindowSwitcherPopup {
         hoverRow = -1;
         hoverClose = false;
         hoverNewBtn = false;
+        rowBitmaps.clear();
+        fallbackBitmap.Reset();
+        cachedFallbackId.clear();
+        brush.Reset();
+        surface.ReleaseTransientBuffers();
     }
 
     bool ContainsScreenPoint(POINT pt) const {
@@ -2398,8 +2403,8 @@ void DockWindow::UploadIcons() {
     const float scale = surface_.Scale() > 0.0f ? surface_.Scale() : 1.0f;
     const int peakPx = std::clamp(
         static_cast<int>(std::ceil(fittedBaseSize_ * fittedMaxScale_ * scale)),
-        128,
-        256);
+        64,
+        160);
     for (auto& slot : slots_) {
         slot.bitmap.Reset();
         slot.hasBitmap = false;

@@ -1305,6 +1305,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         settingsWin.RefreshIfVisible();
     };
     widgets.Initialize(hInstance, dock.IsDarkTheme(), cfg.settings.desktopWidgetsEnabled, std::move(widgetCbs));
+    dg::DesktopOrganizer::Instance().SetRestoreLifecycleCallbacks(
+        [&]() { widgets.BeginOrganizerRestore(); },
+        [&](int restored) { widgets.EndOrganizerRestore(restored > 0); });
     applyGlobalHotkeys();
     dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
     dg::FileIndex::Instance().StartBackgroundScan();
@@ -1455,6 +1458,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
     UnregisterHotKey(nullptr, kHotkeySpotlight);
     // Strict shutdown order: stop background file indexer -> destroy Spotlight, Settings & Widgets -> remove top AppBar FIRST -> restore Windows taskbar -> restore organized desktop items -> destroy Dock.
+    dg::DesktopOrganizer::Instance().SetRestoreLifecycleCallbacks(nullptr, nullptr);
     dg::FileIndex::Instance().Stop();
     spotlightWin.Destroy();
     settingsWin.Destroy();

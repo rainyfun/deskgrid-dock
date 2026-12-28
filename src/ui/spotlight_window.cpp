@@ -911,6 +911,16 @@ void SpotlightWindow::Hide() {
     KillTimer(surface_.Handle(), kTimerCaret);
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
+    ClearIconCache();
+    catalog_.clear();
+    catalog_.shrink_to_fit();
+    dynamicItems_.clear();
+    dynamicItems_.shrink_to_fit();
+    filteredIndices_.clear();
+    folderChildren_.clear();
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
+    HeapCompact(GetProcessHeap(), 0);
 }
 
 void SpotlightWindow::Destroy() {

@@ -233,6 +233,9 @@ void SettingsWindow::Hide() {
     if (GetCapture() == surface_.Handle()) ReleaseCapture();
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
+    HeapCompact(GetProcessHeap(), 0);
 }
 
 void SettingsWindow::Destroy() {

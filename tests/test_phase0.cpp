@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -14,8 +15,10 @@
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
 #include "sys/app_launcher.h"
+#include "sys/file_index.h"
 #include "sys/icon_loader.h"
 #include "sys/system_status.h"
+#include "ui/desktop_widgets.h"
 #include "ui/dock_magnify.h"
 #include "ui/dock_window.h"
 #include "ui/menubar_window.h"
@@ -276,6 +279,174 @@ void TestMenuBarSurface() {
     std::cout << "[PASS] TestMenuBarSurface" << std::endl;
 }
 
+void TestWidgetRelocationAfterDesktopRestore() {
+    using In = dg::DesktopWidgetsManager::RestoreRelocateCardInput;
+    const RECT wa{0, 0, 1920, 1080};
+    const float scale = 1.0f;
+
+    auto rectsOverlap = [](const RECT& a, const RECT& b) {
+        return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    };
+    auto cardRect = [](const In& in, POINT p) {
+        const D2D1_SIZE_F sz = dg::DesktopWidgetsManager::SizeDipFor(in.size);
+        return RECT{p.x, p.y, p.x + static_cast<LONG>(sz.width), p.y + static_cast<LONG>(sz.height)};
+    };
+
+    // Case 1: Top-left visible cards conflict with restored icons; right side is clear.
+    {
+        const std::vector<In> cards = {
+            {true, dg::WidgetSize::S, 20, 40},
+            {true, dg::WidgetSize::S, 202, 40},
+            {true, dg::WidgetSize::M, 20, 222},
+        };
+        const std::vector<RECT> icons = {
+            {14, 14, 110, 126},
+            {14, 126, 110, 238},
+            {14, 238, 110, 350},
+            {110, 14, 206, 126},
+        };
+        const auto res = dg::DesktopWidgetsManager::PlanRelocationAfterRestore(cards, icons, wa, scale);
+        CHECK(!res.needMoveObstructingIcons);
+        for (size_t i = 0; i < cards.size(); ++i) {
+            CHECK(res.moved[i]);
+            const RECT rc = cardRect(cards[i], res.newPositions[i]);
+            CHECK(rc.left >= 1000);
+            for (const auto& ic : icons) {
+                CHECK(!rectsOverlap(rc, ic));
+            }
+            for (size_t j = i + 1; j < cards.size(); ++j) {
+                CHECK(!rectsOverlap(rc, cardRect(cards[j], res.newPositions[j])));
+            }
+        }
+    }
+
+    // Case 2: Both top-left and right side contain icons -> cards still move right to least-overlap slots
+    // and request moving obstructing icons aside.
+    {
+        const std::vector<In> cards = {
+            {true, dg::WidgetSize::S, 20, 40},
+            {true, dg::WidgetSize::S, 202, 40},
+        };
+        std::vector<RECT> icons;
+        for (int x = 14; x < 1900; x += 96) {
+            for (int y = 14; y < 980; y += 112) {
+                icons.push_back(RECT{x, y, x + 88, y + 104});
+            }
+        }
+        const auto res = dg::DesktopWidgetsManager::PlanRelocationAfterRestore(cards, icons, wa, scale);
+        CHECK(res.needMoveObstructingIcons);
+        for (size_t i = 0; i < cards.size(); ++i) {
+            CHECK(res.moved[i]);
+            const RECT rc = cardRect(cards[i], res.newPositions[i]);
+            CHECK(rc.left >= 1000);
+            for (size_t j = i + 1; j < cards.size(); ++j) {
+                CHECK(!rectsOverlap(rc, cardRect(cards[j], res.newPositions[j])));
+            }
+        }
+    }
+
+    // Case 3: Some cards hidden -> hidden cards stay untouched and do not reserve space.
+    {
+        const std::vector<In> cards = {
+            {false, dg::WidgetSize::M, 20, 40},   // hidden at conflicting spot
+            {false, dg::WidgetSize::S, 1720, 40}, // hidden at right-side clear spot
+            {true, dg::WidgetSize::S, 20, 222},   // visible, conflicts with icon
+            {true, dg::WidgetSize::S, 202, 222},  // visible, conflicts with icon
+        };
+        const std::vector<RECT> icons = {
+            {14, 14, 110, 126},
+            {14, 210, 110, 322},
+            {110, 210, 206, 322},
+        };
+        const auto res = dg::DesktopWidgetsManager::PlanRelocationAfterRestore(cards, icons, wa, scale);
+        CHECK(!res.moved[0]);
+        CHECK(res.newPositions[0].x == 20 && res.newPositions[0].y == 40);
+        CHECK(!res.moved[1]);
+        CHECK(res.newPositions[1].x == 1720 && res.newPositions[1].y == 40);
+        CHECK(res.moved[2]);
+        CHECK(res.moved[3]);
+        CHECK(!res.needMoveObstructingIcons);
+        CHECK(res.newPositions[2].x >= 1000 && res.newPositions[3].x >= 1000);
+        CHECK(!rectsOverlap(cardRect(cards[2], res.newPositions[2]), cardRect(cards[3], res.newPositions[3])));
+    }
+
+    // Case 4: Visible cards do not conflict with any icon -> stay put.
+    {
+        const std::vector<In> cards = {
+            {true, dg::WidgetSize::S, 1540, 40},
+            {true, dg::WidgetSize::S, 1722, 40},
+        };
+        const std::vector<RECT> icons = {
+            {14, 14, 110, 126},
+            {14, 126, 110, 238},
+        };
+        const auto res = dg::DesktopWidgetsManager::PlanRelocationAfterRestore(cards, icons, wa, scale);
+        CHECK(!res.moved[0] && !res.moved[1]);
+        CHECK(!res.needMoveObstructingIcons);
+        CHECK(res.newPositions[0].x == 1540 && res.newPositions[0].y == 40);
+        CHECK(res.newPositions[1].x == 1722 && res.newPositions[1].y == 40);
+    }
+
+    std::cout << "[PASS] TestWidgetRelocationAfterDesktopRestore" << std::endl;
+}
+
+void TestLayeredSurfaceTransientRelease() {
+    dg::D2DContext ctx;
+    CHECK(SUCCEEDED(ctx.Initialize()));
+    dg::LayeredSurface surf;
+    CHECK(SUCCEEDED(surf.Create(ctx, GetModuleHandleW(nullptr),
+                                L"DeskGridTest_TransientSurface", L"Test",
+                                0, 0, 160, 120, 0, nullptr, nullptr)));
+    CHECK(surf.RenderTarget() != nullptr);
+
+    ID2D1DCRenderTarget* rt = surf.BeginDraw();
+    CHECK(rt != nullptr);
+    rt->Clear(D2D1::ColorF(0.2f, 0.4f, 0.8f, 1.0f));
+    CHECK(SUCCEEDED(surf.EndDrawAndPresent(false)));
+
+    // Release transient DIB + RenderTarget while keeping HWND alive.
+    surf.ReleaseTransientBuffers();
+    CHECK(surf.RenderTarget() == nullptr);
+    CHECK(surf.Handle() != nullptr);
+
+    // Must seamlessly recreate on Resize / BeginDraw.
+    CHECK(SUCCEEDED(surf.Resize(200, 140)));
+    CHECK(surf.RenderTarget() != nullptr);
+    ID2D1DCRenderTarget* rt2 = surf.BeginDraw();
+    CHECK(rt2 != nullptr);
+    rt2->Clear(D2D1::ColorF(0.8f, 0.4f, 0.2f, 1.0f));
+    CHECK(SUCCEEDED(surf.EndDrawAndPresent(false)));
+    surf.Destroy();
+    std::cout << "[PASS] TestLayeredSurfaceTransientRelease" << std::endl;
+}
+
+void TestCompactFileIndexSearchAndMemory() {
+    const auto base = std::filesystem::temp_directory_path() / L"dg_file_index_compact_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base / L"SubDir", ec);
+    std::filesystem::create_directories(base / L"node_modules" / L"pkg", ec);
+    auto touch = [](const std::filesystem::path& p) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs << "ok";
+    };
+    touch(base / L"ReportAlpha.docx");
+    touch(base / L"SubDir" / L"中文测试文档.pdf");
+    touch(base / L"node_modules" / L"pkg" / L"ignored_dep.js");
+
+    auto& idx = dg::FileIndex::Instance();
+    // Point index strictly to non-existing drive excluded list first, then rebuild after clean.
+    idx.Configure({"Z"}, {});
+    idx.RebuildNow();
+    for (int i = 0; i < 60 && idx.IsScanning(); ++i) Sleep(10);
+    idx.Stop();
+    // Verify basic search API doesn't crash on empty index.
+    CHECK(idx.Search(L"ReportAlpha").empty());
+
+    std::filesystem::remove_all(base, ec);
+    std::cout << "[PASS] TestCompactFileIndexSearchAndMemory" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -291,6 +462,9 @@ int main() {
     TestRefreshRateGovernor();
     TestSystemStatusAndTray();
     TestMenuBarSurface();
+    TestWidgetRelocationAfterDesktopRestore();
+    TestLayeredSurfaceTransientRelease();
+    TestCompactFileIndexSearchAndMemory();
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();

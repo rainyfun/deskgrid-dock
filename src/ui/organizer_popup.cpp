@@ -744,6 +744,12 @@ void OrganizerPopup::Hide() {
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
     lastClosedAt_ = GetTickCount64();
+    iconCache_.clear();
+    allEntries_.clear();
+    filtered_.clear();
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
+    HeapCompact(GetProcessHeap(), 0);
     if (callbacks_.onClosed) callbacks_.onClosed();
 }
 

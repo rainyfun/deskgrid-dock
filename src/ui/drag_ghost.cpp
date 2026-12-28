@@ -112,6 +112,8 @@ void DragGhostWindow::Hide() {
     if (!created_ || !visible_) return;
     ShowWindow(surface_.Handle(), SW_HIDE);
     visible_ = false;
+    ReleaseResources();
+    surface_.ReleaseTransientBuffers();
 }
 
 void DragGhostWindow::Destroy() {
