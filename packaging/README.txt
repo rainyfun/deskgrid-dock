@@ -27,4 +27,5 @@ DeskGrid v1.0.1 (Windows x64 原生桌面 Dock 与状态栏)
 
 测试状态说明：
 - 当前版本已在 Windows 10 x64 与 Windows 11 x64 (Build 26300) 完成实机测试。
+- 官方网站与成品下载：https://www.rainyfun.com
 - 欢迎更多朋友在更多 Win11 版本、多屏或高分屏环境下参与测试，并前往 https://github.com/rainyfun/deskgrid-dock/issues 反馈问题与建议。

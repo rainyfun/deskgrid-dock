@@ -8,12 +8,13 @@
 
 零 Electron / WebView 运行时依赖，集成液态玻璃 Dock 栏、macOS 风格顶部状态栏、桌面小组件、Spotlight 全局检索与桌面智能收纳中心。
 
+[![Website](https://img.shields.io/badge/官网直接下载-www.rainyfun.com-0A84FF?style=flat-square)](https://www.rainyfun.com)
 [![Version](https://img.shields.io/badge/version-v1.0.1-0A84FF?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](#安装与使用)
 [![Tech](https://img.shields.io/badge/C%2B%2B20-Win32%20%C2%B7%20Direct2D-5C2D91?style=flat-square)](#从源码构建与打包)
 [![License](https://img.shields.io/badge/license-MIT-34C759?style=flat-square)](LICENSE)
 
-[核心特性](#核心特性) · [安装与使用](#安装与使用) · [默认快捷键](#默认快捷键) · [命令行参数](#命令行参数与故障恢复) · [源码构建](#从源码构建与打包) · [参与贡献](CONTRIBUTING.md)
+[官网直接下载](https://www.rainyfun.com) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [默认快捷键](#默认快捷键) · [命令行参数](#命令行参数与故障恢复) · [源码构建](#从源码构建与打包) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -109,6 +110,9 @@
 > [!NOTE]
 > **测试状态与反馈邀请**：DeskGrid 已在 Windows 10 x64 与 Windows 11 x64 (Build 26300) 完成实机测试（涵盖任务栏无残留隐藏、XAML 托盘 `IconSnapshot` 与原生右键菜单、通知接管及桌面收纳/系统图标可逆隐藏）。诚挚欢迎更多朋友在更多 Windows 11 版本、多屏、高分屏与第三方软件环境下参与测试，并通过 [GitHub Issues](https://github.com/rainyfun/deskgrid-dock/issues) 提交问题反馈与改进建议！
 
+> [!TIP]
+> **不想自己编译打包？** 直接前往官方网站 **[www.rainyfun.com](https://www.rainyfun.com)** 即可下载开箱即用的便携版或安装包。
+
 ### 方式一：便携免安装
 
 直接双击运行发布包中的 `DeskGrid-v1.0.1.exe` 即可启动。
@@ -194,6 +198,8 @@ DeskGrid.exe --smoke
 ---
 
 ## 从源码构建与打包
+
+> 若仅需使用软件而无需自行编译，可直接前往 **[www.rainyfun.com](https://www.rainyfun.com)** 下载成品。
 
 ### 前置依赖
 
