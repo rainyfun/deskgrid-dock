@@ -5,20 +5,20 @@
 
 $ErrorActionPreference = 'Stop'
 $appName = 'DeskGrid'
-$appVersion = '1.0.0'
+$appVersion = '1.0.1'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\DeskGrid'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Locate packaged exe (prefer DeskGrid-v1.0.0.exe, fallback DeskGrid.exe)
-$srcExe = Join-Path $scriptDir 'DeskGrid-v1.0.0.exe'
+# Locate packaged exe (prefer DeskGrid-v1.0.1.exe, fallback DeskGrid.exe)
+$srcExe = Join-Path $scriptDir 'DeskGrid-v1.0.1.exe'
 if (-not (Test-Path $srcExe)) {
   $srcExe = Join-Path $scriptDir 'DeskGrid.exe'
 }
 if (-not (Test-Path $srcExe)) {
-  $srcExe = Join-Path (Split-Path -Parent $scriptDir) 'release\DeskGrid-v1.0.0.exe'
+  $srcExe = Join-Path (Split-Path -Parent $scriptDir) 'release\DeskGrid-v1.0.1.exe'
 }
 if (-not (Test-Path $srcExe)) {
-  throw "未找到 DeskGrid-v1.0.0.exe，请将安装包解压到同一目录后再运行。"
+  throw "未找到 DeskGrid-v1.0.1.exe，请将安装包解压到同一目录后再运行。"
 }
 
 $dstExe = Join-Path $installDir 'DeskGrid.exe'
@@ -66,7 +66,7 @@ foreach ($lnkPath in $lnkTargets) {
   $lnk.TargetPath = $dstExe
   $lnk.WorkingDirectory = $installDir
   $lnk.IconLocation = "$dstExe,0"
-  $lnk.Description = 'DeskGrid v1.0.0'
+  $lnk.Description = 'DeskGrid v1.0.1'
   $lnk.Save()
 }
 

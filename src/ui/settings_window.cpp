@@ -1580,7 +1580,7 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     brush_->SetColor(fg);
     rt->DrawTextW(heroTitle, static_cast<UINT32>(wcslen(heroTitle)), fontHeroTitle_.Get(),
                   D2D1::RectF(hero.left + 84.0f, hero.top + 16.0f, hero.right - 16.0f, hero.top + 40.0f), brush_.Get());
-    const wchar_t* heroSub = L"版本 v1.0.0 · 纯原生 Win32 + Direct2D";
+    const wchar_t* heroSub = L"版本 v1.0.1 · 纯原生 Win32 + Direct2D";
     brush_->SetColor(muted);
     rt->DrawTextW(heroSub, static_cast<UINT32>(wcslen(heroSub)), fontRowSub_.Get(),
                   D2D1::RectF(hero.left + 84.0f, hero.top + 40.0f, hero.right - 16.0f, hero.top + 58.0f), brush_.Get());
@@ -1629,7 +1629,7 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     swprintf_s(runtimeBuf, L"%.0fHz · %.1f MB", hz > 0.0 ? hz : 200.0, mb);
 
     const wchar_t* envTitles[3] = {L"当前版本", L"核心架构", L"实时运行状态"};
-    const wchar_t* envVals[3]   = {L"v1.0.0", L"C++20 · Win32 · Direct2D（零 Electron）", runtimeBuf};
+    const wchar_t* envVals[3]   = {L"v1.0.1", L"C++20 · Win32 · Direct2D（零 Electron）", runtimeBuf};
     for (int i = 0; i < 3; ++i) {
         const float y0 = envCard.top + i * 44.0f;
         if (i > 0) {
@@ -1861,7 +1861,7 @@ void SettingsWindow::Render(bool updateWindow) {
         brush_->SetColor(fg);
         rt->DrawTextW(L"DeskGrid 设置", 11, fontBrand_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 17.0f, sb.right - 8.0f, sb.top + 34.0f), brush_.Get());
         brush_->SetColor(muted);
-        rt->DrawTextW(L"v1.0.0", 6, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
+        rt->DrawTextW(L"v1.0.1", 6, fontBrandSub_.Get(), D2D1::RectF(sb.left + 53.0f, sb.top + 34.0f, sb.right - 8.0f, sb.top + 48.0f), brush_.Get());
 
         // Sidebar 8 category tabs
         const SettingsTab tabs[8] = {

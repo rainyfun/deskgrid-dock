@@ -26,6 +26,7 @@
 #include "gfx/d2d_context.h"
 #include "sys/desktop_organizer.h"
 #include "sys/file_index.h"
+#include "sys/notification_center.h"
 #include "sys/system_status.h"
 #include "sys/taskbar_shield.h"
 #include "ui/dock_window.h"
@@ -34,6 +35,7 @@
 #include "ui/glass_confirm_dialog.h"
 #include "ui/group_drawer_popup.h"
 #include "ui/menubar_window.h"
+#include "ui/notification_banner.h"
 #include "ui/organizer_popup.h"
 #include "ui/settings_window.h"
 #include "ui/spotlight_window.h"
@@ -200,6 +202,7 @@ int RunRenderMenuBarPreview(
     else if (popupName == L"clock") popup = dg::MenuBarPopup::Clock;
     else if (popupName == L"weather") popup = dg::MenuBarPopup::Weather;
     else if (popupName == L"power") popup = dg::MenuBarPopup::Power;
+    else if (popupName == L"notifications") popup = dg::MenuBarPopup::Notifications;
     else if (popupName == L"none") popup = dg::MenuBarPopup::None;
 
     dg::MenuBarCallbacks cbs;
@@ -225,10 +228,16 @@ void ApplyLaunchAtLogin(bool enable) {
     // Always remove stale duplicate entry if present.
     RegDeleteValueW(hKey, L"DeskGridDock");
     if (enable) {
-        wchar_t exePath[MAX_PATH * 2]{};
-        const DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
-        if (len > 0 && len < std::size(exePath)) {
-            const std::wstring quoted = L"\"" + std::wstring(exePath, len) + L"\"";
+        std::wstring livePath = dg::DesktopOrganizer::Instance().CurrentSelfExeDiskPath();
+        if (livePath.empty()) {
+            wchar_t exePath[MAX_PATH * 2]{};
+            const DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+            if (len > 0 && len < std::size(exePath)) {
+                livePath.assign(exePath, len);
+            }
+        }
+        if (!livePath.empty()) {
+            const std::wstring quoted = L"\"" + livePath + L"\"";
             RegSetValueExW(
                 hKey, L"DeskGridDockNative", 0, REG_SZ,
                 reinterpret_cast<const BYTE*>(quoted.c_str()),
@@ -302,10 +311,16 @@ void PerformCleanUninstallArtifacts(const std::string& organizeStorageDir, bool 
 
     // 6. Optionally schedule delayed self-deletion after this process exits.
     if (scheduleSelfDelete) {
-        wchar_t exeBuf[MAX_PATH * 2]{};
-        const DWORD len = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
-        if (len > 0 && len < std::size(exeBuf)) {
-            const std::filesystem::path exePath(std::wstring(exeBuf, len));
+        std::wstring livePath = dg::DesktopOrganizer::Instance().CurrentSelfExeDiskPath();
+        if (livePath.empty()) {
+            wchar_t exeBuf[MAX_PATH * 2]{};
+            const DWORD len = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
+            if (len > 0 && len < std::size(exeBuf)) {
+                livePath.assign(exeBuf, len);
+            }
+        }
+        if (!livePath.empty()) {
+            const std::filesystem::path exePath(livePath);
             bool isInstalledLayout = false;
             std::filesystem::path installDir;
 
@@ -345,6 +360,13 @@ void PerformCleanUninstallArtifacts(const std::string& organizeStorageDir, bool 
 constexpr int kHotkeyOpenSettings = 1;
 constexpr int kHotkeyDockReveal = 2;
 constexpr int kHotkeySpotlight = 3;
+
+LRESULT CALLBACK NotifyHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (dg::NotificationCenter::Instance().HandleHostMessage(msg, wParam, lParam)) {
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
 
 bool ParseHotkeyString(const std::string& spec, UINT& outMods, UINT& outVk) {
     outMods = 0;
@@ -511,6 +533,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool renderWidgetsPreview = false;
     bool renderSpotlightPreview = false;
     bool renderConfirmPreview = false;
+    bool renderNotifPreview = false;
     bool previewFolderSplit = false;
     bool previewEmptyBar = false;
     bool restoreDesktopAndExit = false;
@@ -560,6 +583,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 previewPath = argv[++i];
             } else if (arg == L"--render-confirm-preview" && i + 1 < argc) {
                 renderConfirmPreview = true;
+                previewPath = argv[++i];
+            } else if (arg == L"--render-notif-preview" && i + 1 < argc) {
+                renderNotifPreview = true;
                 previewPath = argv[++i];
             } else if (arg == L"--folder") {
                 previewFolderSplit = true;
@@ -652,7 +678,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (restoreDesktopAndExit) {
         dg::DesktopOrganizer::Instance().LoadManifest();
-        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop(/*allowElevation=*/false);
         dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
         WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}}.dump() + "\n");
         if (comOwned) OleUninitialize();
@@ -672,7 +698,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         dg::AppConfig cleanCfg;
         dg::ConfigStore::LoadReadOnly(dg::ConfigStore::ResolveReadableConfigPath(), cleanCfg);
         dg::DesktopOrganizer::Instance().LoadManifest();
-        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop(/*allowElevation=*/false);
         PerformCleanUninstallArtifacts(cleanCfg.settings.organizeStorageDir, selfDeleteOnClean);
         WriteStdoutLine(nlohmann::json{{"ok", true}, {"restored", restored}, {"selfDelete", selfDeleteOnClean}}.dump() + "\n");
         if (comOwned) OleUninitialize();
@@ -735,6 +761,41 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    if (renderNotifPreview) {
+        int rc = 2;
+        {
+            dg::D2DContext ctx;
+            if (SUCCEEDED(ctx.Initialize())) {
+                dg::AppNotification n1;
+                n1.id = 1; n1.appId = L"qq"; n1.appName = L"QQ"; n1.title = L"W.";
+                n1.body = L"下午 3 点评审会材料发你了，查收一下"; n1.exeStem = L"qq";
+                n1.avatarPath = L"D:\\Tencent\\Tencent Files\\3054293947\\nt_qq\\nt_data\\avatar\\user\\00\\s_00730894c0ea6c96f32eb19b2da76ff0";
+                n1.appExePath = L"D:\\Tencent\\QQ\\QQ.exe";
+                n1.timestamp = std::chrono::system_clock::now();
+                n1.count = 3; n1.unread = true; n1.isFlashOnly = false;
+
+                dg::AppNotification n2;
+                n2.id = 2; n2.appId = L"qq"; n2.appName = L"QQ"; n2.title = L"研发协作群";
+                n2.body = L"无发送者头像时自动使用真实 QQ 应用图标"; n2.exeStem = L"qq";
+                n2.appExePath = L"D:\\Tencent\\QQ\\QQ.exe";
+                n2.timestamp = std::chrono::system_clock::now() - std::chrono::seconds(90);
+                n2.count = 1; n2.unread = true; n2.isFlashOnly = false;
+
+                dg::AppNotification n3;
+                n3.id = 3; n3.appId = L"system"; n3.appName = L"系统通知"; n3.title = L"提醒";
+                n3.body = L"无头像也无图标文件时使用中性玻璃铃铛"; n3.exeStem = L"nonexistent_app_xyz";
+                n3.timestamp = std::chrono::system_clock::now() - std::chrono::minutes(4);
+                n3.count = 1; n3.unread = true; n3.isFlashOnly = false;
+                dg::NotificationBannerWindow nb;
+                const bool saved = nb.RenderPreview(ctx, hInstance, forceDark, {n1, n2, n3}, previewPath);
+                WriteStdoutLine(nlohmann::json{{"ok", saved}}.dump() + "\n");
+                rc = saved ? 0 : 5;
+            }
+        }
+        if (comOwned) OleUninitialize();
+        return rc;
+    }
+
     dg::SingleInstance single;
     if (!single.IsPrimary()) {
         if (comOwned) OleUninitialize();
@@ -742,7 +803,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     SetUnhandledExceptionFilter(DeskGridUnhandledExceptionFilter);
-    dg::Logger::Instance().Info("DeskGrid v1.0.0 starting");
+    dg::Logger::Instance().Info("DeskGrid v1.0.1 starting");
 
     // 1. Recover any orphaned taskbar backup and AppBar from an abnormal prior exit.
     dg::TaskbarShield::Instance().RecoverOrphanBackupOnBoot();
@@ -770,7 +831,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Pre-organize desktop BEFORE initializing/showing Dock so it renders once with final icons (no flash or double-reload).
     if (dg::DesktopOrganizer::Instance().ShouldRestoreOrganizedOnStartup()) {
         dg::DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(false);
-        const int organized = dg::DesktopOrganizer::Instance().OrganizeDesktopAll(cfg.settings.organizeStorageDir);
+        const int organized = dg::DesktopOrganizer::Instance().OrganizeDesktopAll(cfg.settings.organizeStorageDir, /*allowElevation=*/false);
         if (organized > 0) {
             const auto pinnedIds = dg::DesktopOrganizer::Instance().TakeSnapshotPinnedIds();
             bool itemsChanged = false;
@@ -807,6 +868,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::SettingsWindow settingsWin(ctx);
     dg::DesktopWidgetsManager widgets(ctx);
     dg::SpotlightWindow spotlightWin(ctx);
+    dg::NotificationBannerWindow notifBanner;
+
+    WNDCLASSEXW notifyWc{};
+    notifyWc.cbSize = sizeof(notifyWc);
+    notifyWc.lpfnWndProc = NotifyHostWndProc;
+    notifyWc.hInstance = hInstance;
+    notifyWc.lpszClassName = L"DeskGridNotifyHostClass";
+    RegisterClassExW(&notifyWc);
+    HWND notifyHostHwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        notifyWc.lpszClassName, L"DeskGridNotifyHost",
+        WS_POPUP, 0, 0, 0, 0,
+        nullptr, nullptr, hInstance, nullptr);
 
     dg::MenuBarCallbacks menuCbs;
     auto applyGlobalHotkeys = [&]() {
@@ -839,6 +913,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             settingsWin.UpdateTheme(dock.IsDarkTheme());
             settingsWin.UpdateSettingsSnapshot(cfg.settings);
             spotlightWin.UpdateTheme(dock.IsDarkTheme());
+            dg::NotificationCenter::Instance().SetCustomNotificationsEnabled(cfg.settings.customNotificationsEnabled);
+            dg::NotificationCenter::Instance().SetBadgeEnabled(cfg.settings.dockBadgeEnabled);
+            dg::NotificationCenter::Instance().SetDoNotDisturb(cfg.settings.doNotDisturb);
+            notifBanner.SetDarkTheme(dock.IsDarkTheme());
         }
     };
 
@@ -903,7 +981,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 menubar.SetDarkTheme(curDark, true);
                 widgets.SetDarkTheme(curDark, true);
                 settingsWin.UpdateTheme(curDark);
+                notifBanner.SetDarkTheme(curDark);
             }
+            dg::NotificationCenter::Instance().SetCustomNotificationsEnabled(cfg.settings.customNotificationsEnabled);
+            dg::NotificationCenter::Instance().SetBadgeEnabled(cfg.settings.dockBadgeEnabled);
+            dg::NotificationCenter::Instance().SetDoNotDisturb(cfg.settings.doNotDisturb);
             if (cfg.settings.desktopWidgetsEnabled != prevWidgets) {
                 widgets.SetEnabled(cfg.settings.desktopWidgetsEnabled);
             }
@@ -1247,11 +1329,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         widgets.SetDarkTheme(isDark, true);
         settingsWin.UpdateTheme(isDark);
         spotlightWin.UpdateTheme(isDark);
+        notifBanner.SetDarkTheme(isDark);
     };
     menuCbs.onHideTaskbarChanged = [&](bool hide) {
         cfg.settings.hideTaskbar = hide;
         dg::TaskbarShield::Instance().SetHidden(hide);
         settingsWin.UpdateSettingsSnapshot(cfg.settings);
+    };
+    menuCbs.onDndChanged = [&](bool dnd) {
+        cfg.settings.doNotDisturb = dnd;
+        if (dnd) notifBanner.ClearAll();
+        syncFromDock();
+        dg::ConfigStore::SaveToPath(dg::ConfigStore::DefaultNativeBackupConfigPath(), cfg);
     };
     menuCbs.onReloadConfig = reloadAll;
     menuCbs.onOpenSettings = openSettings;
@@ -1308,6 +1397,46 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     dg::DesktopOrganizer::Instance().SetRestoreLifecycleCallbacks(
         [&]() { widgets.BeginOrganizerRestore(); },
         [&](int restored) { widgets.EndOrganizerRestore(restored > 0); });
+
+    // Start verified Windows 10 Notification takeover + Dock unread badges.
+    notifBanner.Create(ctx, hInstance, dock.IsDarkTheme());
+    notifBanner.SetOnActivate([](const dg::AppNotification& n) {
+        dg::NotificationCenter::Instance().ActivateNotification(n);
+    });
+    dg::NotificationCenter::Instance().SetCustomNotificationsEnabled(cfg.settings.customNotificationsEnabled);
+    dg::NotificationCenter::Instance().SetBadgeEnabled(cfg.settings.dockBadgeEnabled);
+    dg::NotificationCenter::Instance().SetDoNotDisturb(cfg.settings.doNotDisturb);
+    dg::NotificationCenter::Instance().SetAppPathResolver([&](const std::wstring& exeStem) -> std::wstring {
+        const std::wstring want = dg::NotificationCenter::NormalizeKey(exeStem);
+        if (want.empty()) return {};
+        for (const auto& it : dock.CurrentItems()) {
+            const std::wstring wPath = dg::AppLauncher::Utf8ToWide(it.path);
+            const std::wstring wName = dg::AppLauncher::Utf8ToWide(it.name);
+            if (dg::NotificationCenter::NormalizeKey(wPath) == want ||
+                dg::NotificationCenter::NormalizeKey(wName) == want) {
+                return wPath;
+            }
+        }
+        return {};
+    });
+    dg::NotificationCenter::Instance().SetCallbacks(
+        [&](const dg::AppNotification& n) {
+            if (cfg.settings.customNotificationsEnabled &&
+                !dg::NotificationCenter::Instance().IsDoNotDisturb()) {
+                notifBanner.PushNotification(n);
+                dock.TriggerBadgeBounceForApp(!n.exeStem.empty() ? n.exeStem : n.appName);
+            }
+        },
+        [&]() {
+            dock.RefreshNotificationBadges();
+            if (menubar.Handle()) {
+                menubar.RefreshStateAndDraw(true);
+            }
+        });
+    if (notifyHostHwnd) {
+        dg::NotificationCenter::Instance().Start(notifyHostHwnd);
+    }
+
     applyGlobalHotkeys();
     dg::FileIndex::Instance().Configure(cfg.settings.indexDrives, cfg.settings.indexExcludedDirs);
     dg::FileIndex::Instance().StartBackgroundScan();
@@ -1377,8 +1506,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
     };
 
+    auto isAnyAnimating = [&]() {
+        return dock.IsAnimating() || notifBanner.IsAnimating();
+    };
+
     while (running) {
-        if (!dock.IsAnimating()) {
+        if (!isAnyAnimating()) {
             const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
             if (gm <= 0) break;
             if (msg.message == WM_HOTKEY) {
@@ -1412,14 +1545,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         const double dt = std::chrono::duration<double>(frameStart - lastTick).count();
         lastTick = frameStart;
 
-        dock.StepFrame(dt);
+        if (dock.IsAnimating()) dock.StepFrame(dt);
+        if (notifBanner.IsAnimating()) notifBanner.StepAnimation(dt);
 
-        if (dock.IsAnimating()) {
+        if (isAnyAnimating()) {
             const int divisor = (std::max)(1, dock.EffectiveDivisor());
             bool synced = false;
             if (dock.ShouldUseDwmFlush()) {
                 synced = true;
-                for (int k = 0; k < divisor && running && dock.IsAnimating(); ++k) {
+                for (int k = 0; k < divisor && running && isAnyAnimating(); ++k) {
                     if (FAILED(DwmFlush())) {
                         synced = false;
                         break;
@@ -1441,7 +1575,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     }
                 }
             }
-            if (!synced && running && dock.IsAnimating()) {
+            if (!synced && running && isAnyAnimating()) {
                 const double workSec = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - frameStart).count();
                 const double budgetSec = 1.0 / (std::max)(1.0, dock.TargetRefreshHz());
@@ -1454,6 +1588,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CloseHandle(waitTimer);
     }
 
+    // Strict shutdown teardown order: destroy notification banner & restore native Toast window FIRST.
+    notifBanner.Destroy();
+    dg::NotificationCenter::Instance().Stop();
+    if (notifyHostHwnd) {
+        DestroyWindow(notifyHostHwnd);
+        notifyHostHwnd = nullptr;
+    }
     UnregisterHotKey(nullptr, kHotkeyOpenSettings);
     UnregisterHotKey(nullptr, kHotkeyDockReveal);
     UnregisterHotKey(nullptr, kHotkeySpotlight);
@@ -1465,9 +1606,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     widgets.Destroy();
     menubar.Destroy();
     dg::TaskbarShield::Instance().Restore();
-    if (!dg::DesktopOrganizer::Instance().Entries().empty()) {
+    if (!dg::DesktopOrganizer::Instance().Entries().empty() ||
+        dg::DesktopOrganizer::Instance().HasHiddenSystemIcons()) {
         const auto exitEntries = dg::DesktopOrganizer::Instance().Entries();
-        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop();
+        const int restored = dg::DesktopOrganizer::Instance().RestoreAllToDesktop(/*allowElevation=*/false);
         if (!cleanUninstallOnExit) {
             if (restored > 0) {
                 dock.PurgeOrganizedItems(exitEntries);

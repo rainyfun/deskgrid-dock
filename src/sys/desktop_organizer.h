@@ -39,6 +39,12 @@ struct SessionRecord {
     bool pinnedToDock = false;
 };
 
+struct HiddenSystemIconBackup {
+    std::string clsid;
+    bool existed = false;
+    uint32_t originalValue = 0;
+};
+
 class DesktopOrganizer {
 public:
     static DesktopOrganizer& Instance();
@@ -77,6 +83,7 @@ public:
     size_t CountByCustomGroup(const std::string& groupName) const;
     const OrganizedEntry* FindById(const std::string& id) const;
     const OrganizedEntry* FindByArchivedPath(const std::wstring& path) const;
+    std::wstring CurrentSelfExeDiskPath() const;
 
     bool AddCustomGroup(const std::string& groupName);
     bool RenameCustomGroup(const std::string& oldName, const std::string& newName);
@@ -87,7 +94,7 @@ public:
     bool ReorderEntriesByIds(const std::vector<std::string>& orderedIds);
     bool ReorderCustomGroup(size_t fromIdx, size_t toIdx);
 
-    int OrganizeDesktopAll(const std::string& configuredStorageDir);
+    int OrganizeDesktopAll(const std::string& configuredStorageDir, bool allowElevation = true);
     bool ArchiveSinglePath(
         const std::wstring& srcPath,
         const std::string& configuredStorageDir,
@@ -124,7 +131,10 @@ public:
     bool RenameEntryById(const std::string& id, const std::wstring& newFileName);
     bool RegisterExistingArchivedPath(const std::wstring& archivedPath);
 
-    int RestoreAllToDesktop();
+    int RestoreAllToDesktop(bool allowElevation = true);
+    bool HideSystemDesktopIcons();
+    bool RestoreSystemDesktopIcons();
+    bool HasHiddenSystemIcons() const { return systemIconsHidden_; }
     // Ids of entries re-pinned from the last-session snapshot; caller adds them to the Dock.
     std::vector<std::string> TakeSnapshotPinnedIds();
     const std::vector<SessionRecord>& LastSession() const { return lastSession_; }
@@ -151,6 +161,8 @@ private:
     std::vector<std::string> customGroups_;
     std::vector<std::string> dockPinnedGroups_;
     bool restoreOrganizedOnStartup_ = false;
+    bool systemIconsHidden_ = false;
+    std::vector<HiddenSystemIconBackup> systemIconBackups_;
     std::vector<SessionRecord> lastSession_;
     std::vector<std::string> snapshotPinnedIds_;
     std::function<void()> onBeforeRestore_;

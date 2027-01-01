@@ -1,4 +1,6 @@
 #include "ui/dock_window.h"
+#include "sys/notification_center.h"
+#include <cwctype>
 
 #include <d2d1helper.h>
 #include <dwmapi.h>
@@ -856,7 +858,7 @@ struct DockRenameModalState {
         IDWriteFactory* dw = ctx ? ctx->DWriteFactory() : nullptr;
         if (!rt || !dw) return;
         if (!brush) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
-        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha) {
+        auto makeFmt = [&](ComPtr<IDWriteTextFormat>& out, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ha, bool ellipsis = false) {
             if (out) return;
             dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
                                  DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out);
@@ -864,10 +866,18 @@ struct DockRenameModalState {
                 out->SetTextAlignment(ha);
                 out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if (ellipsis) {
+                    DWRITE_TRIMMING trim{};
+                    trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                    ComPtr<IDWriteInlineObject> ell;
+                    if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(out.Get(), &ell)) && ell) {
+                        out->SetTrimming(&trim, ell.Get());
+                    }
+                }
             }
         };
-        makeFmt(fontTitle, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-        makeFmt(fontSub, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        makeFmt(fontTitle, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        makeFmt(fontSub, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
         makeFmt(fontInput, 13.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
         makeFmt(fontBtn, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -904,12 +914,12 @@ struct DockRenameModalState {
 
         brush->SetColor(fg);
         rt->DrawTextW(titleText.c_str(), static_cast<UINT32>(titleText.size()), fontTitle.Get(),
-                      D2D1::RectF(card.left + 16.0f, card.top + 16.0f, card.right - 16.0f, card.top + 42.0f),
-                      brush.Get());
+                      D2D1::RectF(card.left + 22.0f, card.top + 16.0f, card.right - 22.0f, card.top + 42.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         brush->SetColor(muted);
         rt->DrawTextW(subtitleText.c_str(), static_cast<UINT32>(subtitleText.size()), fontSub.Get(),
-                      D2D1::RectF(card.left + 16.0f, card.top + 40.0f, card.right - 16.0f, card.top + 60.0f),
-                      brush.Get());
+                      D2D1::RectF(card.left + 22.0f, card.top + 40.0f, card.right - 22.0f, card.top + 60.0f),
+                      brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         inputRect = D2D1::RectF(card.left + 22.0f, card.top + 68.0f, card.right - 22.0f, card.top + 104.0f);
         brush->SetColor(isDark ? ColorFromRgba(255, 255, 255, 0.09f) : ColorFromRgba(255, 255, 255, 0.96f));
@@ -1320,6 +1330,7 @@ struct WindowSwitcherPopup {
     std::string cachedFallbackId;
     std::wstring appName;
     std::vector<AppWindowInfo> windows;
+    std::vector<AccountBadgeInfo> rowBadges;
     std::vector<ComPtr<ID2D1Bitmap>> rowBitmaps;
     ComPtr<ID2D1Bitmap> fallbackBitmap;
     int hoverRow = -1;
@@ -1331,12 +1342,14 @@ struct WindowSwitcherPopup {
     D2D1_RECT_F footerRect{};
     std::vector<D2D1_RECT_F> rowRects;
     std::vector<D2D1_RECT_F> closeRects;
+    float curCardW = kCardW;
     float arrowX = kShadowPad + kCardW * 0.5f;
     float winW = kCardW + kShadowPad * 2.0f;
     float winH = 180.0f;
 
     std::function<void()> onNewWindow;
     std::function<void(size_t rowIdx)> onRequestRenameRow;
+    std::function<void(const AppWindowInfo&)> onRowActivated;
     std::function<void()> onMouseEnter;
     std::function<void()> onMouseLeave;
     std::function<void()> onDismiss;
@@ -1347,6 +1360,8 @@ struct WindowSwitcherPopup {
     ComPtr<IDWriteTextFormat> fontBtn;
     ComPtr<IDWriteTextFormat> fontRow;
     ComPtr<IDWriteTextFormat> fontRowBold;
+    ComPtr<IDWriteTextFormat> fontPreview;
+    ComPtr<IDWriteTextFormat> fontUnreadPill;
     ComPtr<IDWriteTextFormat> fontTag;
     ComPtr<IDWriteTextFormat> fontHint;
     ComPtr<IDWriteTextFormat> fontClose;
@@ -1357,6 +1372,7 @@ struct WindowSwitcherPopup {
         visible = false;
         mouseInside = false;
         trackingLeave = false;
+        rowBadges.clear();
         rowBitmaps.clear();
         fallbackBitmap.Reset();
         cachedFallbackId.clear();
@@ -1366,6 +1382,8 @@ struct WindowSwitcherPopup {
         fontBtn.Reset();
         fontRow.Reset();
         fontRowBold.Reset();
+        fontPreview.Reset();
+        fontUnreadPill.Reset();
         fontTag.Reset();
         fontHint.Reset();
         fontClose.Reset();
@@ -1406,6 +1424,8 @@ struct WindowSwitcherPopup {
         makeFmt(fontBtn, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontRow, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
         makeFmt(fontRowBold, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        makeFmt(fontPreview, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        makeFmt(fontUnreadPill, 10.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontTag, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontHint, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
         makeFmt(fontClose, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1428,10 +1448,18 @@ struct WindowSwitcherPopup {
 
     void ComputeLayout() {
         const size_t nRows = (std::min)(windows.size(), kMaxRows);
-        const float cardH = kPad + kHeaderH + 1.0f + 5.0f + static_cast<float>(nRows) * kRowH + 4.0f + kFooterH + kPad * 0.5f;
-        winW = kCardW + kShadowPad * 2.0f;
+        bool anyUnread = false;
+        float rowsH = 0.0f;
+        for (size_t i = 0; i < nRows; ++i) {
+            const bool hasBadge = (i < rowBadges.size() && rowBadges[i].HasBadge());
+            if (hasBadge) anyUnread = true;
+            rowsH += hasBadge ? 46.0f : kRowH;
+        }
+        curCardW = anyUnread ? 310.0f : kCardW;
+        const float cardH = kPad + kHeaderH + 1.0f + 5.0f + rowsH + 4.0f + kFooterH + kPad * 0.5f;
+        winW = curCardW + kShadowPad * 2.0f;
         winH = cardH + kShadowPad * 2.0f + kArrowH;
-        cardRect = D2D1::RectF(kShadowPad, kShadowPad - 2.0f, kShadowPad + kCardW, kShadowPad - 2.0f + cardH);
+        cardRect = D2D1::RectF(kShadowPad, kShadowPad - 2.0f, kShadowPad + curCardW, kShadowPad - 2.0f + cardH);
 
         newBtnRect = D2D1::RectF(cardRect.right - kPad - 52.0f, cardRect.top + kPad + 4.0f,
                                  cardRect.right - kPad, cardRect.top + kPad + 28.0f);
@@ -1442,11 +1470,13 @@ struct WindowSwitcherPopup {
         closeRects.reserve(nRows);
         float y = cardRect.top + kPad + kHeaderH + 6.0f;
         for (size_t i = 0; i < nRows; ++i) {
-            D2D1_RECT_F rr = D2D1::RectF(cardRect.left + kPad, y, cardRect.right - kPad, y + kRowH - 2.0f);
+            const bool hasBadge = (i < rowBadges.size() && rowBadges[i].HasBadge());
+            const float rh = hasBadge ? 46.0f : kRowH;
+            D2D1_RECT_F rr = D2D1::RectF(cardRect.left + kPad, y, cardRect.right - kPad, y + rh - 2.0f);
             rowRects.push_back(rr);
-            const float cy = (rr.top + rr.bottom) * 0.5f;
+            const float cy = hasBadge ? (rr.top + 14.0f) : ((rr.top + rr.bottom) * 0.5f);
             closeRects.push_back(D2D1::RectF(rr.right - 26.0f, cy - 11.0f, rr.right - 4.0f, cy + 11.0f));
-            y += kRowH;
+            y += rh;
         }
         footerRect = D2D1::RectF(cardRect.left + kPad, y + 3.0f, cardRect.right - kPad, y + 3.0f + kFooterH);
     }
@@ -1579,23 +1609,34 @@ struct WindowSwitcherPopup {
                      D2D1::Point2F(cardRect.right - kPad - 4.0f, sepY), brush.Get(), 1.0f);
 
         // 4. Window rows
+        const D2D1_COLOR_F appleRed = ColorFromRgba(255, 59, 48, 1.0f);
         for (size_t i = 0; i < rowRects.size() && i < windows.size(); ++i) {
             const auto& w = windows[i];
             const auto& rr = rowRects[i];
             const auto& cr = closeRects[i];
             const bool isHov = (static_cast<int>(i) == hoverRow);
+            const bool hasBadge = (i < rowBadges.size() && rowBadges[i].HasBadge());
+            const AccountBadgeInfo badge = hasBadge ? rowBadges[i] : AccountBadgeInfo{};
 
             if (isHov) {
                 brush->SetColor(isDark ? ColorFromRgba(96, 165, 250, 0.20f) : ColorFromRgba(0, 122, 255, 0.12f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f, 9.0f), brush.Get());
+            } else if (hasBadge) {
+                brush->SetColor(ColorFromRgba(255, 59, 48, isDark ? 0.14f : 0.07f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f, 9.0f), brush.Get());
             } else if (w.isForeground) {
                 brush->SetColor(isDark ? ColorFromRgba(59, 130, 246, 0.15f) : ColorFromRgba(0, 122, 255, 0.08f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f, 9.0f), brush.Get());
             }
 
-            const float midY = (rr.top + rr.bottom) * 0.5f;
+            const float midY = hasBadge ? (rr.top + 14.5f) : ((rr.top + rr.bottom) * 0.5f);
             const float dotX = rr.left + 13.0f;
-            if (w.isForeground) {
+            if (hasBadge) {
+                brush->SetColor(ColorFromRgba(255, 59, 48, 0.25f));
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 6.2f, 6.2f), brush.Get());
+                brush->SetColor(appleRed);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 3.6f, 3.6f), brush.Get());
+            } else if (w.isForeground) {
                 brush->SetColor(ColorFromRgba(0, 122, 255, isDark ? 0.28f : 0.18f));
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, midY), 6.2f, 6.2f), brush.Get());
                 brush->SetColor(appleBlue);
@@ -1623,7 +1664,26 @@ struct WindowSwitcherPopup {
             const float textLeft = iconLeft + kRowIconSz + 8.0f;
 
             float rightLimit = (isHov && !w.isTrayOnly) ? (cr.left - 4.0f) : (rr.right - 8.0f);
-            if (w.isTrayOnly || w.minimized) {
+            if (hasBadge) {
+                std::wstring pillTxt;
+                float pillW = 20.0f;
+                if (badge.count > 0) {
+                    pillTxt = badge.count > 99 ? L"99+" : std::to_wstring(badge.count);
+                    pillW = badge.count > 99 ? 30.0f : (badge.count > 9 ? 24.0f : 18.0f);
+                } else {
+                    pillTxt = L"新消息";
+                    pillW = 42.0f;
+                }
+                const D2D1_RECT_F pillRc = D2D1::RectF(rightLimit - pillW, midY - 9.0f, rightLimit, midY + 9.0f);
+                brush->SetColor(appleRed);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(pillRc, 9.0f, 9.0f), brush.Get());
+                brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+                if (fontUnreadPill) {
+                    rt->DrawTextW(pillTxt.c_str(), static_cast<UINT32>(pillTxt.size()), fontUnreadPill.Get(), pillRc, brush.Get());
+                }
+                rightLimit = pillRc.left - 6.0f;
+            }
+            if (!hasBadge && (w.isTrayOnly || w.minimized)) {
                 const wchar_t* tagText = w.isTrayOnly ? L"后台" : L"最小化";
                 const UINT32 tagLen = w.isTrayOnly ? 2u : 3u;
                 const float tagW = w.isTrayOnly ? 32.0f : 40.0f;
@@ -1637,7 +1697,7 @@ struct WindowSwitcherPopup {
 
             const bool hasAlias = !w.customAlias.empty();
             const std::wstring& displayLabel = hasAlias ? w.customAlias : w.title;
-            IDWriteTextFormat* fmt = hasAlias ? fontRowBold.Get() : fontRow.Get();
+            IDWriteTextFormat* fmt = (hasAlias || hasBadge) ? fontRowBold.Get() : fontRow.Get();
 
             float labelRight = rightLimit;
             if (hasAlias && rightLimit - textLeft > 56.0f && ctx && ctx->DWriteFactory() && fmt) {
@@ -1660,12 +1720,34 @@ struct WindowSwitcherPopup {
                 labelRight = chipLeft - 4.0f;
             }
 
-            brush->SetColor((!hasAlias && (w.minimized || w.isTrayOnly))
+            brush->SetColor((!hasAlias && !hasBadge && (w.minimized || w.isTrayOnly))
                 ? (isDark ? ColorFromRgba(248, 250, 252, 0.66f) : ColorFromRgba(15, 23, 42, 0.62f))
                 : fg);
+            const D2D1_RECT_F titleRc = hasBadge
+                ? D2D1::RectF(textLeft, rr.top + 3.0f, (std::max)(textLeft + 10.0f, labelRight), rr.top + 25.0f)
+                : D2D1::RectF(textLeft, rr.top, (std::max)(textLeft + 10.0f, labelRight), rr.bottom);
             rt->DrawTextW(displayLabel.c_str(), static_cast<UINT32>(displayLabel.size()), fmt,
-                          D2D1::RectF(textLeft, rr.top, (std::max)(textLeft + 10.0f, labelRight), rr.bottom),
-                          brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                          titleRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            if (hasBadge && fontPreview) {
+                std::wstring prev;
+                if (!badge.lastSender.empty() && !badge.lastBody.empty()) {
+                    prev = badge.lastSender + L"：" + badge.lastBody;
+                } else if (!badge.lastBody.empty()) {
+                    prev = badge.lastBody;
+                } else if (!badge.lastSender.empty()) {
+                    prev = badge.lastSender;
+                } else {
+                    prev = L"有新未读消息";
+                }
+                for (auto& ch : prev) {
+                    if (ch == L'\r' || ch == L'\n') ch = L' ';
+                }
+                brush->SetColor(isDark ? ColorFromRgba(252, 165, 165, 0.88f) : ColorFromRgba(185, 28, 28, 0.82f));
+                rt->DrawTextW(prev.c_str(), static_cast<UINT32>(prev.size()), fontPreview.Get(),
+                              D2D1::RectF(textLeft, rr.top + 23.0f, rr.right - 10.0f, rr.bottom - 3.0f),
+                              brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
 
             if (isHov && !w.isTrayOnly) {
                 if (hoverClose) {
@@ -1784,8 +1866,10 @@ struct WindowSwitcherPopup {
                         return 0;
                     }
                     const AppWindowInfo chosen = self->windows[i];
+                    auto actCb = self->onRowActivated;
                     self->Hide();
                     if (self->onDismiss) self->onDismiss();
+                    if (actCb) actCb(chosen);
                     if (chosen.isTrayOnly) {
                         SystemStatus::Instance().WakeTrayEntry(
                             chosen.trayOwnerHwnd, chosen.pid, chosen.trayUid,
@@ -1812,6 +1896,7 @@ struct WindowSwitcherPopup {
         const std::wstring& fallbackIconPath,
         const std::wstring& title,
         const std::vector<AppWindowInfo>& wins,
+        const std::vector<AccountBadgeInfo>& badges,
         POINT anchorScreenPt) {
         if (wins.size() < 2) {
             Hide();
@@ -1822,6 +1907,7 @@ struct WindowSwitcherPopup {
         isDark = dark;
         appName = title;
         windows = wins;
+        rowBadges = badges;
         hoverRow = -1;
         hoverClose = false;
         hoverNewBtn = false;
@@ -3706,25 +3792,29 @@ void DockWindow::OnPollTick() {
 
     // Merge tray-resident app instances (multi-account QQ, WeChat, QQMusic, etc.) so
     // social apps show every logged-in account whether visible, minimized, or hidden in tray.
-    auto cleanOneLine = [](const std::wstring& s) {
+    auto cleanFirstLine = [](const std::wstring& s) {
         std::wstring out;
-        out.reserve(s.size());
-        bool pendingSep = false;
-        for (wchar_t ch : s) {
-            if (ch == L'\r' || ch == L'\n') {
-                if (!out.empty()) pendingSep = true;
-                continue;
+        size_t start = 0;
+        while (start < s.size()) {
+            const size_t end = s.find_first_of(L"\r\n", start);
+            std::wstring seg = (end == std::wstring::npos) ? s.substr(start) : s.substr(start, end - start);
+            for (auto& ch : seg) {
+                if (ch == L'\t') ch = L' ';
             }
-            if (ch == L'\t') ch = L' ';
-            if (pendingSep) {
-                if (ch == L' ') continue;
-                out.append(L" · ");
-                pendingSep = false;
+            std::wstring compact;
+            compact.reserve(seg.size());
+            for (wchar_t ch : seg) {
+                if (ch == L' ' && (compact.empty() || compact.back() == L' ')) continue;
+                compact.push_back(ch);
             }
-            if (ch == L' ' && (out.empty() || out.back() == L' ')) continue;
-            out.push_back(ch);
+            while (!compact.empty() && compact.back() == L' ') compact.pop_back();
+            if (!compact.empty()) {
+                out = std::move(compact);
+                break;
+            }
+            if (end == std::wstring::npos) break;
+            start = end + 1;
         }
-        while (!out.empty() && out.back() == L' ') out.pop_back();
         return out;
     };
     const auto trayList = SystemStatus::Instance().ListTrayIcons(false, false);
@@ -3740,12 +3830,12 @@ void DockWindow::OnPollTick() {
         const auto trayMatches = SystemStatus::Instance().FindAllTrayIconsForExe(
             trayList, t.resolvedExePath, t.exeBaseNameLower);
         for (const auto& tm : trayMatches) {
-            std::wstring tip = cleanOneLine(!tm.tooltip.empty() ? tm.tooltip : tm.label);
+            std::wstring tip = cleanFirstLine(!tm.tooltip.empty() ? tm.tooltip : tm.label);
             if (tip.empty() && tm.ownerHwnd && IsWindow(tm.ownerHwnd)) {
                 wchar_t ownerTitle[256]{};
                 const int oLen = GetWindowTextW(tm.ownerHwnd, ownerTitle, static_cast<int>(std::size(ownerTitle)));
                 if (oLen > 0) {
-                    tip = cleanOneLine(std::wstring(ownerTitle, static_cast<size_t>(oLen)));
+                    tip = cleanFirstLine(std::wstring(ownerTitle, static_cast<size_t>(oLen)));
                 }
             }
             auto itMap = nextMap.find(t.id);
@@ -4201,9 +4291,30 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     const int targetSlot = hoveredIndex_;
     const std::string slotIdCopy = slot.id;
     const DockItemTarget targetCopy = slot.target;
+    const std::wstring displayNameCopy = slot.displayName;
     const auto winsSnapshot = it->second.windows;
+    std::vector<AccountBadgeInfo> rowBadges;
+    rowBadges.reserve(winsSnapshot.size());
+    for (const auto& w : winsSnapshot) {
+        const std::wstring& labelOrAlias = !w.customAlias.empty() ? w.customAlias : w.title;
+        rowBadges.push_back(NotificationCenter::Instance().BadgeForAccount(
+            slot.target.exeBaseNameLower,
+            slot.target.resolvedExePath,
+            slot.target.launchPath,
+            slot.displayName,
+            w.pid,
+            labelOrAlias));
+    }
     windowSwitcher_->onNewWindow = [targetCopy]() {
         AppLauncher::LaunchNewInstance(targetCopy);
+    };
+    windowSwitcher_->onRowActivated = [targetCopy, displayNameCopy](const AppWindowInfo& chosen) {
+        NotificationCenter::Instance().ClearBadgeForAccount(
+            targetCopy.exeBaseNameLower,
+            targetCopy.resolvedExePath,
+            targetCopy.launchPath,
+            displayNameCopy,
+            chosen.pid);
     };
     windowSwitcher_->onRequestRenameRow = [this, slotIdCopy, winsSnapshot](size_t rowIdx) {
         if (rowIdx >= winsSnapshot.size()) return;
@@ -4245,7 +4356,7 @@ void DockWindow::UpdateWindowSwitcherForHover() {
     switcherSlotIndex_ = targetSlot;
     windowSwitcher_->ShowAt(ctx_, hInstance_, surface_.Handle(), isDark_,
                             slot.id, slot.target.launchPath, slot.displayName,
-                            it->second.windows, anchorPt);
+                            it->second.windows, rowBadges, anchorPt);
 }
 
 void DockWindow::SetAccountAlias(const std::string& slotId, DWORD pid, int orderIdx, const std::wstring& alias) {
@@ -4423,6 +4534,20 @@ void DockWindow::OnLeftButtonUp(int px, int py) {
     // Clicking an icon completes any temporary hotkey reveal so fullscreen auto-hide resumes cleanly.
     manualRevealActive_ = false;
     manualRevealUntil_ = 0;
+    if (!IsSystemSlot(slot)) {
+        auto rmIt = runningMap_.find(slot.id);
+        if (rmIt != runningMap_.end() && rmIt->second.windows.size() >= 2 &&
+            rmIt->second.windows.front().pid != 0) {
+            NotificationCenter::Instance().ClearBadgeForAccount(
+                slot.target.exeBaseNameLower, slot.target.resolvedExePath,
+                slot.target.launchPath, slot.displayName,
+                rmIt->second.windows.front().pid);
+        } else {
+            NotificationCenter::Instance().ClearBadgeForAppCandidates(
+                slot.target.exeBaseNameLower, slot.target.resolvedExePath,
+                slot.target.launchPath, slot.displayName);
+        }
+    }
     // Subtle launch bounce feedback.
     slot.bounceVel = -7.5;
     animRunning_ = true;
@@ -4813,11 +4938,15 @@ void DockWindow::AddSystemTrayIcon() {
             LR_DEFAULTCOLOR));
     }
     nid.hIcon = trayIcon_ ? trayIcon_ : LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(nid.szTip, L"DeskGrid v1.0");
+    wcscpy_s(nid.szTip, L"DeskGrid v1.0.1");
     trayAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    if (trayAdded_) {
+        SystemStatus::Instance().SetSelfTrayIcon(surface_.Handle(), kTrayIconId, kTrayCallbackMsg, L"DeskGrid v1.0.1");
+    }
 }
 
 void DockWindow::RemoveSystemTrayIcon() {
+    SystemStatus::Instance().ClearSelfTrayIcon();
     if (!trayAdded_ || !surface_.Handle()) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -4922,6 +5051,13 @@ LRESULT DockWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_ENDSESSION:
             if (wParam) {
                 TaskbarShield::Instance().Restore();
+                if (!DesktopOrganizer::Instance().Entries().empty() ||
+                    DesktopOrganizer::Instance().HasHiddenSystemIcons()) {
+                    const int restored = DesktopOrganizer::Instance().RestoreAllToDesktop(/*allowElevation=*/false);
+                    if (restored > 0) {
+                        DesktopOrganizer::Instance().SetRestoreOrganizedOnStartup(true);
+                    }
+                }
             }
             return 0;
         case WM_DESTROY:
@@ -5778,6 +5914,42 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             DrawFallbackIcon(rt, iconRect, s.displayName);
         }
 
+        // Unread notification badge: macOS red pill (1..99+) or red dot for flash-only apps.
+        AppBadgeInfo badgeInfo{};
+        if (!IsSystemSlot(s) && config_.settings.dockBadgeEnabled && !isDraggedTop) {
+            badgeInfo = NotificationCenter::Instance().BadgeForAppCandidates(
+                s.target.exeBaseNameLower, s.target.resolvedExePath,
+                s.target.launchPath, s.displayName);
+            if (badgeInfo.HasBadge()) {
+                if (badgeInfo.count > 0) {
+                    wchar_t bTxt[16]{};
+                    swprintf_s(bTxt, badgeInfo.count > 99 ? L"99+" : L"%d", badgeInfo.count);
+                    const float bw = (badgeInfo.count > 99) ? 26.0f : ((badgeInfo.count > 9) ? 21.0f : 17.0f);
+                    const float bh = 17.0f;
+                    const D2D1_RECT_F badge = D2D1::RectF(
+                        iconRect.right - bw + 5.0f,
+                        iconRect.top - 5.0f,
+                        iconRect.right + 5.0f,
+                        iconRect.top - 5.0f + bh);
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.98f));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(badge, bh * 0.5f, bh * 0.5f), solidBrush_.Get());
+                    solidBrush_->SetColor(isDark_ ? ColorFromRgba(20, 24, 34, 0.85f) : ColorFromRgba(255, 255, 255, 0.95f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, bh * 0.5f, bh * 0.5f), solidBrush_.Get(), 1.3f);
+                    solidBrush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+                    if (tooltipFont_) {
+                        rt->DrawTextW(bTxt, static_cast<UINT32>(wcslen(bTxt)), tooltipFont_.Get(), badge, solidBrush_.Get());
+                    }
+                } else if (badgeInfo.dotOnly) {
+                    const float bx = iconRect.right + 1.0f;
+                    const float by = iconRect.top + 1.0f;
+                    solidBrush_->SetColor(ColorFromRgba(255, 59, 48, 0.98f));
+                    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 5.0f, 5.0f), solidBrush_.Get());
+                    solidBrush_->SetColor(isDark_ ? ColorFromRgba(20, 24, 34, 0.85f) : ColorFromRgba(255, 255, 255, 0.95f));
+                    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 5.0f, 5.0f), solidBrush_.Get(), 1.3f);
+                }
+            }
+        }
+
         // Running / foreground / minimized indicator dot.
         if (!IsSystemSlot(s) && !isDraggedTop) {
             auto it = runningMap_.find(s.id);
@@ -5807,6 +5979,11 @@ bool DockWindow::RenderFrame(bool updateWindow) {
             tipX = cx;
             tipAnchorTop = (std::min)(top, shelfTop);
             tipText = s.displayName;
+            if (badgeInfo.count > 0) {
+                tipText += L" (" + std::to_wstring(badgeInfo.count) + L" 条未读)";
+            } else if (badgeInfo.dotOnly) {
+                tipText += L" (新消息)";
+            }
         }
     };
 
@@ -5833,6 +6010,36 @@ bool DockWindow::RenderFrame(bool updateWindow) {
 
 bool DockWindow::SavePreviewPng(const std::wstring& path) const {
     return SUCCEEDED(surface_.SavePng(path));
+}
+
+void DockWindow::RefreshNotificationBadges() {
+    forceRedraw_ = true;
+    RenderFrame(true);
+    if (windowSwitcher_ && windowSwitcher_->visible) {
+        UpdateWindowSwitcherForHover();
+    }
+}
+
+void DockWindow::TriggerBadgeBounceForApp(const std::wstring& exeOrName) {
+    if (!config_.settings.dockBadgeEnabled || exeOrName.empty()) {
+        forceRedraw_ = true;
+        RenderFrame(true);
+        return;
+    }
+    const std::wstring needle = NotificationCenter::NormalizeKey(exeOrName);
+    for (auto& s : slots_) {
+        if (IsSystemSlot(s)) continue;
+        if (NotificationCenter::NormalizeKey(s.target.exeBaseNameLower) == needle ||
+            NotificationCenter::NormalizeKey(s.target.resolvedExePath) == needle ||
+            NotificationCenter::NormalizeKey(s.target.launchPath) == needle ||
+            NotificationCenter::NormalizeKey(s.displayName) == needle) {
+            s.bounceVel = -5.2;
+            animRunning_ = true;
+            break;
+        }
+    }
+    forceRedraw_ = true;
+    RenderFrame(true);
 }
 
 } // namespace dg

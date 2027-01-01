@@ -8,6 +8,8 @@
 #include "sys/system_status.h"
 
 #include <ShlObj.h>
+#include <TlHelp32.h>
+#include <UIAutomation.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <endpointvolume.h>
@@ -15,6 +17,7 @@
 #include <mmdeviceapi.h>
 #include <powrprof.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <wlanapi.h>
 #include <wrl/client.h>
 
@@ -1243,6 +1246,138 @@ int QueryHIconNativeSize(HICON hIcon) {
     return (sz > 0) ? sz : 32;
 }
 
+void CropPaddedTrayIcon(IconPixels& px) {
+    if (!px.IsValid() || px.width <= 0 || px.height <= 0 || px.bgra.size() < static_cast<size_t>(px.width) * px.height * 4) {
+        return;
+    }
+    int minX = px.width;
+    int minY = px.height;
+    int maxX = -1;
+    int maxY = -1;
+    for (int y = 0; y < px.height; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(px.width) * 4;
+        for (int x = 0; x < px.width; ++x) {
+            if (px.bgra[rowBase + static_cast<size_t>(x) * 4 + 3] >= 16) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) return;
+    const int visW = maxX - minX + 1;
+    const int visH = maxY - minY + 1;
+    const int visMax = (std::max)(visW, visH);
+    if (visMax <= 0 || visMax * 100 >= px.width * 58) {
+        return;
+    }
+
+    const int side = (std::min)((std::min)(px.width, px.height), visMax + 2);
+    const int cx = (minX + maxX) / 2;
+    const int cy = (minY + maxY) / 2;
+    const int x0 = std::clamp(cx - side / 2, 0, px.width - side);
+    const int y0 = std::clamp(cy - side / 2, 0, px.height - side);
+
+    IconPixels cropped;
+    cropped.width = side;
+    cropped.height = side;
+    cropped.bgra.resize(static_cast<size_t>(side) * static_cast<size_t>(side) * 4);
+    const size_t srcStride = static_cast<size_t>(px.width) * 4;
+    const size_t dstStride = static_cast<size_t>(side) * 4;
+    for (int row = 0; row < side; ++row) {
+        const size_t srcOff = (static_cast<size_t>(y0 + row) * srcStride) + static_cast<size_t>(x0) * 4;
+        const size_t dstOff = static_cast<size_t>(row) * dstStride;
+        std::memcpy(cropped.bgra.data() + dstOff, px.bgra.data() + srcOff, dstStride);
+    }
+    px = std::move(cropped);
+}
+
+bool ReadRegBinaryValue(HKEY hKey, const wchar_t* valueName, std::vector<BYTE>& out) {
+    out.clear();
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+        type != REG_BINARY || cb == 0 || cb > 512 * 1024) {
+        return false;
+    }
+    out.resize(cb);
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, out.data(), &cb) != ERROR_SUCCESS ||
+        type != REG_BINARY || cb == 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(cb);
+    return true;
+}
+
+bool DecodePngBytesWic(const std::vector<BYTE>& blob, IconPixels& out) {
+    static const BYTE kPngSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (blob.size() < 24) return false;
+    size_t off = std::string::npos;
+    for (size_t i = 0; i + sizeof(kPngSig) <= blob.size(); ++i) {
+        if (std::memcmp(blob.data() + i, kPngSig, sizeof(kPngSig)) == 0) {
+            off = i;
+            break;
+        }
+    }
+    if (off == std::string::npos) return false;
+
+    const DWORD remSize = static_cast<DWORD>(blob.size() - off);
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wic))) || !wic) {
+        return false;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) || !stream) return false;
+    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(blob.data() + off), remSize))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromStream(
+            stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return false;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) return false;
+    if (FAILED(conv->Initialize(
+            frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    UINT w = 0, h = 0;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 512 || h > 512) return false;
+
+    IconPixels px;
+    px.width = static_cast<int>(w);
+    px.height = static_cast<int>(h);
+    const UINT stride = w * 4;
+    px.bgra.resize(static_cast<size_t>(stride) * h);
+    if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(px.bgra.size()), px.bgra.data()))) {
+        return false;
+    }
+    CropPaddedTrayIcon(px);
+    if (!px.HasVisiblePixels()) return false;
+    out = std::move(px);
+    return true;
+}
+
+bool LoadWin11IconSnapshot(const std::wstring& regSubkey, IconPixels& out) {
+    if (regSubkey.empty()) return false;
+    const std::wstring fullKey = L"Control Panel\\NotifyIconSettings\\" + regSubkey;
+    HKEY hSub = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, fullKey.c_str(), 0, KEY_READ, &hSub) != ERROR_SUCCESS || !hSub) {
+        return false;
+    }
+    std::vector<BYTE> snapBytes;
+    const bool ok = ReadRegBinaryValue(hSub, L"IconSnapshot", snapBytes);
+    RegCloseKey(hSub);
+    return ok && DecodePngBytesWic(snapBytes, out);
+}
+
 } // namespace
 
 IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
@@ -1251,6 +1386,11 @@ IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
 
     // 1. Own process icon is drawn as a crisp vector macOS DeskGrid emblem directly in MenuBarWindow.
     if (entry.ownerPid == GetCurrentProcessId()) {
+        return px;
+    }
+
+    // 1.5. Universal Win11 source of truth: exact live tray PNG snapshot from NotifyIconSettings.
+    if (!entry.win11RegSubkey.empty() && LoadWin11IconSnapshot(entry.win11RegSubkey, px)) {
         return px;
     }
 
@@ -1269,20 +1409,30 @@ IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
     if (!isGenericHost && ExeHasEmbeddedIcons(entry.exePath)) {
         px = IconLoader::LoadFromPath(entry.exePath, 96);
         if (px.HasVisiblePixels()) {
+            CropPaddedTrayIcon(px);
             return px;
         }
     }
 
-    // 3. Explorer-hosted system Bluetooth icon: pull crisp 96x96 system icon from fsquirt.exe / bthprops.cpl.
+    // 3. Explorer-hosted system Bluetooth / Safely Remove Hardware icons.
     if (baseLower == L"explorer.exe") {
         const std::wstring tipLow = ToLowerW(entry.tooltip);
         if (tipLow.find(L"蓝牙") != std::wstring::npos || tipLow.find(L"bluetooth") != std::wstring::npos) {
             px = IconLoader::LoadFromPath(L"C:\\Windows\\System32\\fsquirt.exe", 96);
             if (px.HasVisiblePixels()) {
+                CropPaddedTrayIcon(px);
                 return px;
             }
             px = IconLoader::LoadFromPath(L"C:\\Windows\\System32\\bthprops.cpl", 96);
             if (px.HasVisiblePixels()) {
+                CropPaddedTrayIcon(px);
+                return px;
+            }
+        }
+        if (tipLow.find(L"安全删除") != std::wstring::npos || tipLow.find(L"safely remove") != std::wstring::npos) {
+            px = IconLoader::LoadFromPath(L"C:\\Windows\\System32\\hotplug.dll", 96);
+            if (px.HasVisiblePixels()) {
+                CropPaddedTrayIcon(px);
                 return px;
             }
         }
@@ -1293,13 +1443,756 @@ IconPixels SystemStatus::ExtractTrayIconPixels(const TrayIconEntry& entry) {
     if (entry.hIcon) {
         const int nativeSz = std::clamp(QueryHIconNativeSize(entry.hIcon), 16, 128);
         if (RenderHIconDualBuffer(entry.hIcon, nativeSz, px) && px.HasVisiblePixels()) {
+            CropPaddedTrayIcon(px);
             return px;
         }
     }
     if (!entry.exePath.empty() && ExeHasEmbeddedIcons(entry.exePath)) {
         px = IconLoader::LoadFromPath(entry.exePath, 96);
+        if (px.HasVisiblePixels()) {
+            CropPaddedTrayIcon(px);
+        }
     }
     return px;
+}
+
+namespace {
+
+bool IsWin11SystemTrayChromeButton(const std::wstring& name) {
+    if (name.empty()) return true;
+    const std::wstring lo = ToLowerW(name);
+    // Skip clock/date patterns (e.g. "2027/1/1", "19:30", "1月1日")
+    int digits = 0;
+    for (wchar_t ch : lo) {
+        if (ch >= L'0' && ch <= L'9') ++digits;
+    }
+    if (digits >= 4 && (lo.find(L':') != std::wstring::npos || lo.find(L'/') != std::wstring::npos ||
+                        lo.find(L'月') != std::wstring::npos || lo.find(L'年') != std::wstring::npos)) {
+        return true;
+    }
+    static const wchar_t* const kSkipTokens[] = {
+        L"显示桌面", L"show desktop",
+        L"显示隐藏的图标", L"show hidden icons",
+        L"系统托盘溢出", L"system tray overflow",
+        L"隐藏的图标", L"hidden icons",
+        L"通知中心", L"notification center",
+        L"没有新通知", L"no new notifications",
+        L"个新通知", L"new notification",
+        L"快速设置", L"quick settings",
+        L"输入指示器", L"input indicator",
+        L"中文模式", L"英语模式", L"拼", L"英",
+        L"扬声器", L"speakers", L"音量", L"volume", L"静音", L"muted",
+        L"电池", L"battery", L"电源", L"power",
+        L"网络", L"network", L"internet", L"无 internet", L"wi-fi", L"以太网", L"ethernet",
+        L"开始", L"start", L"搜索", L"search", L"任务视图", L"task view", L"小组件", L"widgets",
+        L"触摸键盘", L"touch keyboard", L"虚拟触摸板", L"pen menu", L"copilot",
+    };
+    for (const wchar_t* tok : kSkipTokens) {
+        if (lo == tok || (wcslen(tok) >= 3 && lo.find(tok) != std::wstring::npos)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool InvokeWin11UiaButtonByName(const std::wstring& targetName, bool matchChevron) {
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&uia))) || !uia) {
+        return false;
+    }
+
+    auto tryRoot = [&](HWND rootHwnd) -> bool {
+        if (!rootHwnd || !IsWindow(rootHwnd)) return false;
+        ComPtr<IUIAutomationElement> root;
+        if (FAILED(uia->ElementFromHandle(rootHwnd, &root)) || !root) return false;
+        VARIANT varBtn{};
+        varBtn.vt = VT_I4;
+        varBtn.lVal = UIA_ButtonControlTypeId;
+        ComPtr<IUIAutomationCondition> cond;
+        if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, &cond)) || !cond) {
+            return false;
+        }
+        ComPtr<IUIAutomationElementArray> arr;
+        if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &arr)) || !arr) return false;
+        int len = 0;
+        arr->get_Length(&len);
+        for (int i = 0; i < len; ++i) {
+            ComPtr<IUIAutomationElement> el;
+            if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+            BSTR bName = nullptr;
+            std::wstring nm;
+            if (SUCCEEDED(el->get_CurrentName(&bName)) && bName) {
+                nm.assign(bName, SysStringLen(bName));
+                SysFreeString(bName);
+            }
+            const std::wstring lo = ToLowerW(nm);
+            bool hit = false;
+            if (matchChevron) {
+                hit = (lo.find(L"显示隐藏的图标") != std::wstring::npos ||
+                       lo.find(L"show hidden icons") != std::wstring::npos ||
+                       lo.find(L"系统托盘溢出") != std::wstring::npos ||
+                       lo.find(L"system tray overflow") != std::wstring::npos);
+            } else {
+                hit = (!targetName.empty() && nm == targetName);
+            }
+            if (!hit) continue;
+            ComPtr<IUIAutomationInvokePattern> inv;
+            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) {
+                return SUCCEEDED(inv->Invoke());
+            }
+        }
+        return false;
+    };
+
+    if (matchChevron) {
+        return tryRoot(FindWindowW(L"Shell_TrayWnd", nullptr));
+    }
+    if (tryRoot(FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr))) return true;
+    return tryRoot(FindWindowW(L"Shell_TrayWnd", nullptr));
+}
+
+std::wstring TrimTrayQuotesAndSpaces(std::wstring s) {
+    while (!s.empty() && (std::iswspace(s.front()) || s.front() == L'"')) s.erase(s.begin());
+    while (!s.empty() && (std::iswspace(s.back()) || s.back() == L'"')) s.pop_back();
+    return s;
+}
+
+std::wstring ReadRegStringValue(HKEY hKey, const wchar_t* valueName) {
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(wchar_t)) {
+        return {};
+    }
+    std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type,
+                         reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS) {
+        return {};
+    }
+    const size_t nullPos = buf.find(L'\0');
+    if (nullPos != std::wstring::npos) buf.resize(nullPos);
+    return buf;
+}
+
+DWORD ReadRegDwordValue(HKEY hKey, const wchar_t* valueName, DWORD defaultValue = 0) {
+    DWORD type = 0;
+    DWORD val = defaultValue;
+    DWORD cb = sizeof(val);
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type,
+                         reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        return val;
+    }
+    return defaultValue;
+}
+
+bool IsIgnoredWin11NotifyHost(const std::wstring& baseLower) {
+    static const wchar_t* const kIgnored[] = {
+        L"shellexperiencehost.exe",
+        L"startmenuexperiencehost.exe",
+        L"searchhost.exe",
+        L"textinputhost.exe",
+        L"sihost.exe",
+        L"runtimebroker.exe",
+        L"applicationframehost.exe",
+        L"dllhost.exe",
+        L"svchost.exe",
+    };
+    for (const wchar_t* name : kIgnored) {
+        if (baseLower == name) return true;
+    }
+    return false;
+}
+
+void SetTrayWindowCloak(HWND hwnd, bool cloak) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const BOOL val = cloak ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val, sizeof(val));
+    EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+        wchar_t cls[128]{};
+        if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) {
+            const BOOL v = (lp != 0) ? TRUE : FALSE;
+            DwmSetWindowAttribute(child, DWMWA_CLOAK, &v, sizeof(v));
+        }
+        return TRUE;
+    }, static_cast<LPARAM>(val));
+}
+
+int ScoreUiaTrayMatch(const std::wstring& uiaName, const TrayIconEntry& entry) {
+    if (uiaName.empty()) return 0;
+    const std::wstring nmLo = ToLowerW(uiaName);
+    const std::wstring tipLo = ToLowerW(entry.tooltip);
+    const std::wstring lblLo = ToLowerW(entry.label);
+
+    std::wstring firstLo;
+    size_t start = 0;
+    while (start < entry.tooltip.size()) {
+        const size_t end = entry.tooltip.find_first_of(L"\r\n", start);
+        std::wstring seg = (end == std::wstring::npos) ? entry.tooltip.substr(start) : entry.tooltip.substr(start, end - start);
+        while (!seg.empty() && std::iswspace(seg.front())) seg.erase(seg.begin());
+        while (!seg.empty() && std::iswspace(seg.back())) seg.pop_back();
+        if (!seg.empty()) {
+            firstLo = ToLowerW(std::move(seg));
+            break;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+
+    std::wstring stemLo;
+    if (!entry.exePath.empty()) {
+        stemLo = ToLowerW(std::filesystem::path(entry.exePath).stem().wstring());
+    }
+
+    if (!tipLo.empty() && nmLo == tipLo) return 3;
+    if (!firstLo.empty() && firstLo.size() >= 2 &&
+        (nmLo.find(firstLo) != std::wstring::npos || firstLo.find(nmLo) != std::wstring::npos)) {
+        return 2;
+    }
+    if (!lblLo.empty() && lblLo.size() >= 2 && lblLo != L"后台应用" &&
+        (nmLo.find(lblLo) != std::wstring::npos || lblLo.find(nmLo) != std::wstring::npos)) {
+        return 2;
+    }
+    if (stemLo.size() >= 3 && nmLo.find(stemLo) != std::wstring::npos) {
+        return 1;
+    }
+    if (stemLo == L"securityhealthsystray" &&
+        (nmLo.find(L"安全中心") != std::wstring::npos || nmLo.find(L"windows security") != std::wstring::npos)) {
+        return 1;
+    }
+    if (stemLo == L"vmtoolsd" && nmLo.find(L"vmware") != std::wstring::npos) {
+        return 1;
+    }
+    if (stemLo == L"explorer" &&
+        (tipLo.find(L"安全删除") != std::wstring::npos || tipLo.find(L"safely remove") != std::wstring::npos) &&
+        (nmLo.find(L"安全删除") != std::wstring::npos || nmLo.find(L"safely remove") != std::wstring::npos)) {
+        return 1;
+    }
+    return 0;
+}
+
+void FindBestUiaTrayButton(
+    IUIAutomation* uia,
+    HWND rootHwnd,
+    const TrayIconEntry& entry,
+    bool requireNotifyIconPeer,
+    ComPtr<IUIAutomationElement>& bestEl,
+    int& bestScore) {
+    if (!uia || !rootHwnd || !IsWindow(rootHwnd)) return;
+
+    std::vector<HWND> roots;
+    roots.push_back(rootHwnd);
+    EnumChildWindows(rootHwnd, [](HWND child, LPARAM lp) -> BOOL {
+        wchar_t cls[128]{};
+        if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) {
+            reinterpret_cast<std::vector<HWND>*>(lp)->push_back(child);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&roots));
+
+    VARIANT varBtn{};
+    varBtn.vt = VT_I4;
+    varBtn.lVal = UIA_ButtonControlTypeId;
+    ComPtr<IUIAutomationCondition> cond;
+    if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, &cond)) || !cond) {
+        return;
+    }
+
+    for (HWND r : roots) {
+        ComPtr<IUIAutomationElement> rootEl;
+        if (FAILED(uia->ElementFromHandle(r, &rootEl)) || !rootEl) continue;
+        ComPtr<IUIAutomationElementArray> arr;
+        if (FAILED(rootEl->FindAll(TreeScope_Descendants, cond.Get(), &arr)) || !arr) continue;
+        int len = 0;
+        arr->get_Length(&len);
+        for (int i = 0; i < len; ++i) {
+            ComPtr<IUIAutomationElement> el;
+            if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+            BSTR bAutoId = nullptr;
+            std::wstring autoIdLo;
+            if (SUCCEEDED(el->get_CurrentAutomationId(&bAutoId)) && bAutoId) {
+                autoIdLo = ToLowerW(std::wstring(bAutoId, SysStringLen(bAutoId)));
+                SysFreeString(bAutoId);
+            }
+            BSTR bClassName = nullptr;
+            std::wstring clsLo;
+            if (SUCCEEDED(el->get_CurrentClassName(&bClassName)) && bClassName) {
+                clsLo = ToLowerW(std::wstring(bClassName, SysStringLen(bClassName)));
+                SysFreeString(bClassName);
+            }
+            if (autoIdLo.rfind(L"appid:", 0) == 0 || clsLo.rfind(L"taskbar.", 0) == 0) {
+                continue;
+            }
+            if (requireNotifyIconPeer) {
+                if (clsLo.find(L"notifyicon") == std::wstring::npos &&
+                    autoIdLo.find(L"notifyitemicon") == std::wstring::npos) {
+                    continue;
+                }
+            }
+
+            BSTR bName = nullptr;
+            std::wstring nm;
+            if (SUCCEEDED(el->get_CurrentName(&bName)) && bName) {
+                nm.assign(bName, SysStringLen(bName));
+                SysFreeString(bName);
+            }
+            if (IsWin11SystemTrayChromeButton(nm)) continue;
+            const int sc = ScoreUiaTrayMatch(nm, entry);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestEl = el;
+            }
+        }
+    }
+}
+
+bool InvokeWin11UiaTrayAction(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt) {
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&uia))) || !uia) {
+        return false;
+    }
+
+    auto dispatchEl = [&](IUIAutomationElement* el) -> bool {
+        if (!el) return false;
+        AllowSetForegroundWindow(entry.ownerPid ? entry.ownerPid : ASFW_ANY);
+        if (rightClick) {
+            ComPtr<IUIAutomationElement3> el3;
+            if (SUCCEEDED(el->QueryInterface(IID_PPV_ARGS(&el3))) && el3) {
+                return SUCCEEDED(el3->ShowContextMenu());
+            }
+            return false;
+        }
+        ComPtr<IUIAutomationInvokePattern> inv;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) {
+            return SUCCEEDED(inv->Invoke());
+        }
+        return false;
+    };
+
+    // Pass 1: Zero awakening (check visible overflow island + Shell_TrayWnd notify icons).
+    {
+        ComPtr<IUIAutomationElement> bestEl;
+        int bestScore = 0;
+        HWND hOvVis = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+        if (hOvVis && IsWindowVisible(hOvVis)) {
+            FindBestUiaTrayButton(uia.Get(), hOvVis, entry, false, bestEl, bestScore);
+        }
+        HWND trayVis = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (trayVis) {
+            FindBestUiaTrayButton(uia.Get(), trayVis, entry, true, bestEl, bestScore);
+        }
+        if (bestScore >= 1 && dispatchEl(bestEl.Get())) {
+            return true;
+        }
+    }
+
+    // Pass 2: Invisible DWM-cloaked awakening of TopLevelWindowForOverflowXamlIsland.
+    {
+        HWND hOv = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+        if (!hOv) {
+            InvokeWin11UiaButtonByName(L"", /*matchChevron=*/true);
+            for (int i = 0; i < 4 && !hOv; ++i) {
+                Sleep(40);
+                hOv = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+            }
+        }
+        if (hOv) {
+            const bool wasVis = (IsWindowVisible(hOv) != FALSE);
+            RECT origRc{};
+            GetWindowRect(hOv, &origRc);
+            SetTrayWindowCloak(hOv, true);
+            bool moved = false;
+            if (anchorScreenPt) {
+                SetWindowPos(hOv, nullptr, anchorScreenPt->x - 40, anchorScreenPt->y, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                moved = true;
+            }
+            ShowWindowAsync(hOv, SW_SHOWNOACTIVATE);
+
+            ComPtr<IUIAutomationElement> bestEl;
+            int bestScore = 0;
+            for (int i = 0; i < 5; ++i) {
+                FindBestUiaTrayButton(uia.Get(), hOv, entry, false, bestEl, bestScore);
+                if (bestScore >= 1) break;
+                Sleep(40);
+            }
+            bool ok = false;
+            if (bestScore >= 1) {
+                ok = dispatchEl(bestEl.Get());
+                if (ok) Sleep(50);
+            }
+            if (!wasVis) {
+                ShowWindowAsync(hOv, SW_HIDE);
+            }
+            if (moved) {
+                SetWindowPos(hOv, nullptr, origRc.left, origRc.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            SetTrayWindowCloak(hOv, false);
+            if (ok) return true;
+        }
+    }
+
+    // Pass 3: Invisible DWM-cloaked awakening of Shell_TrayWnd (for promoted icons when taskbar is hidden).
+    {
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (tray && !IsWindowVisible(tray)) {
+            SetTrayWindowCloak(tray, true);
+            ShowWindowAsync(tray, SW_SHOWNOACTIVATE);
+
+            ComPtr<IUIAutomationElement> bestEl;
+            int bestScore = 0;
+            for (int i = 0; i < 3; ++i) {
+                FindBestUiaTrayButton(uia.Get(), tray, entry, true, bestEl, bestScore);
+                if (bestScore >= 1) break;
+                Sleep(40);
+            }
+            bool ok = false;
+            if (bestScore >= 1) {
+                ok = dispatchEl(bestEl.Get());
+                if (ok) Sleep(50);
+            }
+            // Keep DWMWA_CLOAK = TRUE because TaskbarShield owns the hidden taskbar.
+            ShowWindowAsync(tray, SW_HIDE);
+            if (ok) return true;
+        }
+    }
+
+    return false;
+}
+
+std::vector<TrayIconEntry> ReadWin11NotifyIconRegistryItems(bool withIcons) {
+    std::vector<TrayIconEntry> out;
+
+    DWORD mySess = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySess)) {
+        mySess = 0;
+    }
+
+    // Snapshot running processes strictly in the current user session.
+    std::unordered_map<std::wstring, std::vector<DWORD>> byFullPath;
+    std::unordered_map<std::wstring, std::vector<std::pair<DWORD, std::wstring>>> byBaseName;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                DWORD pSess = 0;
+                if (!ProcessIdToSessionId(pe.th32ProcessID, &pSess) || pSess != mySess) continue;
+                const std::wstring fp = QueryProcessPath(pe.th32ProcessID);
+                if (fp.empty()) continue;
+                const std::wstring fullLo = ToLowerW(fp);
+                const std::wstring baseLo = AppLauncher::LowerBaseName(fp);
+                byFullPath[fullLo].push_back(pe.th32ProcessID);
+                if (!baseLo.empty()) {
+                    byBaseName[baseLo].emplace_back(pe.th32ProcessID, fp);
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hRoot) != ERROR_SUCCESS || !hRoot) {
+        return out;
+    }
+
+    struct SubkeyInfo {
+        std::wstring name;
+        FILETIME lastWrite{};
+    };
+    std::vector<SubkeyInfo> subkeys;
+    for (DWORD idx = 0;; ++idx) {
+        wchar_t keyName[256]{};
+        DWORD keyLen = static_cast<DWORD>(std::size(keyName));
+        FILETIME ft{};
+        const LONG rc = RegEnumKeyExW(hRoot, idx, keyName, &keyLen, nullptr, nullptr, nullptr, &ft);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        subkeys.push_back({std::wstring(keyName, keyLen), ft});
+    }
+
+    std::sort(subkeys.begin(), subkeys.end(), [](const SubkeyInfo& a, const SubkeyInfo& b) {
+        return CompareFileTime(&a.lastWrite, &b.lastWrite) > 0; // newest first
+    });
+
+    const DWORD selfPid = GetCurrentProcessId();
+    std::unordered_set<std::wstring> seenExeUid;
+    std::unordered_map<std::wstring, size_t> usedCountPerExe;
+
+    for (const auto& sk : subkeys) {
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hRoot, sk.name.c_str(), 0, KEY_READ, &hSub) != ERROR_SUCCESS || !hSub) {
+            continue;
+        }
+        const std::wstring rawExe = ReadRegStringValue(hSub, L"ExecutablePath");
+        const std::wstring initTip = ReadRegStringValue(hSub, L"InitialTooltip");
+        const UINT uid = static_cast<UINT>(ReadRegDwordValue(hSub, L"UID", 0));
+        std::vector<BYTE> snapBytes;
+        if (withIcons) {
+            ReadRegBinaryValue(hSub, L"IconSnapshot", snapBytes);
+        }
+        RegCloseKey(hSub);
+
+        const std::wstring resolvedPath = SystemStatus::ResolveNotifyIconExePath(rawExe);
+        if (resolvedPath.empty()) continue;
+
+        const std::wstring baseLo = AppLauncher::LowerBaseName(resolvedPath);
+        if (baseLo.empty() || IsIgnoredWin11NotifyHost(baseLo)) continue;
+        if (IsRedundantSystemTrayItem(initTip, resolvedPath)) continue;
+        if (baseLo == L"explorer.exe") {
+            const std::wstring tipLo = ToLowerW(initTip);
+            const bool isBt = (tipLo.find(L"蓝牙") != std::wstring::npos || tipLo.find(L"bluetooth") != std::wstring::npos);
+            const bool isEject = (tipLo.find(L"安全删除") != std::wstring::npos || tipLo.find(L"safely remove") != std::wstring::npos);
+            if (!isBt && !isEject) {
+                continue;
+            }
+        }
+
+        // Match against live current-session processes (exact path first, basename fallback).
+        std::vector<std::pair<DWORD, std::wstring>> liveMatches;
+        const std::wstring resolvedLo = ToLowerW(resolvedPath);
+        auto itFull = byFullPath.find(resolvedLo);
+        if (itFull != byFullPath.end()) {
+            for (DWORD pid : itFull->second) {
+                liveMatches.emplace_back(pid, resolvedPath);
+            }
+        } else {
+            auto itBase = byBaseName.find(baseLo);
+            if (itBase != byBaseName.end()) {
+                liveMatches = itBase->second;
+            }
+        }
+        if (liveMatches.empty()) continue;
+
+        const std::wstring matchKey = ToLowerW(liveMatches.front().second);
+        if (uid != 0) {
+            const std::wstring dedupKey = matchKey + L"#" + std::to_wstring(uid);
+            if (!seenExeUid.insert(dedupKey).second) continue;
+        }
+
+        size_t& used = usedCountPerExe[matchKey];
+        if (used >= liveMatches.size()) continue;
+        const DWORD ownerPid = liveMatches[used].first;
+        const std::wstring matchedExe = liveMatches[used].second;
+        ++used;
+
+        std::wstring tooltip = TrimTrayQuotesAndSpaces(initTip);
+        if (tooltip.empty()) {
+            tooltip = GetFileDescriptionW(matchedExe);
+        }
+
+        TrayIconEntry entry;
+        entry.id = std::string("w11reg:") +
+                   std::to_string(std::hash<std::wstring>{}(sk.name)) + ":" +
+                   std::to_string(uid) + ":" +
+                   std::to_string(ownerPid);
+        entry.ownerPid = ownerPid;
+        entry.uID = uid;
+        entry.exePath = matchedExe;
+        entry.tooltip = tooltip;
+        entry.label = (ownerPid == selfPid) ? L"DeskGrid" : ShortTrayLabel(tooltip, matchedExe);
+        entry.source = "win11-reg";
+        entry.win11RegSubkey = sk.name;
+        entry.isUiaTray = true;
+        if (withIcons && ownerPid != selfPid && !snapBytes.empty()) {
+            DecodePngBytesWic(snapBytes, entry.icon);
+        }
+        out.push_back(std::move(entry));
+    }
+
+    RegCloseKey(hRoot);
+    return out;
+}
+
+std::vector<TrayIconEntry> ReadWin11XamlTrayItems() {
+    std::vector<TrayIconEntry> out;
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&uia))) || !uia) {
+        return out;
+    }
+
+    // Snapshot running process exe paths + stems once for icon & PID correlation.
+    struct ProcRec { DWORD pid; std::wstring exePath; std::wstring stemLo; };
+    std::vector<ProcRec> procs;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                const std::wstring fp = QueryProcessPath(pe.th32ProcessID);
+                if (!fp.empty()) {
+                    const std::wstring st = ToLowerW(std::filesystem::path(fp).stem().wstring());
+                    if (!st.empty() && st != L"svchost" && st != L"explorer" &&
+                        st != L"conhost" && st != L"rundll32") {
+                        procs.push_back({pe.th32ProcessID, fp, st});
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    std::unordered_set<std::wstring> seenNames;
+    auto scanRoot = [&](HWND rootHwnd, const char* src, bool requireNotifyIconPeer) {
+        if (!rootHwnd || !IsWindow(rootHwnd)) return;
+        ComPtr<IUIAutomationElement> root;
+        if (FAILED(uia->ElementFromHandle(rootHwnd, &root)) || !root) return;
+        VARIANT varBtn{};
+        varBtn.vt = VT_I4;
+        varBtn.lVal = UIA_ButtonControlTypeId;
+        ComPtr<IUIAutomationCondition> cond;
+        if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, &cond)) || !cond) {
+            return;
+        }
+        ComPtr<IUIAutomationElementArray> arr;
+        if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &arr)) || !arr) return;
+        int len = 0;
+        arr->get_Length(&len);
+        for (int i = 0; i < len; ++i) {
+            ComPtr<IUIAutomationElement> el;
+            if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+            BSTR bAutoId = nullptr;
+            std::wstring autoIdLo;
+            if (SUCCEEDED(el->get_CurrentAutomationId(&bAutoId)) && bAutoId) {
+                autoIdLo = ToLowerW(std::wstring(bAutoId, SysStringLen(bAutoId)));
+                SysFreeString(bAutoId);
+            }
+            BSTR bClassName = nullptr;
+            std::wstring clsLo;
+            if (SUCCEEDED(el->get_CurrentClassName(&bClassName)) && bClassName) {
+                clsLo = ToLowerW(std::wstring(bClassName, SysStringLen(bClassName)));
+                SysFreeString(bClassName);
+            }
+
+            // Strictly reject pinned/running taskbar app buttons & taskbar chrome.
+            if (autoIdLo.rfind(L"appid:", 0) == 0 || clsLo.rfind(L"taskbar.", 0) == 0) {
+                continue;
+            }
+            if (requireNotifyIconPeer) {
+                if (clsLo.find(L"notifyicon") == std::wstring::npos &&
+                    autoIdLo.find(L"notifyitemicon") == std::wstring::npos) {
+                    continue;
+                }
+            }
+
+            BSTR bName = nullptr;
+            std::wstring nm;
+            if (SUCCEEDED(el->get_CurrentName(&bName)) && bName) {
+                nm.assign(bName, SysStringLen(bName));
+                SysFreeString(bName);
+            }
+            if (IsWin11SystemTrayChromeButton(nm)) continue;
+            if (!seenNames.insert(ToLowerW(nm)).second) continue;
+
+            TrayIconEntry entry;
+            entry.id = std::string("uia:") + std::to_string(std::hash<std::wstring>{}(nm));
+            entry.tooltip = nm;
+            entry.label = ShortTrayLabel(nm, L"");
+            entry.source = src;
+            entry.isUiaTray = true;
+
+            // Match running process by stem/substring to attach real PID & exe path for crisp icon extraction.
+            const std::wstring nmLo = ToLowerW(nm);
+            for (const auto& pr : procs) {
+                if (pr.stemLo.size() >= 3 && nmLo.find(pr.stemLo) != std::wstring::npos) {
+                    entry.ownerPid = pr.pid;
+                    entry.exePath = pr.exePath;
+                    break;
+                }
+            }
+            out.push_back(std::move(entry));
+        }
+    };
+
+    scanRoot(FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr), "win11-uia", /*requireNotifyIconPeer=*/false);
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray) {
+        scanRoot(tray, "win11-uia", /*requireNotifyIconPeer=*/true);
+        struct BridgeScanCtx {
+            std::vector<HWND> bridges;
+        } bctx;
+        EnumChildWindows(tray, [](HWND child, LPARAM lp) -> BOOL {
+            wchar_t cls[128]{};
+            if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0 &&
+                wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) {
+                reinterpret_cast<BridgeScanCtx*>(lp)->bridges.push_back(child);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&bctx));
+        for (HWND bridge : bctx.bridges) {
+            scanRoot(bridge, "win11-uia", /*requireNotifyIconPeer=*/true);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::wstring SystemStatus::ResolveNotifyIconExePath(const std::wstring& rawPath) {
+    std::wstring path = TrimTrayQuotesAndSpaces(rawPath);
+    if (path.empty()) return {};
+
+    if (path.rfind(L"\\\\?\\", 0) == 0 || path.rfind(L"\\??\\", 0) == 0) {
+        path = path.substr(4);
+    }
+
+    if (path.size() >= 38 && path[0] == L'{' && path[37] == L'}') {
+        const std::wstring guidStr = path.substr(0, 38);
+        GUID guid{};
+        if (SUCCEEDED(CLSIDFromString(guidStr.c_str(), &guid))) {
+            PWSTR kfPath = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(guid, 0, nullptr, &kfPath)) && kfPath) {
+                std::wstring rest = path.substr(38);
+                std::wstring base(kfPath);
+                CoTaskMemFree(kfPath);
+                if (!base.empty() && base.back() != L'\\' && !rest.empty() && rest.front() != L'\\' && rest.front() != L'/') {
+                    base.push_back(L'\\');
+                }
+                path = base + rest;
+            }
+        }
+    }
+
+    if (path.find(L'%') != std::wstring::npos) {
+        const DWORD needed = ExpandEnvironmentStringsW(path.c_str(), nullptr, 0);
+        if (needed > 0) {
+            std::wstring expanded(needed, L'\0');
+            const DWORD written = ExpandEnvironmentStringsW(path.c_str(), expanded.data(), needed);
+            if (written > 0 && written <= needed) {
+                expanded.resize(written - 1);
+                path = std::move(expanded);
+            }
+        }
+    }
+
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    return TrimTrayQuotesAndSpaces(path);
+}
+
+void SystemStatus::SetSelfTrayIcon(HWND ownerHwnd, UINT uID, UINT uCallbackMessage, const std::wstring& tooltip) {
+    selfTrayHwnd_ = ownerHwnd;
+    selfTrayUid_ = uID;
+    selfTrayCallbackMsg_ = uCallbackMessage;
+    selfTrayTooltip_ = tooltip;
+    trayCacheAt_ = 0;
+}
+
+void SystemStatus::ClearSelfTrayIcon() {
+    selfTrayHwnd_ = nullptr;
+    selfTrayUid_ = 0;
+    selfTrayCallbackMsg_ = 0;
+    selfTrayTooltip_.clear();
+    trayCacheAt_ = 0;
 }
 
 std::vector<TrayIconEntry> SystemStatus::ListTrayIcons(bool force, bool withIcons) {
@@ -1312,10 +2205,12 @@ std::vector<TrayIconEntry> SystemStatus::ListTrayIcons(bool force, bool withIcon
 
     const LRESULT ovCount = ovTb ? SendMessageW(ovTb, kTbButtonCount, 0, 0) : 0;
     const LRESULT trCount = trTb ? SendMessageW(trTb, kTbButtonCount, 0, 0) : 0;
+    const bool isWin11Tray = (ovCount == 0 && trCount == 0);
     const std::string sig = std::to_string(ovCount) + ":" + std::to_string(trCount);
+    const ULONGLONG ttlMs = isWin11Tray ? 5000 : 15000;
     const ULONGLONG now = GetTickCount64();
 
-    if (!force && !trayCache_.empty() && trayCountSig_ == sig && (now - trayCacheAt_ < 15000)) {
+    if (!force && !trayCache_.empty() && trayCountSig_ == sig && (now - trayCacheAt_ < ttlMs)) {
         if (withIcons) {
             for (auto& it : trayCache_) {
                 if (!it.icon.HasVisiblePixels()) {
@@ -1343,6 +2238,93 @@ std::vector<TrayIconEntry> SystemStatus::ListTrayIcons(bool force, bool withIcon
     pushFrom(ovTb, "overflow");
     pushFrom(trTb, "tray");
 
+    // Windows 11 22H2+ XAML System Tray fallback (no legacy ToolbarWindow32 buttons).
+    if (merged.empty()) {
+        std::unordered_set<DWORD> seenPids;
+        std::unordered_set<std::wstring> seenPaths;
+        std::unordered_set<std::wstring> seenTips;
+
+        for (auto& it : ReadWin11NotifyIconRegistryItems(withIcons)) {
+            if (!seen.insert(it.id).second) continue;
+            if (it.ownerPid != 0) seenPids.insert(it.ownerPid);
+            if (!it.exePath.empty()) seenPaths.insert(ToLowerW(it.exePath));
+            if (!it.tooltip.empty()) seenTips.insert(ToLowerW(it.tooltip));
+            merged.push_back(std::move(it));
+        }
+
+        for (auto& it : ReadWin11XamlTrayItems()) {
+            if (it.ownerPid != 0 && seenPids.find(it.ownerPid) != seenPids.end()) continue;
+            if (!it.exePath.empty() && seenPaths.find(ToLowerW(it.exePath)) != seenPaths.end()) continue;
+            if (!it.tooltip.empty() && seenTips.find(ToLowerW(it.tooltip)) != seenTips.end()) continue;
+            if (!seen.insert(it.id).second) continue;
+            if (it.ownerPid != 0) seenPids.insert(it.ownerPid);
+            if (!it.exePath.empty()) seenPaths.insert(ToLowerW(it.exePath));
+            if (!it.tooltip.empty()) seenTips.insert(ToLowerW(it.tooltip));
+            merged.push_back(std::move(it));
+        }
+
+        // Direct self-tray guarantee on Win11 so DeskGrid always appears with native left/right click menus.
+        if (selfTrayHwnd_ && IsWindow(selfTrayHwnd_)) {
+            const DWORD selfPid = GetCurrentProcessId();
+            bool upgraded = false;
+            for (auto& it : merged) {
+                if (it.ownerPid == selfPid) {
+                    it.ownerHwnd = selfTrayHwnd_;
+                    it.uID = selfTrayUid_;
+                    it.uCallbackMessage = selfTrayCallbackMsg_;
+                    it.isUiaTray = false;
+                    it.label = L"DeskGrid";
+                    if (!selfTrayTooltip_.empty()) it.tooltip = selfTrayTooltip_;
+                    it.source = "self";
+                    upgraded = true;
+                    break;
+                }
+            }
+            if (!upgraded) {
+                TrayIconEntry selfEntry;
+                selfEntry.id = "self:" + std::to_string(selfTrayUid_);
+                selfEntry.ownerHwnd = selfTrayHwnd_;
+                selfEntry.ownerPid = selfPid;
+                selfEntry.uID = selfTrayUid_;
+                selfEntry.uCallbackMessage = selfTrayCallbackMsg_;
+                selfEntry.tooltip = selfTrayTooltip_.empty() ? L"DeskGrid" : selfTrayTooltip_;
+                selfEntry.label = L"DeskGrid";
+                selfEntry.exePath = QueryProcessPath(selfPid);
+                selfEntry.source = "self";
+                selfEntry.isUiaTray = false;
+                merged.insert(merged.begin(), std::move(selfEntry));
+            }
+        }
+
+        if (withIcons) {
+            for (auto& it : merged) {
+                if (!it.icon.HasVisiblePixels()) {
+                    it.icon = ExtractTrayIconPixels(it);
+                }
+            }
+        }
+    }
+
+    // Preserve already-decoded tray icons across background withIcons=false cache refreshes.
+    if (!trayCache_.empty()) {
+        std::unordered_map<std::string, IconPixels> prevIcons;
+        for (const auto& prev : trayCache_) {
+            if (prev.icon.HasVisiblePixels()) {
+                prevIcons.emplace(prev.id, prev.icon);
+            }
+        }
+        if (!prevIcons.empty()) {
+            for (auto& cur : merged) {
+                if (!cur.icon.HasVisiblePixels()) {
+                    auto it = prevIcons.find(cur.id);
+                    if (it != prevIcons.end()) {
+                        cur.icon = it->second;
+                    }
+                }
+            }
+        }
+    }
+
     trayCache_ = merged;
     trayCountSig_ = sig;
     trayCacheAt_ = now;
@@ -1350,6 +2332,42 @@ std::vector<TrayIconEntry> SystemStatus::ListTrayIcons(bool force, bool withIcon
 }
 
 bool SystemStatus::ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt) {
+    if (entry.isUiaTray) {
+        if (InvokeWin11UiaTrayAction(entry, rightClick, anchorScreenPt)) {
+            return true;
+        }
+        if (rightClick) {
+            // Do not accidentally launch a window when a right-click context menu isn't exposed.
+            return false;
+        }
+        if (entry.ownerPid != 0) {
+            struct FindCtx { DWORD pid; HWND found = nullptr; } ctx{entry.ownerPid, nullptr};
+            EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<FindCtx*>(lp);
+                DWORD wp = 0;
+                GetWindowThreadProcessId(hw, &wp);
+                if (wp == c->pid && IsWindowVisible(hw)) {
+                    const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+                    if (!(ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_NOACTIVATE)) {
+                        c->found = hw;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ctx));
+            if (ctx.found) {
+                if (IsIconic(ctx.found)) ShowWindowAsync(ctx.found, SW_RESTORE);
+                SetForegroundWindow(ctx.found);
+                return true;
+            }
+        }
+        if (!entry.exePath.empty()) {
+            ShellExecuteW(nullptr, L"open", entry.exePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return true;
+        }
+        return false;
+    }
+
     if (!entry.ownerHwnd || !IsWindow(entry.ownerHwnd) || entry.uCallbackMessage == 0) {
         return false;
     }
@@ -1461,7 +2479,16 @@ bool SystemStatus::WakeTrayResidentApp(const std::wstring& resolvedExePath, cons
 
 void SystemStatus::OpenNativeTrayOverflow() {
     HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
-    if (!overflow) return;
+    if (!overflow) {
+        // Windows 11 22H2+ XAML Overflow Island fallback
+        HWND win11Ov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+        if (win11Ov && IsWindowVisible(win11Ov)) {
+            ShowWindow(win11Ov, SW_HIDE);
+            return;
+        }
+        InvokeWin11UiaButtonByName(L"", /*matchChevron=*/true);
+        return;
+    }
     if (IsWindowVisible(overflow)) {
         ShowWindow(overflow, SW_HIDE);
         return;

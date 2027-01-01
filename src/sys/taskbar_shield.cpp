@@ -1,6 +1,7 @@
 #include "sys/taskbar_shield.h"
 
 #include <ShlObj.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 
 #include <filesystem>
@@ -19,6 +20,31 @@ namespace {
 constexpr UINT kAbmGetState = 0x00000004;
 constexpr UINT kAbmSetState = 0x0000000A;
 constexpr LPARAM kAbsAutoHide = 0x00000001;
+
+void SetHwndDwmCloak(HWND hwnd, bool cloak) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const BOOL val = cloak ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val, sizeof(val));
+}
+
+bool IsHwndDwmCloaked(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) {
+        return cloaked != 0;
+    }
+    return false;
+}
+
+// Cloak/uncloak Win11 XAML taskbar island bridge children so acrylic/1px hover line never bleeds through.
+void SetWin11TaskbarBridgeCloak(HWND taskbar, bool cloak) {
+    if (!taskbar || !IsWindow(taskbar)) return;
+    HWND child = nullptr;
+    while ((child = FindWindowExW(taskbar, child, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) != nullptr) {
+        SetHwndDwmCloak(child, cloak);
+        ShowWindow(child, cloak ? SW_HIDE : SW_SHOW);
+    }
+}
 
 std::vector<HWND> CollectTaskbarWindows() {
     std::vector<HWND> list;
@@ -161,7 +187,8 @@ void TaskbarShield::ForceRestoreIfCloaked() {
         const LONG ex = GetWindowLongW(tb, GWL_EXSTYLE);
         const bool transparent = (ex & WS_EX_TRANSPARENT) != 0;
         const bool hiddenWin = !IsWindowVisible(tb);
-        if (rgnNull || transparent || hiddenWin) {
+        const bool dwmCloaked = IsHwndDwmCloaked(tb);
+        if (rgnNull || transparent || hiddenWin || dwmCloaked) {
             anyCloaked = true;
             UncloakHwnd(tb);
         }
@@ -200,6 +227,8 @@ void TaskbarShield::CloakHwnd(HWND hwnd) {
         }
     }
 
+    SetHwndDwmCloak(hwnd, true);
+    SetWin11TaskbarBridgeCloak(hwnd, true);
     if (IsWindowVisible(hwnd)) {
         ShowWindow(hwnd, SW_HIDE);
     }
@@ -207,6 +236,8 @@ void TaskbarShield::CloakHwnd(HWND hwnd) {
 
 void TaskbarShield::UncloakHwnd(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
+    SetHwndDwmCloak(hwnd, false);
+    SetWin11TaskbarBridgeCloak(hwnd, false);
     SetWindowRgn(hwnd, nullptr, TRUE);
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
@@ -319,7 +350,8 @@ void TaskbarShield::GuardTick() {
         const bool rgnOk = (GetWindowRgnBox(tb, &box) == NULLREGION);
         const LONG ex = GetWindowLongW(tb, GWL_EXSTYLE);
         const bool bitsOk = ((ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT));
-        if (!rgnOk || !bitsOk || IsWindowVisible(tb)) {
+        const bool dwmOk = IsHwndDwmCloaked(tb);
+        if (!rgnOk || !bitsOk || !dwmOk || IsWindowVisible(tb)) {
             CloakHwnd(tb);
         }
     }

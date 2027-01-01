@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(DeskGrid VERSION 1.0.0 LANGUAGES CXX)
+project(DeskGrid VERSION 1.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,8 @@ add_library(deskgrid_core STATIC
     src/sys/calendar_weather.cpp
     src/sys/desktop_organizer.cpp
     src/sys/file_index.cpp
+    src/sys/notification_app_catalog.cpp
+    src/sys/notification_center.cpp
     src/sys/media_controller.cpp
     src/ui/dock_magnify.cpp
     src/ui/dock_window.cpp
@@ -36,6 +38,7 @@ add_library(deskgrid_core STATIC
     src/ui/folder_stack_popup.cpp
     src/ui/glass_confirm_dialog.cpp
     src/ui/group_drawer_popup.cpp
+    src/ui/notification_banner.cpp
     src/ui/organizer_popup.cpp
     src/ui/menubar_window.cpp
     src/ui/settings_window.cpp

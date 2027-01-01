@@ -11,7 +11,9 @@
 #include "gfx/d2d_context.h"
 #include "gfx/layered_surface.h"
 #include "sys/calendar_weather.h"
+#include "sys/notification_center.h"
 #include "sys/system_status.h"
+#include <unordered_map>
 
 namespace dg {
 
@@ -22,6 +24,7 @@ enum class MenuBarPopup {
     Battery,
     Volume,
     ControlCenter,
+    Notifications,
     Clock,
     Weather,
     Power,
@@ -40,6 +43,7 @@ struct MenuBarOptions {
 struct MenuBarCallbacks {
     std::function<void(bool isDark)> onThemeChanged;
     std::function<void(bool hideTaskbar)> onHideTaskbarChanged;
+    std::function<void(bool dnd)> onDndChanged;
     std::function<void()> onReloadConfig;
     std::function<void()> onOpenSettings;
     std::function<void()> onWeatherUpdated;
@@ -101,6 +105,7 @@ private:
         D2D1_RECT_F rect{};
         int trayIndex = -1;
         int wifiIndex = -1;
+        uint64_t notifId = 0;
     };
 
     struct TrayVisual {
@@ -154,6 +159,7 @@ private:
     void DrawBatteryGlyph(ID2D1DCRenderTarget* rt, float x, float y, float w, float h, int pct, bool charging, D2D1_COLOR_F fg);
     void DrawVolumeGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, int vol, bool muted, D2D1_COLOR_F color);
     void DrawControlCenterGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color);
+    void DrawBellGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
     void DrawDesktopGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool restored);
     void DrawMoonGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F color);
     void DrawPowerGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color);
@@ -204,6 +210,13 @@ private:
     std::vector<WifiNetworkEntry> wifiNetworks_;
     std::wstring wifiStatusText_;
     WeatherSnapshot weather_{};
+    int notifUnreadCount_ = 0;
+    bool notifDnd_ = false;
+    float notifScrollY_ = 0.0f;
+    float notifMaxScrollY_ = 0.0f;
+    std::vector<AppNotification> recentNotifs_;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap>> notifIconCache_;
+    ID2D1RenderTarget* notifIconCacheRt_ = nullptr;
     std::string lastSig_;
 
     std::vector<BarHitItem> barHits_;

@@ -6,7 +6,21 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2027-01-01
+
+本次小版本重点完成 **自制毛玻璃通知接管与多账号角标**、**全机器通用通知应用图标库**、**Windows 11 深度适配（Build 26300 实机通过）** 以及 **零 UAC 桌面收纳与系统虚拟图标可逆隐藏**，同时将闲置内存占用优化约一半（`~20–37 MB`）。
+
 ### Added
+- **自制毛玻璃通知接管 & 顶部通知中心**：自动隐藏 Windows 10 / 11 系统原生 Toast 弹窗（退出时恢复），改由屏幕右上角毛玻璃卡片以高刷 `DwmFlush` 同步动画弹出，防点击卡死并支持长文本省略截断；顶部状态栏新增通知铃铛、未读红点与**勿扰模式**开关（持久化至配置），支持滚轮浏览最近 30 条通知与一键清空。
+- **QQ / 微信 / 企业微信多账号角标与去重**：支持解析 NTQQ、微信 3.x/4.x 多开账号与对应 PID，Dock 悬停预览按账号分别展示未读数与最新消息预览并可单独清理，消除同一消息双弹窗（同时修复「自定义账号备注」弹窗文字溢出）。
+- **全机器通用通知应用图标预索引库（`NotificationAppCatalog`）**：启动后台低优先级扫描 `shell:AppsFolder`、`AppUserModelId` 注册表与 WPN `HandlerAssets`，并监听开始菜单新装应用，将真实应用名与 `96×96` 图标缓存至 `%APPDATA%\deskgrid-dock-native\notif_app_cache\`（彻底卸载时自动清理）；冷门应用首次未命中自动补学并回填历史记录。
+- **Windows 11 深度适配（Build 26300 实机验证）**：
+  - `TaskbarShield` 新增 `DWMWA_CLOAK` 同步隐藏/恢复 `Shell_TrayWnd` 与 `DesktopWindowContentBridge` XAML 宿主，彻底消除底部 `1px` 残影。
+  - 新增 `HKCU\Control Panel\NotifyIconSettings` 注册表与当前会话活跃进程匹配引擎，通过 WIC 直解系统自带 `IconSnapshot` 原始 PNG（清晰度 1:1 对齐原生），严格过滤任务栏固定应用按钮（不再混入 Outlook/Edge/Store 蓝点）。
+  - 新增无闪烁 `DWMWA_CLOAK` 隐身唤醒 XAML 溢出岛与 `IUIAutomationElement3::ShowContextMenu()`，恢复 Windows 安全中心、VMware Tools 等第三方后台应用原生右键菜单并自动吸附到顶部栏下方。
+  - 补齐 Win11 Toast 窗口（`XamlExplorerHostIslandWindow` / `shellhost`）识别与 `DWMWA_CLOAK` 接管/恢复。
+- **一键收纳可逆隐藏 Windows 系统虚拟图标**：自动按 CLSID 精准隐藏「回收站、此电脑、用户的文件、网络、控制面板」及 Win11「了解此图片」（不影响新下载或拖回桌面的文件），原值持久化备份至 `organizer-manifest.json`，在全部还原、正常退出、系统关机/重启（`WM_ENDSESSION`）与卸载时按原值无损恢复且不重启资源管理器。
+- **桌面便携版自身收纳支持**：放在桌面运行的 `DeskGrid-v1.0.1.exe` 可随「一键收纳」同卷安全收进收纳箱，并自动同步开机自启路径、关机/退出自动还原及卸载时准确自删。
 - **项目文档体系**：补齐 `README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`LICENSE` 及 `.github/` Issue 与 Pull Request 模板。
 - **退出自动还原桌面**：程序退出时自动还原所有已收纳的桌面图标（`d33a19e`）。
 - **收纳状态记忆**：每次还原（全部还原、单个还原、拖出到桌面、退出自动还原）都会记录文件的自定义分组与 Dock 固定状态，保存在 `organizer-manifest.json` 的 `lastSession` 字段；再次收纳同名文件时自动回到原分组并重新固定到 Dock。
@@ -17,11 +31,14 @@
 - **统一液态玻璃确认弹窗**：新增 `GlassConfirmDialog` 组件，电源菜单（关机/重启/注销）与托盘「彻底清理并卸载…」的二次确认窗口全部替换为液态玻璃模态对话框（全应用零原生 `MessageBox`），电源弹窗文案精简为明确的保存文档提醒。
 
 ### Changed
+- **闲置内存占用减半**：优化缓存与渲染释放策略，闲置内存占用从 `~83 MB` 降至 `~20–37 MB`。
+- **退出/还原/启动零 UAC 弹窗**：`OrganizeDesktopAll` 与 `RestoreAllToDesktop` 在启动自动收纳、正常退出、`--restore-desktop` 与 `--clean-uninstall` 下禁用自动提权，公共桌面快捷方式还原失败时自动无感回落至用户桌面并保留原坐标。
 - **开机自启提速与原子化亮相**：开启开机自启时同步写入 `StartupDelayInMSec = 0` 消除 Windows 默认 ~10 秒启动延迟；`OrganizeDesktopAll` 移除同步刷盘标志 `MOVEFILE_WRITE_THROUGH` 并增加桌面 ListView 重绘冻结（消除左上角图标残留闪烁）；启动自动收纳前置到 Dock 初始化之前，Dock、顶部状态栏与桌面小组件改为全量离屏预渲染后同帧同步亮相。
 - **桌面图标自动避让小组件卡片**：翻转重叠优先级——桌面小组件卡片位置固定不被新图标推走，通过 `ReadDirectoryChangesW` 实时桌面目录监听、后台线程即刻预冻结桌面重绘与 `MoveDesktopIconsAwayFromRectsWithFreeze`（含安全解冻兜底并密封左上角贴边缝隙），新安装应用或下载文件落地后尽可能在绘制前移至避开所有卡片的空闲网格位置（开启 Windows 自动排列时不强行冲突）。
 - **修复媒体控制卡片播放/暂停按钮回弹双闪**：新增 `playHoldUntil_` 乐观状态锁窗并即时同步频谱动画定时器，防止旧 SMTC 快照在切换瞬间把按钮打回旧图标导致反复闪动。
 
 ### Fixed
+- 修复后台 `ListTrayIcons(false, false)` 缓存过期刷新覆盖清空已解码 `IconSnapshot` 位图的问题，避免打开后台托盘面板数秒后 VMware 等第三方应用图标突然缩小变糊。
 - 修复「全部还原」及退出自动还原后，Dock 中仍残留已还原应用的问题：现在按条目 id 与路径（忽略大小写与斜杠）匹配清理，并清除指向已不存在文件的收纳项。
 - 修复新建分组时输入已存在的分组名，点击确定无任何反应的问题：现在会直接切换到该分组。
 - 修复便携版移动、重命名或升级后开机自启仍指向旧路径的问题：程序启动时自动将注册表自启路径同步为当前可执行文件。

@@ -62,6 +62,9 @@ struct AppSettings {
     bool hoverSwitcherEnabled = true;
     bool dragReorderEnabled = true;
     bool desktopWidgetsEnabled = true;
+    bool customNotificationsEnabled = true;
+    bool dockBadgeEnabled = true;
+    bool doNotDisturb = false;
     nlohmann::json extra = nlohmann::json::object();
 };
 

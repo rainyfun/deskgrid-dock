@@ -378,6 +378,10 @@ void MenuBarWindow::ReleaseResources() {
     fontSmallCenter_.Reset();
     fontMicroCenter_.Reset();
     fontIme_.Reset();
+    notifIconCache_.clear();
+    notifIconCacheRt_ = nullptr;
+    notifScrollY_ = 0.0f;
+    notifMaxScrollY_ = 0.0f;
 }
 
 void MenuBarWindow::SetDarkTheme(bool isDark, bool redraw) {
@@ -465,17 +469,41 @@ void MenuBarWindow::RefreshSystemSnapshot(bool forceTray) {
     ime_ = ss.GetImeState(lastExternalFgHwnd_);
     activeAppName_ = ss.GetActiveAppName(lastExternalFgHwnd_, GetCurrentProcessId());
     clockText_ = FormatMacClock(options_.showSeconds);
+    notifUnreadCount_ = NotificationCenter::Instance().TotalUnreadCount();
+    notifDnd_ = NotificationCenter::Instance().IsDoNotDisturb();
+    if (popup_ == MenuBarPopup::Notifications) {
+        recentNotifs_ = NotificationCenter::Instance().RecentNotifications(30);
+    }
 
     if (forceTray || popup_ == MenuBarPopup::Tray) {
         const auto raw = ss.ListTrayIcons(forceTray, true);
-        trayItems_.clear();
-        trayItems_.reserve(raw.size());
-        for (const auto& e : raw) {
-            TrayVisual tv;
-            tv.entry = e;
-            trayItems_.push_back(std::move(tv));
+        const DWORD selfPid = GetCurrentProcessId();
+        bool changed = forceTray || (raw.size() != trayItems_.size());
+        if (!changed) {
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const auto& cur = trayItems_[i];
+                const auto& next = raw[i];
+                if (cur.entry.id != next.id ||
+                    cur.entry.label != next.label ||
+                    cur.entry.icon.width != next.icon.width ||
+                    cur.entry.icon.height != next.icon.height ||
+                    cur.entry.icon.bgra.size() != next.icon.bgra.size() ||
+                    (next.ownerPid != selfPid && next.icon.HasVisiblePixels() && !cur.bitmap)) {
+                    changed = true;
+                    break;
+                }
+            }
         }
-        UploadTrayBitmaps();
+        if (changed) {
+            trayItems_.clear();
+            trayItems_.reserve(raw.size());
+            for (const auto& e : raw) {
+                TrayVisual tv;
+                tv.entry = e;
+                trayItems_.push_back(std::move(tv));
+            }
+            UploadTrayBitmaps();
+        }
     }
 }
 
@@ -489,6 +517,8 @@ void MenuBarWindow::RefreshStateAndDraw(bool force) {
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(activeAppName_))) + "|" +
                             std::to_string(static_cast<int>(std::hash<std::wstring>{}(clockText_))) + "|" +
                             std::to_string(trayItems_.size()) + "|" +
+                            std::to_string(notifUnreadCount_) + "|" +
+                            (notifDnd_ ? "Q1" : "Q0") + "|" +
                             (weather_.ok ? std::to_string(static_cast<int>(std::lround(weather_.tempC))) : "W0") + "|" +
                             (isDark_ ? "D" : "L");
 
@@ -532,6 +562,18 @@ void MenuBarWindow::OpenPopup(MenuBarPopup popup) {
 
     if (popup_ == MenuBarPopup::Tray) {
         RefreshSystemSnapshot(true);
+    } else if (popup_ == MenuBarPopup::Notifications) {
+        notifUnreadCount_ = NotificationCenter::Instance().TotalUnreadCount();
+        notifDnd_ = NotificationCenter::Instance().IsDoNotDisturb();
+        notifScrollY_ = 0.0f;
+        notifMaxScrollY_ = 0.0f;
+        recentNotifs_ = NotificationCenter::Instance().RecentNotifications(30);
+        for (auto& rn : recentNotifs_) {
+            if (rn.iconPbgra.empty()) {
+                NotificationCenter::PreloadIconPixels(rn);
+            }
+        }
+        notifIconCache_.clear();
     } else if (popup_ == MenuBarPopup::Volume || popup_ == MenuBarPopup::ControlCenter) {
         volume_ = SystemStatus::Instance().GetVolumeState(true);
         if (popup_ == MenuBarPopup::ControlCenter) {
@@ -579,6 +621,10 @@ void MenuBarWindow::ClosePopup() {
     draggingVolume_ = false;
     hoveredPopupId_.clear();
     wifiStatusText_.clear();
+    notifIconCache_.clear();
+    notifIconCacheRt_ = nullptr;
+    notifScrollY_ = 0.0f;
+    notifMaxScrollY_ = 0.0f;
     if (surface_.Handle()) {
         KillTimer(surface_.Handle(), kTimerWifiScan);
         if (!options_.showSeconds) {
@@ -691,6 +737,7 @@ void MenuBarWindow::BuildBarHitLayout(float winW) {
         pushRight("weather", 22.0f + labelW + 8.0f);
     }
     pushRight("control", 28.0f);
+    pushRight("notif", notifUnreadCount_ > 99 ? 46.0f : (notifUnreadCount_ > 9 ? 42.0f : (notifUnreadCount_ > 0 ? 39.0f : 28.0f)));
     if (options_.showVolume) {
         pushRight("volume", 28.0f);
     }
@@ -762,6 +809,20 @@ D2D1_RECT_F MenuBarWindow::ComputePopupRect(float winW) const {
             popH = 290.0f;
             rightEdge = winW - 14.0f;
             break;
+        case MenuBarPopup::Notifications: {
+            popW = 352.0f;
+            const float dndBannerH = notifDnd_ ? 28.0f : 0.0f;
+            const size_t shown = (std::min)(recentNotifs_.size(), static_cast<size_t>(5));
+            popH = (shown == 0 ? 176.0f : (50.0f + static_cast<float>(shown) * 70.0f + 10.0f)) + dndBannerH;
+            rightEdge = winW - 150.0f;
+            for (const auto& bh : barHits_) {
+                if (bh.id == "notif") {
+                    rightEdge = bh.rect.right + 120.0f;
+                    break;
+                }
+            }
+            break;
+        }
         case MenuBarPopup::Clock:
             popW = 324.0f;
             popH = 394.0f;
@@ -881,6 +942,7 @@ void MenuBarWindow::OnLeftButtonUp(int px, int py) {
             else if (h.id == "network") OpenPopup(MenuBarPopup::Network);
             else if (h.id == "battery") OpenPopup(MenuBarPopup::Battery);
             else if (h.id == "volume") OpenPopup(MenuBarPopup::Volume);
+            else if (h.id == "notif") OpenPopup(MenuBarPopup::Notifications);
             else if (h.id == "control") OpenPopup(MenuBarPopup::ControlCenter);
             else if (h.id == "clock") OpenPopup(MenuBarPopup::Clock);
             else if (h.id == "weather") OpenPopup(MenuBarPopup::Weather);
@@ -1086,6 +1148,53 @@ void MenuBarWindow::HandlePopupClick(const PopupHitItem& hit, bool rightClick) {
             wifiNetworks_ = ss.ListWifiNetworks(false);
             wifiStatusText_ = connected ? L"" : L"";
             RenderFrame(true);
+        }
+        return;
+    }
+
+    if (hit.id == "notif-toggle-dnd") {
+        notifDnd_ = !notifDnd_;
+        NotificationCenter::Instance().SetDoNotDisturb(notifDnd_);
+        if (callbacks_.onDndChanged) {
+            callbacks_.onDndChanged(notifDnd_);
+        }
+        UpdateWindowBounds();
+        RenderFrame(true);
+        return;
+    }
+    if (hit.id == "notif-clear-all") {
+        NotificationCenter::Instance().ClearAll();
+        recentNotifs_.clear();
+        notifUnreadCount_ = 0;
+        notifScrollY_ = 0.0f;
+        notifMaxScrollY_ = 0.0f;
+        notifIconCache_.clear();
+        UpdateWindowBounds();
+        RenderFrame(true);
+        return;
+    }
+    if (hit.id.rfind("notif-dismiss-", 0) == 0 && hit.notifId != 0) {
+        NotificationCenter::Instance().DismissNotification(hit.notifId);
+        recentNotifs_ = NotificationCenter::Instance().RecentNotifications(30);
+        notifUnreadCount_ = NotificationCenter::Instance().TotalUnreadCount();
+        notifIconCache_.erase(hit.notifId);
+        UpdateWindowBounds();
+        RenderFrame(true);
+        return;
+    }
+    if (hit.id.rfind("notif-open-", 0) == 0 && hit.notifId != 0) {
+        AppNotification chosen{};
+        bool found = false;
+        for (const auto& rn : recentNotifs_) {
+            if (rn.id == hit.notifId) {
+                chosen = rn;
+                found = true;
+                break;
+            }
+        }
+        ClosePopup();
+        if (found) {
+            NotificationCenter::Instance().ActivateNotification(chosen);
         }
         return;
     }
@@ -1315,6 +1424,15 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
                 return 0;
             }
+            if (popup_ == MenuBarPopup::Notifications && notifMaxScrollY_ > 0.5f) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (delta != 0) {
+                    const float step = (static_cast<float>(delta) / 120.0f) * 48.0f;
+                    notifScrollY_ = std::clamp(notifScrollY_ - step, 0.0f, notifMaxScrollY_);
+                    RenderFrame(true);
+                }
+                return 0;
+            }
             break;
         }
         case kWmWeatherDone: {
@@ -1364,7 +1482,8 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         wcscmp(cls, L"Shell_TrayWnd") == 0 ||
                         wcscmp(cls, L"Progman") == 0 ||
                         wcscmp(cls, L"WorkerW") == 0 ||
-                        wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
+                        wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+                        wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0) {
                         return;
                     }
                     const bool isWin32Menu = (wcscmp(cls, L"#32768") == 0);
@@ -1389,6 +1508,29 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                         RECT after{};
                         if (GetWindowRect(w, &after) && after.top < pendingMenuMinY_) {
                             MoveWindow(w, rc.left, pendingMenuMinY_, ww, hh, TRUE);
+                        }
+                    } else if (isWin32Menu && rc.top > pendingMenuMinY_ + 220) {
+                        // Win11 tray apps may spawn #32768 menus at the hidden bottom taskbar position.
+                        HMONITOR hMon = MonitorFromPoint(
+                            POINT{pendingTrayScreenRect_.left, pendingTrayScreenRect_.top},
+                            MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        RECT monRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+                        if (GetMonitorInfoW(hMon, &mi)) {
+                            monRc = mi.rcMonitor;
+                        }
+                        const int maxX = (std::max)(static_cast<int>(monRc.left) + 8,
+                                                    static_cast<int>(monRc.right) - ww - 8);
+                        const int targetX = std::clamp(
+                            static_cast<int>(pendingTrayScreenRect_.left),
+                            static_cast<int>(monRc.left) + 8,
+                            maxX);
+                        SetWindowPos(w, nullptr, targetX, pendingMenuMinY_, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        RECT after{};
+                        if (GetWindowRect(w, &after) && after.top > pendingMenuMinY_ + 80) {
+                            MoveWindow(w, targetX, pendingMenuMinY_, ww, hh, TRUE);
                         }
                     }
                 };
@@ -2753,6 +2895,43 @@ void MenuBarWindow::DrawControlCenterGlyph(ID2D1DCRenderTarget* rt, float cx, fl
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 4.1f, cy + 3.1f), 2.2f, 2.2f), brush_.Get());
 }
 
+void MenuBarWindow::DrawBellGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, float size, D2D1_COLOR_F color) {
+    const float s = size / 14.0f;
+    ID2D1Factory* factory = ctx_.D2DFactory();
+    brush_->SetColor(color);
+    if (factory) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(factory->CreatePathGeometry(&geo)) && geo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(cx - 5.2f * s, cy + 3.2f * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx - 4.0f * s, cy + 1.8f * s),
+                    D2D1::Point2F(cx - 4.1f * s, cy - 1.4f * s),
+                    D2D1::Point2F(cx - 3.6f * s, cy - 2.8f * s)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx - 2.8f * s, cy - 5.4f * s),
+                    D2D1::Point2F(cx + 2.8f * s, cy - 5.4f * s),
+                    D2D1::Point2F(cx + 3.6f * s, cy - 2.8f * s)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx + 4.1f * s, cy - 1.4f * s),
+                    D2D1::Point2F(cx + 4.0f * s, cy + 1.8f * s),
+                    D2D1::Point2F(cx + 5.2f * s, cy + 3.2f * s)));
+                sink->AddLine(D2D1::Point2F(cx - 5.2f * s, cy + 3.2f * s));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                rt->DrawGeometry(geo.Get(), brush_.Get(), 1.3f);
+            }
+        }
+    } else {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 0.8f * s), 3.8f * s, 4.4f * s), brush_.Get(), 1.25f);
+        rt->DrawLine(D2D1::Point2F(cx - 5.2f * s, cy + 3.2f * s), D2D1::Point2F(cx + 5.2f * s, cy + 3.2f * s), brush_.Get(), 1.25f);
+    }
+    // Small top knob & bottom clapper
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 5.3f * s), 0.9f * s, 0.9f * s), brush_.Get());
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 4.8f * s), 1.35f * s, 1.15f * s), brush_.Get());
+}
+
 void MenuBarWindow::DrawDesktopGlyph(ID2D1DCRenderTarget* rt, float cx, float cy, D2D1_COLOR_F color, bool restored) {
     brush_->SetColor(color);
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 4.8f, cx + 6.5f, cy + 3.2f), 1.8f, 1.8f), brush_.Get(), 1.2f);
@@ -3052,6 +3231,230 @@ void MenuBarWindow::DrawPopup(ID2D1DCRenderTarget* rt, float winW) {
 
         drawPowerRow("power-restart", L"重新启动…", L"", false, 2);
         drawPowerRow("power-shutdown", L"关机…", L"", true, 3);
+        return;
+    }
+
+    if (popup_ == MenuBarPopup::Notifications) {
+        if (notifIconCacheRt_ != rt) {
+            notifIconCache_.clear();
+            notifIconCacheRt_ = rt;
+        }
+        const float pad = 12.0f;
+        const D2D1_COLOR_F appleRed = Rgba(255, 59, 48, 1.0f);
+        const D2D1_COLOR_F dndIndigo = Rgba(88, 86, 214, 1.0f);
+
+        // Header
+        const float headerY = pr.top + 10.0f;
+        drawText(L"通知中心", fontTitle_.Get(),
+                 D2D1::RectF(pr.left + 16.0f, headerY, pr.left + 110.0f, headerY + 26.0f), fg);
+        if (notifUnreadCount_ > 0) {
+            const std::wstring uStr = notifUnreadCount_ > 99 ? L"99+" : std::to_wstring(notifUnreadCount_);
+            const float bw = notifUnreadCount_ > 99 ? 28.0f : (notifUnreadCount_ > 9 ? 22.0f : 18.0f);
+            const D2D1_RECT_F badgeRc = D2D1::RectF(pr.left + 84.0f, headerY + 4.0f, pr.left + 84.0f + bw, headerY + 22.0f);
+            brush_->SetColor(notifDnd_ ? dndIndigo : appleRed);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 9.0f, 9.0f), brush_.Get());
+            drawText(uStr, fontMicroCenter_.Get(), badgeRc, D2D1::ColorF(1, 1, 1, 1));
+        }
+
+        // Do Not Disturb pill toggle (right side beside Clear All)
+        const D2D1_RECT_F dndRc = recentNotifs_.empty()
+            ? D2D1::RectF(pr.right - 68.0f, headerY + 2.0f, pr.right - 14.0f, headerY + 24.0f)
+            : D2D1::RectF(pr.right - 128.0f, headerY + 2.0f, pr.right - 76.0f, headerY + 24.0f);
+        popupHits_.push_back({"notif-toggle-dnd", dndRc, -1, -1, 0});
+        const bool dndHov = (hoveredPopupId_ == "notif-toggle-dnd");
+        if (notifDnd_) {
+            brush_->SetColor(dndHov ? Rgba(106, 104, 232, 1.0f) : dndIndigo);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(dndRc, 11.0f, 11.0f), brush_.Get());
+            drawText(L"勿扰", fontMicroCenter_.Get(), dndRc, D2D1::ColorF(1, 1, 1, 1));
+        } else {
+            brush_->SetColor(dndHov
+                                 ? (isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.11f))
+                                 : (isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(dndRc, 11.0f, 11.0f), brush_.Get());
+            drawText(L"勿扰", fontMicroCenter_.Get(), dndRc, dndHov ? fg : muted);
+        }
+
+        if (!recentNotifs_.empty()) {
+            const D2D1_RECT_F clrRc = D2D1::RectF(pr.right - 70.0f, headerY + 1.0f, pr.right - 12.0f, headerY + 25.0f);
+            popupHits_.push_back({"notif-clear-all", clrRc, -1, -1, 0});
+            const bool clrHov = (hoveredPopupId_ == "notif-clear-all");
+            if (clrHov) {
+                brush_->SetColor(hoverBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(clrRc, 7.0f, 7.0f), brush_.Get());
+            }
+            drawText(L"全部清除", fontSmallCenter_.Get(), clrRc, clrHov ? appleBlue : muted);
+        }
+
+        const float sepY = pr.top + 42.0f;
+        brush_->SetColor(sepCol);
+        rt->DrawLine(D2D1::Point2F(pr.left + 12.0f, sepY), D2D1::Point2F(pr.right - 12.0f, sepY), brush_.Get(), 1.0f);
+
+        float dndBannerH = 0.0f;
+        if (notifDnd_) {
+            const D2D1_RECT_F stripRc = D2D1::RectF(pr.left + 12.0f, sepY + 6.0f, pr.right - 12.0f, sepY + 26.0f);
+            brush_->SetColor(isDark_ ? Rgba(88, 86, 214, 0.22f) : Rgba(88, 86, 214, 0.12f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(stripRc, 6.0f, 6.0f), brush_.Get());
+            drawText(L"勿扰模式已开启 · 横幅弹窗已静音", fontMicroCenter_.Get(), stripRc,
+                     isDark_ ? Rgba(196, 195, 255, 0.96f) : Rgba(67, 56, 202, 0.94f));
+            dndBannerH = 28.0f;
+        }
+
+        if (recentNotifs_.empty()) {
+            notifScrollY_ = 0.0f;
+            notifMaxScrollY_ = 0.0f;
+            const float ecx = (pr.left + pr.right) * 0.5f;
+            const float ecy = sepY + dndBannerH + 52.0f;
+            DrawCircleBadge(rt, ecx, ecy, 22.0f, isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
+            DrawBellGlyph(rt, ecx, ecy, 18.0f, muted);
+            drawText(L"暂无新通知", fontSmallCenter_.Get(),
+                     D2D1::RectF(pr.left + 20.0f, ecy + 28.0f, pr.right - 20.0f, ecy + 48.0f), fg);
+            drawText(L"收到应用消息时会汇总显示在这里", fontMicroCenter_.Get(),
+                     D2D1::RectF(pr.left + 20.0f, ecy + 47.0f, pr.right - 20.0f, ecy + 66.0f), muted);
+            return;
+        }
+
+        auto formatAgo = [](std::chrono::system_clock::time_point tp) -> std::wstring {
+            const auto diffSec = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now() - tp).count();
+            if (diffSec < 15) return L"刚刚";
+            if (diffSec < 60) return std::to_wstring(diffSec) + L" 秒前";
+            const auto diffMin = diffSec / 60;
+            if (diffMin < 60) return std::to_wstring(diffMin) + L" 分钟前";
+            const auto diffHr = diffMin / 60;
+            if (diffHr < 24) return std::to_wstring(diffHr) + L" 小时前";
+            return L"较早";
+        };
+
+        const float listTop = sepY + dndBannerH + 8.0f;
+        const float listBottom = pr.bottom - 10.0f;
+        const float viewH = (std::max)(1.0f, listBottom - listTop);
+        const float contentH = static_cast<float>(recentNotifs_.size()) * 70.0f - 8.0f;
+        notifMaxScrollY_ = (std::max)(0.0f, contentH - viewH);
+        notifScrollY_ = std::clamp(notifScrollY_, 0.0f, notifMaxScrollY_);
+        const float cardRightPad = (notifMaxScrollY_ > 0.5f) ? 14.0f : (pad - 2.0f);
+
+        rt->PushAxisAlignedClip(
+            D2D1::RectF(pr.left + 4.0f, listTop - 2.0f, pr.right - 4.0f, listBottom + 2.0f),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        for (size_t i = 0; i < recentNotifs_.size(); ++i) {
+            const float ry = listTop + static_cast<float>(i) * 70.0f - notifScrollY_;
+            if (ry + 62.0f < listTop - 4.0f || ry > listBottom + 4.0f) {
+                continue;
+            }
+            auto& n = recentNotifs_[i];
+            const std::string rowHitId = "notif-open-" + std::to_string(n.id);
+            const std::string disHitId = "notif-dismiss-" + std::to_string(n.id);
+            const D2D1_RECT_F card = D2D1::RectF(pr.left + pad - 2.0f, ry, pr.right - cardRightPad, ry + 62.0f);
+            const D2D1_RECT_F disRc = D2D1::RectF(card.right - 24.0f, card.top + 6.0f, card.right - 6.0f, card.top + 24.0f);
+            const bool cardHov = (hoveredPopupId_ == rowHitId || hoveredPopupId_ == disHitId);
+            const bool disHov = (hoveredPopupId_ == disHitId);
+
+            // Subtle row background
+            brush_->SetColor(cardHov
+                                 ? (isDark_ ? Rgba(255, 255, 255, 0.11f) : Rgba(255, 255, 255, 0.72f))
+                                 : (isDark_ ? Rgba(255, 255, 255, 0.05f) : Rgba(255, 255, 255, 0.48f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(card, 12.0f, 12.0f), brush_.Get());
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(15, 23, 42, 0.06f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 12.0f, 12.0f), brush_.Get(), 0.8f);
+
+            // Icon (real sender avatar / real app icon / neutral bell)
+            const D2D1_RECT_F av = D2D1::RectF(card.left + 10.0f, card.top + 13.0f, card.left + 46.0f, card.top + 49.0f);
+            ID2D1Bitmap* bmp = nullptr;
+            auto cit = notifIconCache_.find(n.id);
+            if (cit != notifIconCache_.end()) {
+                bmp = cit->second.Get();
+            } else {
+                if (n.iconPbgra.empty()) {
+                    NotificationCenter::PreloadIconPixels(n);
+                }
+                if (n.iconW > 0 && n.iconH > 0 &&
+                    n.iconPbgra.size() >= static_cast<size_t>(n.iconW) * n.iconH * 4) {
+                    ComPtr<ID2D1Bitmap> created;
+                    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                        96.0f, 96.0f);
+                    if (SUCCEEDED(rt->CreateBitmap(
+                            D2D1::SizeU(static_cast<UINT32>(n.iconW), static_cast<UINT32>(n.iconH)),
+                            n.iconPbgra.data(), static_cast<UINT32>(n.iconW * 4), props, &created)) && created) {
+                        bmp = created.Get();
+                        notifIconCache_[n.id] = std::move(created);
+                    }
+                }
+            }
+            if (bmp) {
+                rt->DrawBitmap(bmp, av, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (n.iconIsPhoto) {
+                    brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.16f) : Rgba(15, 23, 42, 0.10f));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(av, 10.0f, 10.0f), brush_.Get(), 0.8f);
+                }
+            } else {
+                brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.10f) : Rgba(15, 23, 42, 0.08f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(av, 10.0f, 10.0f), brush_.Get());
+                DrawBellGlyph(rt, (av.left + av.right) * 0.5f, (av.top + av.bottom) * 0.5f, 15.0f, muted);
+            }
+
+            const float textX = av.right + 10.0f;
+            float appLeft = textX;
+            if (n.unread) {
+                brush_->SetColor(notifDnd_ ? dndIndigo : appleRed);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(textX + 3.0f, card.top + 12.0f), 3.0f, 3.0f), brush_.Get());
+                appLeft = textX + 10.0f;
+            }
+            const std::wstring appLbl = n.appName.empty() ? L"通知" : n.appName;
+            drawText(appLbl, fontSub_.Get(),
+                     D2D1::RectF(appLeft, card.top + 5.0f, card.right - 72.0f, card.top + 20.0f), muted);
+            if (!cardHov) {
+                drawText(formatAgo(n.timestamp), fontSub_.Get(),
+                         D2D1::RectF(card.right - 68.0f, card.top + 5.0f, card.right - 10.0f, card.top + 20.0f), muted);
+            }
+            const std::wstring titleStr = n.title.empty() ? appLbl : n.title;
+            drawText(titleStr, fontBody_.Get(),
+                     D2D1::RectF(textX, card.top + 19.0f, card.right - 10.0f, card.top + 37.0f), fg);
+            std::wstring bodyLine = n.body;
+            for (auto& ch : bodyLine) {
+                if (ch == L'\r' || ch == L'\n') ch = L' ';
+            }
+            drawText(bodyLine, fontSub_.Get(),
+                     D2D1::RectF(textX, card.top + 38.0f, card.right - 10.0f, card.bottom - 7.0f), muted);
+
+            // Hit area: clip to visible list viewport so scrolled-out rows never intercept clicks
+            if (cardHov) {
+                brush_->SetColor(disHov
+                                     ? Rgba(255, 59, 48, isDark_ ? 0.30f : 0.16f)
+                                     : (isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.08f)));
+                rt->FillEllipse(D2D1::Ellipse(
+                    D2D1::Point2F((disRc.left + disRc.right) * 0.5f, (disRc.top + disRc.bottom) * 0.5f),
+                    8.5f, 8.5f), brush_.Get());
+                drawText(L"×", fontSmallCenter_.Get(), disRc, disHov ? appleRed : fg);
+            }
+            const D2D1_RECT_F clipDis = D2D1::RectF(
+                disRc.left, (std::max)(disRc.top, listTop),
+                disRc.right, (std::min)(disRc.bottom, listBottom));
+            const D2D1_RECT_F clipCard = D2D1::RectF(
+                card.left, (std::max)(card.top, listTop),
+                card.right, (std::min)(card.bottom, listBottom));
+            if (clipDis.bottom > clipDis.top) {
+                popupHits_.push_back({disHitId, clipDis, -1, -1, n.id});
+            }
+            if (clipCard.bottom > clipCard.top) {
+                popupHits_.push_back({rowHitId, clipCard, -1, -1, n.id});
+            }
+        }
+
+        rt->PopAxisAlignedClip();
+
+        // Sleek macOS scrollbar thumb when history exceeds 5 visible rows
+        if (notifMaxScrollY_ > 0.5f) {
+            const float thumbW = 3.5f;
+            const float thumbX = pr.right - 7.5f;
+            const float thumbH = (std::max)(24.0f, viewH * (viewH / contentH));
+            const float thumbY = listTop + (notifScrollY_ / notifMaxScrollY_) * (viewH - thumbH);
+            brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.28f) : Rgba(15, 23, 42, 0.22f));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(thumbX, thumbY, thumbX + thumbW, thumbY + thumbH), 1.75f, 1.75f),
+                brush_.Get());
+        }
         return;
     }
 
@@ -3988,6 +4391,7 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
             (h.id == "network" && popup_ == MenuBarPopup::Network) ||
             (h.id == "battery" && popup_ == MenuBarPopup::Battery) ||
             (h.id == "volume" && popup_ == MenuBarPopup::Volume) ||
+            (h.id == "notif" && popup_ == MenuBarPopup::Notifications) ||
             (h.id == "control" && popup_ == MenuBarPopup::ControlCenter) ||
             (h.id == "clock" && popup_ == MenuBarPopup::Clock) ||
             (h.id == "weather" && popup_ == MenuBarPopup::Weather);
@@ -4033,6 +4437,27 @@ bool MenuBarWindow::RenderFrame(bool updateWindow) {
             DrawBatteryGlyph(rt, h.rect.right - 26.0f, cy - 5.2f, 20.0f, 10.4f, battery_.percent, battery_.charging, fg);
         } else if (h.id == "volume") {
             DrawVolumeGlyph(rt, cx, cy, 15.0f, volume_.volume, volume_.muted, fg);
+        } else if (h.id == "notif") {
+            const float bellCx = notifUnreadCount_ > 0 ? (h.rect.left + 11.0f) : cx;
+            const D2D1_COLOR_F bellCol = notifDnd_ ? D2D1::ColorF(fg.r, fg.g, fg.b, 0.62f) : fg;
+            DrawBellGlyph(rt, bellCx, cy, 13.5f, bellCol);
+            if (notifDnd_) {
+                brush_->SetColor(bellCol);
+                rt->DrawLine(D2D1::Point2F(bellCx - 5.8f, cy - 5.5f),
+                             D2D1::Point2F(bellCx + 5.8f, cy + 5.5f),
+                             brush_.Get(), 1.35f);
+            }
+            if (notifUnreadCount_ > 0) {
+                const std::wstring uStr = notifUnreadCount_ > 99 ? L"99+" : std::to_wstring(notifUnreadCount_);
+                const float pw = notifUnreadCount_ > 99 ? 22.0f : (notifUnreadCount_ > 9 ? 18.0f : 14.0f);
+                const D2D1_RECT_F badgeRc = D2D1::RectF(h.rect.right - pw - 2.0f, cy - 7.0f, h.rect.right - 2.0f, cy + 7.0f);
+                brush_->SetColor(notifDnd_ ? Rgba(88, 86, 214, 0.92f) : Rgba(255, 59, 48, 1.0f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 7.0f, 7.0f), brush_.Get());
+                if (fontMicroCenter_) {
+                    brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+                    rt->DrawTextW(uStr.c_str(), static_cast<UINT32>(uStr.size()), fontMicroCenter_.Get(), badgeRc, brush_.Get());
+                }
+            }
         } else if (h.id == "control") {
             DrawControlCenterGlyph(rt, cx, cy, fg);
         } else if (h.id == "weather") {
@@ -4080,6 +4505,40 @@ bool MenuBarWindow::RenderPreview(MenuBarPopup popup, bool forceDark, const std:
         calViewYear_ = tmLocal.tm_year + 1900;
         calViewMonth_ = tmLocal.tm_mon + 1;
         weather_ = CalendarWeather::Instance().GetCachedWeather();
+    }
+    if (popup == MenuBarPopup::Notifications) {
+        recentNotifs_ = NotificationCenter::Instance().RecentNotifications(30);
+        notifUnreadCount_ = NotificationCenter::Instance().TotalUnreadCount();
+        notifDnd_ = NotificationCenter::Instance().IsDoNotDisturb();
+        notifScrollY_ = 0.0f;
+        if (recentNotifs_.empty()) {
+            const auto now = std::chrono::system_clock::now();
+            const std::wstring qqExe = NotificationCenter::Instance().ResolveAppExePath(L"qq");
+            auto makeSample = [&](uint64_t id, const wchar_t* app, const wchar_t* stem,
+                                  const wchar_t* title, const wchar_t* body, bool unread, int minsAgo) {
+                AppNotification n;
+                n.id = id;
+                n.appName = app;
+                n.exeStem = stem;
+                n.title = title;
+                n.body = body;
+                n.unread = unread;
+                n.timestamp = now - std::chrono::minutes(minsAgo);
+                if (wcscmp(stem, L"qq") == 0) n.appExePath = qqExe;
+                NotificationCenter::PreloadIconPixels(n);
+                return n;
+            };
+            recentNotifs_ = {
+                makeSample(1, L"QQ", L"qq", L"W.", L"晚上一起开黑吗？", true, 0),
+                makeSample(2, L"QQ", L"qq", L"研发协作群", L"最新构建已验证通过，准备发版。", true, 4),
+                makeSample(3, L"QQ", L"qq", L"新邮件来自 uSMART盈立证券", L"【2026年度回顾】「盈」接机遇「立」新高度", true, 9),
+                makeSample(4, L"系统通知", L"system", L"DeskGrid", L"已接管 Windows 10 原生弹窗，通知中心已就绪。", false, 18),
+                makeSample(5, L"微信", L"wechat", L"工作号", L"周报模板已经发到群里了。", false, 25),
+                makeSample(6, L"飞书", L"feishu", L"日程提醒", L"15:00 产品评审会即将开始。", false, 42),
+                makeSample(7, L"系统通知", L"system", L"DeskGrid", L"滚轮可浏览更多历史通知消息。", false, 65),
+            };
+            notifUnreadCount_ = 3;
+        }
     }
     if (popup == MenuBarPopup::Weather) {
         weather_ = CalendarWeather::Instance().GetCachedWeather();

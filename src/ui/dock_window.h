@@ -112,6 +112,8 @@ public:
     bool PurgeOrganizedItems(const std::vector<OrganizedEntry>& entries);
     // Re-add Dock items for entries re-pinned from the remembered last-session snapshot.
     void PinSnapshotEntries();
+    void RefreshNotificationBadges();
+    void TriggerBadgeBounceForApp(const std::wstring& exeOrName);
     const LayeredSurface& Surface() const { return surface_; }
 
 private:

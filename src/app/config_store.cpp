@@ -178,7 +178,8 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
                 "uiScale", "genieEffect", "genieMinimizeEffect", "genieOpenEffect",
                 "genieCloseEffect", "genieDurationMs", "hubShortcut", "dockRevealMode",
                 "dockRevealShortcut", "settingsShortcut", "spotlightShortcut", "indexDrives", "indexExcludedDirs", "leftToolOrder", "rightStackOrder", "newWindowTrigger",
-                "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled"
+                "hoverSwitcherEnabled", "dragReorderEnabled", "desktopWidgetsEnabled",
+                "customNotificationsEnabled", "dockBadgeEnabled", "doNotDisturb"
             };
             ReadField(s, "iconSize", cfg.settings.iconSize);
             ReadField(s, "magnifyScale", cfg.settings.magnifyScale);
@@ -275,6 +276,9 @@ bool ConfigStore::Parse(const std::string& jsonText, AppConfig& out, std::string
             ReadField(s, "hoverSwitcherEnabled", cfg.settings.hoverSwitcherEnabled);
             ReadField(s, "dragReorderEnabled", cfg.settings.dragReorderEnabled);
             ReadField(s, "desktopWidgetsEnabled", cfg.settings.desktopWidgetsEnabled);
+            ReadField(s, "customNotificationsEnabled", cfg.settings.customNotificationsEnabled);
+            ReadField(s, "dockBadgeEnabled", cfg.settings.dockBadgeEnabled);
+            ReadField(s, "doNotDisturb", cfg.settings.doNotDisturb);
             cfg.settings.extra = ExtractExtra(s, known);
         }
 
@@ -369,6 +373,9 @@ std::string ConfigStore::Serialize(const AppConfig& config, int indent) {
         {"hoverSwitcherEnabled", config.settings.hoverSwitcherEnabled},
         {"dragReorderEnabled", config.settings.dragReorderEnabled},
         {"desktopWidgetsEnabled", config.settings.desktopWidgetsEnabled},
+        {"customNotificationsEnabled", config.settings.customNotificationsEnabled},
+        {"dockBadgeEnabled", config.settings.dockBadgeEnabled},
+        {"doNotDisturb", config.settings.doNotDisturb},
     };
     MergeExtra(settingsJson, config.settings.extra);
     root["settings"] = std::move(settingsJson);

@@ -27,7 +27,7 @@ namespace dg {
 
 namespace {
 
-HWND FindDesktopSysListView() {
+HWND FindDesktopDefView() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     HWND defView = progman ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
     if (!defView) {
@@ -37,8 +37,36 @@ HWND FindDesktopSysListView() {
             if (defView) break;
         }
     }
+    return defView;
+}
+
+HWND FindDesktopSysListView() {
+    HWND defView = FindDesktopDefView();
     return defView ? FindWindowExW(defView, nullptr, L"SysListView32", nullptr) : nullptr;
 }
+
+void RefreshDesktopViewF5() {
+    HWND defView = FindDesktopDefView();
+    if (defView && IsWindow(defView)) {
+        PostMessageW(defView, WM_COMMAND, 0x7103, 0);
+    }
+    const auto userDesk = DesktopOrganizer::UserDesktopDir();
+    if (!userDesk.empty()) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, userDesk.wstring().c_str(), nullptr);
+    }
+}
+
+constexpr const wchar_t* kHideDesktopIconsSubkey =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
+
+const wchar_t* const kSystemDesktopIconClsids[] = {
+    L"{645FF040-5081-101B-9F08-00AA002F954E}", // 回收站
+    L"{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // 此电脑
+    L"{59031a47-3f72-44a7-89c5-5595fe6b30ee}", // 用户的文件
+    L"{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", // 网络
+    L"{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", // 控制面板
+    L"{2CC5CA98-6485-489A-920E-B3E88A6CCCE3}", // Win11 了解此图片 (Spotlight)
+};
 
 class DesktopRedrawGuard {
 public:
@@ -1029,6 +1057,8 @@ struct RestoreLifecycleScope {
 
 void DesktopOrganizer::LoadManifest() {
     restoreOrganizedOnStartup_ = false;
+    systemIconsHidden_ = false;
+    systemIconBackups_.clear();
     lastSession_.clear();
     entries_.clear();
     customGroups_.clear();
@@ -1044,6 +1074,17 @@ void DesktopOrganizer::LoadManifest() {
     try {
         const json root = json::parse(content);
         restoreOrganizedOnStartup_ = root.value("restoreOrganizedOnStartup", false);
+        systemIconsHidden_ = root.value("systemIconsHidden", false);
+        if (root.contains("systemIconBackups") && root["systemIconBackups"].is_array()) {
+            for (const auto& b : root["systemIconBackups"]) {
+                if (!b.is_object()) continue;
+                HiddenSystemIconBackup rec;
+                rec.clsid = b.value("clsid", "");
+                rec.existed = b.value("existed", false);
+                rec.originalValue = b.value("originalValue", 0u);
+                if (!rec.clsid.empty()) systemIconBackups_.push_back(std::move(rec));
+            }
+        }
         if (root.contains("customGroups") && root["customGroups"].is_array()) {
             for (const auto& g : root["customGroups"]) {
                 if (g.is_string()) {
@@ -1136,9 +1177,19 @@ bool DesktopOrganizer::SaveManifest() const {
         for (const auto& r : lastSession_) {
             sessionArr.push_back({{"key", r.key}, {"customGroup", r.customGroup}, {"pinnedToDock", r.pinnedToDock}});
         }
+        json sysBackupsArr = json::array();
+        for (const auto& b : systemIconBackups_) {
+            sysBackupsArr.push_back({
+                {"clsid", b.clsid},
+                {"existed", b.existed},
+                {"originalValue", b.originalValue},
+            });
+        }
         json root = {
             {"version", 2},
             {"restoreOrganizedOnStartup", restoreOrganizedOnStartup_},
+            {"systemIconsHidden", systemIconsHidden_},
+            {"systemIconBackups", std::move(sysBackupsArr)},
             {"lastSession", std::move(sessionArr)},
             {"customGroups", std::move(groupsArr)},
             {"dockPinnedGroups", std::move(pinnedArr)},
@@ -1324,7 +1375,80 @@ const OrganizedEntry* DesktopOrganizer::FindByArchivedPath(const std::wstring& p
     return nullptr;
 }
 
-int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir) {
+namespace {
+
+std::wstring CurrentProcessExePath() {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    return (len > 0 && len < std::size(buf)) ? std::wstring(buf, len) : std::wstring{};
+}
+
+bool SameDriveLetter(const std::wstring& a, const std::wstring& b) {
+    if (a.size() < 2 || b.size() < 2 || a[1] != L':' || b[1] != L':') return false;
+    return std::towlower(a[0]) == std::towlower(b[0]);
+}
+
+std::filesystem::path ResolveSameVolumeSelfArchiveDir(
+    const std::wstring& selfExe,
+    const std::filesystem::path& preferredDir) {
+    if (SameDriveLetter(selfExe, preferredDir.wstring())) {
+        return preferredDir;
+    }
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
+        std::filesystem::path fallback = std::filesystem::path(localAppData) / L"deskgrid-dock-native" / L"self_archive";
+        CoTaskMemFree(localAppData);
+        if (SameDriveLetter(selfExe, fallback.wstring())) {
+            std::error_code ec;
+            std::filesystem::create_directories(fallback, ec);
+            return fallback;
+        }
+    }
+    return preferredDir;
+}
+
+void SyncAutostartIfRegistered(const std::wstring& newExePath) {
+    if (newExePath.empty()) return;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &hKey) != ERROR_SUCCESS || !hKey) {
+        return;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, L"DeskGridDockNative", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS) {
+        const std::wstring quoted = L"\"" + newExePath + L"\"";
+        RegSetValueExW(
+            hKey,
+            L"DeskGridDockNative",
+            0,
+            REG_SZ,
+            reinterpret_cast<const BYTE*>(quoted.c_str()),
+            static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
+    }
+    RegCloseKey(hKey);
+}
+
+} // namespace
+
+std::wstring DesktopOrganizer::CurrentSelfExeDiskPath() const {
+    const std::wstring initial = CurrentProcessExePath();
+    if (initial.empty()) return {};
+    std::error_code ec;
+    for (const auto& e : entries_) {
+        if (SamePath(e.originalPath, initial) && !e.archivedPath.empty() &&
+            std::filesystem::exists(e.archivedPath, ec)) {
+            return e.archivedPath;
+        }
+    }
+    return initial;
+}
+
+int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir, bool allowElevation) {
     const auto storageDir = ResolveStorageDir(configuredStorageDir);
     if (storageDir.empty()) return 0;
 
@@ -1337,6 +1461,7 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
     }
     if (roots.empty()) return 0;
 
+    const std::wstring selfExe = CurrentProcessExePath();
     const auto desktopPositions = SnapshotDesktopIconPositions();
     DesktopRedrawGuard redrawGuard(FindDesktopSysListView());
     std::error_code ec;
@@ -1356,15 +1481,16 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
             const std::wstring name = p.filename().wstring();
             if (NormalizeLower(name) == L"desktop.ini" || NormalizeLower(name) == L"thumbs.db") continue;
             if (SamePath(p.wstring(), storageDir.wstring())) continue;
+            const bool isSelfExe = (!selfExe.empty() && SamePath(p.wstring(), selfExe));
 
             const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES) continue;
             if ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
 
             const OrganizeCategory cat = ClassifyPath(p.wstring());
-            const auto targetDir = (cat == OrganizeCategory::App)
-                ? storageDir
-                : ResolveFilesStorageDir(configuredStorageDir);
+            const auto targetDir = isSelfExe
+                ? ResolveSameVolumeSelfArchiveDir(selfExe, storageDir)
+                : ((cat == OrganizeCategory::App) ? storageDir : ResolveFilesStorageDir(configuredStorageDir));
             const std::wstring dstPath = MakeUniqueDestination(targetDir, name);
 
             OrganizedEntry e;
@@ -1384,17 +1510,23 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
                 e.desktopY = pit->second.y;
             }
 
-            if (MoveFileCrossVolumeSafe(p, dstPath)) {
+            const bool movedOk = isSelfExe
+                ? (MoveFileExW(p.wstring().c_str(), dstPath.c_str(), 0) != FALSE || MoveFileCrossVolumeSafe(p, dstPath))
+                : MoveFileCrossVolumeSafe(p, dstPath);
+            if (movedOk) {
                 ApplySession(e);
                 entries_.push_back(std::move(e));
                 ++moved;
-            } else {
+                if (isSelfExe) {
+                    SyncAutostartIfRegistered(dstPath);
+                }
+            } else if (!isSelfExe) {
                 pendingElevated.push_back({p.wstring(), dstPath, std::move(e)});
             }
         }
     }
 
-    if (!pendingElevated.empty()) {
+    if (allowElevation && !pendingElevated.empty()) {
         std::vector<std::pair<std::wstring, std::wstring>> batch;
         batch.reserve(pendingElevated.size());
         for (const auto& item : pendingElevated) {
@@ -1415,7 +1547,8 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
         NotifyAllDesktopsUpdated();
     }
     redrawGuard.Release();
-    return moved;
+    const bool hidSys = HideSystemDesktopIcons();
+    return (moved > 0) ? moved : (hidSys ? 1 : 0);
 }
 
 bool DesktopOrganizer::ArchiveSinglePath(
@@ -1433,6 +1566,8 @@ bool DesktopOrganizer::ArchiveSinglePath(
     const std::wstring name = p.filename().wstring();
     if (NormalizeLower(name) == L"desktop.ini") return false;
     if (SamePath(p.wstring(), storageDir.wstring())) return false;
+    const std::wstring selfExe = CurrentProcessExePath();
+    const bool isSelfExe = (!selfExe.empty() && SamePath(p.wstring(), selfExe));
 
     if (const auto* existing = FindByArchivedPath(srcPath)) {
         outEntry = *existing;
@@ -1459,17 +1594,22 @@ bool DesktopOrganizer::ArchiveSinglePath(
     }
 
     const OrganizeCategory cat = ClassifyPath(srcPath);
-    const auto targetDir = (cat == OrganizeCategory::App)
-        ? storageDir
-        : ResolveFilesStorageDir(configuredStorageDir);
+    const auto targetDir = isSelfExe
+        ? ResolveSameVolumeSelfArchiveDir(selfExe, storageDir)
+        : ((cat == OrganizeCategory::App) ? storageDir : ResolveFilesStorageDir(configuredStorageDir));
     const std::wstring dstPath = MakeUniqueDestination(targetDir, name);
 
-    bool moved = MoveFileCrossVolumeSafe(p, dstPath);
-    if (!moved) {
+    bool moved = isSelfExe
+        ? (MoveFileExW(p.wstring().c_str(), dstPath.c_str(), 0) != FALSE || MoveFileCrossVolumeSafe(p, dstPath))
+        : MoveFileCrossVolumeSafe(p, dstPath);
+    if (!moved && !isSelfExe) {
         RunElevatedMoveBatch({{srcPath, dstPath}});
         moved = std::filesystem::exists(dstPath, ec);
     }
     if (!moved) return false;
+    if (isSelfExe) {
+        SyncAutostartIfRegistered(dstPath);
+    }
 
     OrganizedEntry e;
     e.id = GenerateEntryId(dstPath);
@@ -1508,7 +1648,10 @@ bool DesktopOrganizer::RestoreEntryById(
     std::filesystem::path dstParent = std::filesystem::path(copy.originalPath).parent_path();
     if (dstParent.empty()) dstParent = UserDesktopDir();
     const std::wstring fileName = std::filesystem::path(copy.originalPath).filename().wstring();
-    const std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
+    std::wstring dstPath = MakeUniqueDestination(dstParent, fileName);
+
+    const std::wstring selfExe = CurrentProcessExePath();
+    const bool isSelfExe = (!selfExe.empty() && SamePath(copy.originalPath, selfExe));
 
     HWND lv = FindDesktopSysListView();
     std::optional<POINT> targetScreenPt;
@@ -1521,6 +1664,9 @@ bool DesktopOrganizer::RestoreEntryById(
         const std::wstring dropDst = MakeUniqueDestination(UserDesktopDir(), fileName);
         std::wstring landedPath;
         if (DropFileOntoDesktopAt(copy.archivedPath, dropDst, *targetScreenPt, landedPath)) {
+            if (isSelfExe) {
+                SyncAutostartIfRegistered(landedPath);
+            }
             entries_.erase(it);
             SaveManifest();
             restoreScope.count = 1;
@@ -1534,10 +1680,24 @@ bool DesktopOrganizer::RestoreEntryById(
     std::error_code ec;
     bool moved = MoveFileCrossVolumeSafe(copy.archivedPath, dstPath);
     if (!moved) {
+        const auto pubDesk = PublicDesktopDir();
+        const auto userDesk = UserDesktopDir();
+        if (!pubDesk.empty() && !userDesk.empty() && SamePath(dstParent.wstring(), pubDesk.wstring())) {
+            const std::wstring userDst = MakeUniqueDestination(userDesk, fileName);
+            if (MoveFileCrossVolumeSafe(copy.archivedPath, userDst)) {
+                dstPath = userDst;
+                moved = true;
+            }
+        }
+    }
+    if (!moved && !isSelfExe) {
         RunElevatedMoveBatch({{copy.archivedPath, dstPath}});
         moved = std::filesystem::exists(dstPath, ec);
     }
     if (!moved) return false;
+    if (isSelfExe) {
+        SyncAutostartIfRegistered(dstPath);
+    }
 
     entries_.erase(it);
     SaveManifest();
@@ -1772,11 +1932,82 @@ bool DesktopOrganizer::RestoreDockItemToDesktop(
     return false;
 }
 
-int DesktopOrganizer::RestoreAllToDesktop() {
-    if (entries_.empty()) return 0;
+bool DesktopOrganizer::HideSystemDesktopIcons() {
+    HKEY hKey = nullptr;
+    DWORD disp = 0;
+    if (RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kHideDesktopIconsSubkey,
+            0, nullptr, 0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            nullptr, &hKey, &disp) != ERROR_SUCCESS || !hKey) {
+        return false;
+    }
+
+    if (!systemIconsHidden_ && systemIconBackups_.empty()) {
+        for (const wchar_t* clsid : kSystemDesktopIconClsids) {
+            DWORD type = 0;
+            DWORD val = 0;
+            DWORD cb = sizeof(val);
+            const LONG qrc = RegQueryValueExW(
+                hKey, clsid, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb);
+            HiddenSystemIconBackup b;
+            b.clsid = AppLauncher::WideToUtf8(clsid);
+            b.existed = (qrc == ERROR_SUCCESS && type == REG_DWORD);
+            b.originalValue = b.existed ? static_cast<uint32_t>(val) : 0u;
+            systemIconBackups_.push_back(std::move(b));
+        }
+    }
+
+    const DWORD hideVal = 1;
+    for (const wchar_t* clsid : kSystemDesktopIconClsids) {
+        RegSetValueExW(
+            hKey, clsid, 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&hideVal), sizeof(hideVal));
+    }
+    RegCloseKey(hKey);
+
+    systemIconsHidden_ = true;
+    SaveManifest();
+    RefreshDesktopViewF5();
+    return true;
+}
+
+bool DesktopOrganizer::RestoreSystemDesktopIcons() {
+    if (!systemIconsHidden_ && systemIconBackups_.empty()) {
+        return false;
+    }
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kHideDesktopIconsSubkey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS && hKey) {
+        for (const auto& b : systemIconBackups_) {
+            const std::wstring clsidW = AppLauncher::Utf8ToWide(b.clsid);
+            if (clsidW.empty()) continue;
+            if (b.existed) {
+                const DWORD origVal = static_cast<DWORD>(b.originalValue);
+                RegSetValueExW(
+                    hKey, clsidW.c_str(), 0, REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&origVal), sizeof(origVal));
+            } else {
+                RegDeleteValueW(hKey, clsidW.c_str());
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    systemIconBackups_.clear();
+    systemIconsHidden_ = false;
+    SaveManifest();
+    RefreshDesktopViewF5();
+    return true;
+}
+
+int DesktopOrganizer::RestoreAllToDesktop(bool allowElevation) {
+    if (entries_.empty() && !systemIconsHidden_) return 0;
     RestoreLifecycleScope restoreScope(onBeforeRestore_, onAfterRestore_);
     HWND lv = FindDesktopSysListView();
     const auto userDesk = UserDesktopDir();
+    const auto pubDesk = PublicDesktopDir();
+    const std::wstring selfExe = CurrentProcessExePath();
 
     std::vector<std::pair<std::wstring, POINT>> posTargets;
     std::vector<std::wstring> restoredPaths;
@@ -1790,6 +2021,12 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     std::vector<PendingRestore> pendingElevated;
     int restored = 0;
 
+    if (entries_.empty()) {
+        const bool restoredSys = RestoreSystemDesktopIcons();
+        restoreScope.count = restoredSys ? 1 : 0;
+        return restoreScope.count;
+    }
+
     for (const auto& e : entries_) {
         RecordSession(e);
         std::filesystem::path dstParent = std::filesystem::path(e.originalPath).parent_path();
@@ -1802,18 +2039,47 @@ int DesktopOrganizer::RestoreAllToDesktop() {
     if (!pendingFallback.empty() || !pendingElevated.empty()) {
         DesktopRedrawGuard redrawGuard(lv);
         for (auto& item : pendingFallback) {
+            const bool isSelfExe = (!selfExe.empty() && SamePath(item.entry.originalPath, selfExe));
             if (MoveFileCrossVolumeSafe(item.from, item.to)) {
                 ++restored;
                 restoredPaths.push_back(item.to);
                 if (item.entry.hasDesktopPos) {
                     posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
                 }
+                if (isSelfExe) {
+                    SyncAutostartIfRegistered(item.to);
+                }
             } else {
-                pendingElevated.push_back(std::move(item));
+                // Fallback from Public Desktop to User Desktop without UAC prompt.
+                const std::filesystem::path toParent = std::filesystem::path(item.to).parent_path();
+                const std::wstring fileName = std::filesystem::path(item.to).filename().wstring();
+                bool fallbackMoved = false;
+                if (!userDesk.empty() && !pubDesk.empty() && SamePath(toParent.wstring(), pubDesk.wstring())) {
+                    const std::wstring userDst = MakeUniqueDestination(userDesk, fileName);
+                    if (MoveFileCrossVolumeSafe(item.from, userDst)) {
+                        item.to = userDst;
+                        fallbackMoved = true;
+                        ++restored;
+                        restoredPaths.push_back(item.to);
+                        if (item.entry.hasDesktopPos) {
+                            posTargets.emplace_back(item.to, POINT{item.entry.desktopX, item.entry.desktopY});
+                        }
+                        if (isSelfExe) {
+                            SyncAutostartIfRegistered(item.to);
+                        }
+                    }
+                }
+                if (!fallbackMoved) {
+                    if (allowElevation && !isSelfExe) {
+                        pendingElevated.push_back(std::move(item));
+                    } else {
+                        remaining.push_back(std::move(item.entry));
+                    }
+                }
             }
         }
 
-        if (!pendingElevated.empty()) {
+        if (allowElevation && !pendingElevated.empty()) {
             std::vector<std::pair<std::wstring, std::wstring>> batch;
             batch.reserve(pendingElevated.size());
             for (const auto& item : pendingElevated) {
@@ -1878,8 +2144,10 @@ int DesktopOrganizer::RestoreAllToDesktop() {
         entries_.clear();
         SaveManifest();
     }
-    restoreScope.count = restored;
-    return restored;
+    const bool restoredSys = RestoreSystemDesktopIcons();
+    const int totalRestored = (restored > 0) ? restored : (restoredSys ? 1 : 0);
+    restoreScope.count = totalRestored;
+    return totalRestored;
 }
 
 void DesktopOrganizer::SetPinnedStateForPath(const std::wstring& path, bool pinned) {

@@ -80,7 +80,9 @@ struct TrayIconEntry {
     std::wstring tooltip;
     std::wstring label;
     std::wstring exePath;
-    std::string source; // "overflow" | "tray"
+    std::string source; // "overflow" | "tray" | "win11-uia" | "win11-reg" | "self"
+    std::wstring win11RegSubkey;
+    bool isUiaTray = false;
     IconPixels icon;
 };
 
@@ -108,6 +110,9 @@ public:
     bool ToggleIme(HWND externalFgHwnd);
 
     std::vector<TrayIconEntry> ListTrayIcons(bool force = false, bool withIcons = false);
+    static std::wstring ResolveNotifyIconExePath(const std::wstring& rawPath);
+    void SetSelfTrayIcon(HWND ownerHwnd, UINT uID, UINT uCallbackMessage, const std::wstring& tooltip);
+    void ClearSelfTrayIcon();
     bool ActivateTrayIcon(const TrayIconEntry& entry, bool rightClick, const POINT* anchorScreenPt = nullptr);
     bool WakeTrayEntry(HWND ownerHwnd, DWORD ownerPid, UINT uID, UINT uCallbackMsg, UINT uVersion);
     bool WakeTrayResidentApp(const std::wstring& resolvedExePath, const std::wstring& appName);
@@ -145,6 +150,11 @@ private:
     std::vector<TrayIconEntry> trayCache_;
     std::string trayCountSig_;
     ULONGLONG trayCacheAt_ = 0;
+
+    HWND selfTrayHwnd_ = nullptr;
+    UINT selfTrayUid_ = 0;
+    UINT selfTrayCallbackMsg_ = 0;
+    std::wstring selfTrayTooltip_;
 
     std::vector<HWND> minimizedForDesktop_;
     bool desktopShown_ = false;

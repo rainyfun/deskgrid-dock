@@ -17,6 +17,8 @@
 #include "sys/app_launcher.h"
 #include "sys/file_index.h"
 #include "sys/icon_loader.h"
+#include "sys/notification_app_catalog.h"
+#include "sys/notification_center.h"
 #include "sys/system_status.h"
 #include "ui/desktop_widgets.h"
 #include "ui/dock_magnify.h"
@@ -447,6 +449,247 @@ void TestCompactFileIndexSearchAndMemory() {
     std::cout << "[PASS] TestCompactFileIndexSearchAndMemory" << std::endl;
 }
 
+void TestNotificationCenterLogic() {
+    std::wstring title, body, avatar, launchUri;
+    const std::wstring ntqqXml =
+        L"<toast launch=\"ntqq-notification://externalCommand?subcmd=openExternalWindow;peerName=W.;"
+        L"avatarPath=D%3A%5CTencent%5CTencent%20Files%5C3054293947%5Cnt_qq%5Cnt_data%5Cavatar%5Cs_test;\" "
+        L"activationType=\"protocol\">"
+        L"<visual><binding template=\"ToastGeneric\">"
+        L"<text>W.</text><text>你好 &amp; 收到</text>"
+        L"<image placement=\"appLogoOverride\" hint-crop=\"circle\" "
+        L"src=\"D:\\Tencent\\Tencent Files\\3054293947\\nt_qq\\nt_data\\avatar\\s_test\"/>"
+        L"</binding></visual></toast>";
+    CHECK(dg::NotificationCenter::ParseToastDetails(ntqqXml, title, body, avatar, launchUri));
+    CHECK(title == L"W.");
+    CHECK(body == L"你好 & 收到");
+    CHECK(avatar == L"D:\\Tencent\\Tencent Files\\3054293947\\nt_qq\\nt_data\\avatar\\s_test");
+    CHECK(launchUri.rfind(L"ntqq-notification://externalCommand?", 0) == 0);
+
+    // Fallback: extract avatarPath from launch URI when <image src=""/> is empty
+    const std::wstring ntqqUriOnlyXml =
+        L"<toast launch=\"ntqq-notification://externalCommand?subcmd=openExternalWindow;"
+        L"avatarPath=D%3A%5CTencent%5Cavatar%201.jpg;\" activationType=\"protocol\">"
+        L"<visual><binding template=\"ToastGeneric\">"
+        L"<text>好友</text><text>在吗</text>"
+        L"<image placement=\"appLogoOverride\" src=\"\"/>"
+        L"</binding></visual></toast>";
+    CHECK(dg::NotificationCenter::ParseToastDetails(ntqqUriOnlyXml, title, body, avatar, launchUri));
+    CHECK(avatar == L"D:\\Tencent\\avatar 1.jpg");
+
+    // file:/// URL decoding test
+    const std::wstring fileUrlXml =
+        L"<toast><visual><binding template=\"ToastGeneric\">"
+        L"<text>App</text><text>Msg</text>"
+        L"<image placement=\"appLogoOverride\" src=\"file:///C:/Users/test%20name/avatar.png\"/>"
+        L"</binding></visual></toast>";
+    CHECK(dg::NotificationCenter::ParseToastDetails(fileUrlXml, title, body, avatar, launchUri));
+    CHECK(avatar == L"C:\\Users\\test name\\avatar.png");
+
+    CHECK(dg::NotificationCenter::ParseUnreadFromWindowTitle(L"微信 (3)") == 3);
+    CHECK(dg::NotificationCenter::ParseUnreadFromWindowTitle(L"QQ（12）") == 12);
+    CHECK(dg::NotificationCenter::ParseUnreadFromWindowTitle(L"[5] 飞书消息") == 5);
+    CHECK(dg::NotificationCenter::ParseUnreadFromWindowTitle(L"普通窗口") == 0);
+
+    CHECK(dg::NotificationCenter::NormalizeKey(L"D:\\Tencent\\QQ\\QQ.exe") == L"qq");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"QQ.lnk") == L"qq");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"腾讯QQ") == L"qq");
+    // Anti-freeze regression guard: QQKit & QQEX MUST NOT map to qq!
+    CHECK(dg::NotificationCenter::NormalizeKey(L"QQKit.exe") != L"qq");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"QQEX.exe") != L"qq");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"QQ音乐.lnk") == L"qqmusic");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"微信.lnk") == L"wechat");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"飞书.lnk") == L"feishu");
+    CHECK(dg::NotificationCenter::MapAumidToExeStem(L"Tencent.WeChat_8wekyb3d8bbwe!WeChat") == L"wechat");
+    CHECK(dg::NotificationCenter::MapAumidToExeStem(L"Microsoft.MicrosoftEdge.Stable") == L"msedge");
+    CHECK(dg::NotificationCenter::MapAumidToExeStem(L"QQ") == L"qq");
+
+    auto& nc = dg::NotificationCenter::Instance();
+    nc.ClearAll();
+    nc.PushSyntheticNotification(L"qq", L"QQ", L"W.", L"新消息", L"qq", false, 3);
+    nc.PushSyntheticNotification(L"feishu", L"飞书", L"会议", L"即将开始", L"feishu", true, 0);
+    // Verify Dock .lnk candidate matching resolves QQ.lnk -> qq badge!
+    CHECK(nc.BadgeForAppCandidates(L"qq.lnk", L"", L"C:\\Users\\admin\\Desktop\\QQ.lnk", L"QQ").count == 3);
+    CHECK(!nc.BadgeForAppCandidates(L"qqmusic.exe", L"", L"QQ音乐.lnk", L"QQ音乐").HasBadge());
+    CHECK(nc.BadgeForAppCandidates(L"", L"", L"飞书.lnk", L"飞书").dotOnly);
+    CHECK(nc.TotalUnreadCount() == 4);
+    nc.ClearBadgeForAppCandidates(L"", L"", L"QQ.lnk", L"QQ");
+    CHECK(!nc.BadgeForApp(L"qq").HasBadge());
+    CHECK(nc.TotalUnreadCount() == 1);
+    nc.ClearAll();
+    CHECK(nc.TotalUnreadCount() == 0);
+
+    // Multi-account extraction tests (fuin= URI & Tencent Files\<uin>\ path)
+    std::wstring acctId, tcRoot;
+    CHECK(dg::NotificationCenter::ExtractAccountIdFromToast(
+        L"ntqq-notification://externalCommand?subcmd=openEmail;fuin=1526136738;",
+        L"", acctId, tcRoot));
+    CHECK(acctId == L"1526136738");
+    CHECK(dg::NotificationCenter::ExtractAccountIdFromToast(
+        L"ntqq-notification://externalCommand?subcmd=test;",
+        L"D:\\Tencent\\Tencent Files\\3054293947\\nt_qq\\nt_data\\avatar\\user\\00\\s_abc",
+        acctId, tcRoot));
+    CHECK(acctId == L"3054293947");
+    CHECK(tcRoot == L"D:\\Tencent\\Tencent Files");
+
+    // WeChat 3.x & 4.x multi-account extraction tests
+    CHECK(dg::NotificationCenter::ExtractAccountIdFromToast(
+        L"", L"C:\\Users\\admin\\Documents\\WeChat Files\\wxid_work01\\FileStorage\\Avatar\\a.jpg",
+        acctId, tcRoot));
+    CHECK(acctId == L"wxid_work01");
+    CHECK(dg::NotificationCenter::ExtractAccountIdFromToast(
+        L"", L"D:\\Data\\xwechat_files\\wxid_home02\\temp\\avatar.png",
+        acctId, tcRoot));
+    CHECK(acctId == L"wxid_home02");
+    CHECK(dg::NotificationCenter::NormalizeKey(L"WXWork.exe") == L"wxwork");
+    CHECK(dg::NotificationCenter::MapAumidToDisplayName(L"wxwork") == L"企业微信");
+
+    // Multi-account WeChat badge isolation tests
+    nc.ClearAll();
+    nc.PushSyntheticNotification(L"wechat", L"微信", L"同事", L"文档发你了", L"wechat", false, 1, L"", L"", 3001, L"wxid_work01");
+    nc.PushSyntheticNotification(L"wechat", L"微信", L"家人", L"晚饭吃啥", L"wechat", false, 1, L"", L"", 3002, L"wxid_home02");
+    CHECK(nc.BadgeForApp(L"wechat").count == 2);
+    CHECK(nc.BadgeForAccount(L"wechat.exe", L"", L"", L"微信", 3001, L"工作微信").count == 1);
+    CHECK(nc.BadgeForAccount(L"weixin.exe", L"", L"", L"微信", 3002, L"私人微信").count == 1);
+    nc.ClearBadgeForAccount(L"wechat.exe", L"", L"", L"微信", 3001);
+    CHECK(!nc.BadgeForAccount(L"wechat.exe", L"", L"", L"微信", 3001, L"工作微信").HasBadge());
+    CHECK(nc.BadgeForAccount(L"weixin.exe", L"", L"", L"微信", 3002, L"私人微信").count == 1);
+    CHECK(nc.BadgeForApp(L"wechat").count == 1);
+
+    // Multi-account badge isolation & deduplication tests
+    nc.ClearAll();
+    nc.MarkToastCapableStem(L"qq");
+    CHECK(nc.IsToastCapableStem(L"qq"));
+    nc.PushSyntheticNotification(L"qq", L"QQ", L"Alice", L"Hi 1", L"qq", false, 1, L"", L"", 1001, L"3054293947");
+    nc.PushSyntheticNotification(L"qq", L"QQ", L"Alice", L"Hi 1", L"qq", false, 1, L"", L"", 1001, L"3054293947"); // duplicate within 2s -> dropped
+    nc.PushSyntheticNotification(L"qq", L"QQ", L"Bob", L"Hi 2", L"qq", false, 1, L"", L"", 2002, L"1526136738");
+    CHECK(nc.BadgeForApp(L"qq").count == 2);
+    CHECK(nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 1001, L"账号A").count == 1);
+    CHECK(nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 2002, L"账号B").count == 1);
+    CHECK(nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 1001, L"账号A").lastSender == L"Alice");
+    CHECK(nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 2002, L"账号B").lastSender == L"Bob");
+    nc.ClearBadgeForAccount(L"qq.exe", L"", L"", L"QQ", 1001);
+    CHECK(!nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 1001, L"账号A").HasBadge());
+    CHECK(nc.BadgeForAccount(L"qq.exe", L"", L"", L"QQ", 2002, L"账号B").count == 1);
+    CHECK(nc.BadgeForApp(L"qq").count == 1);
+    nc.ClearAll();
+    CHECK(nc.TotalUnreadCount() == 0);
+
+    // Config round-trip for the notification settings (including DND)
+    const std::string cfgJson = R"json({
+        "version": 1,
+        "items": [],
+        "groups": [],
+        "settings": {
+            "customNotificationsEnabled": false,
+            "dockBadgeEnabled": false,
+            "doNotDisturb": true
+        }
+    })json";
+    dg::AppConfig cfg;
+    std::string err;
+    CHECK(dg::ConfigStore::Parse(cfgJson, cfg, &err));
+    CHECK(!cfg.settings.customNotificationsEnabled);
+    CHECK(!cfg.settings.dockBadgeEnabled);
+    CHECK(cfg.settings.doNotDisturb);
+    const auto reparsed = nlohmann::json::parse(dg::ConfigStore::Serialize(cfg, 0));
+    CHECK(reparsed["settings"]["customNotificationsEnabled"] == false);
+    CHECK(reparsed["settings"]["dockBadgeEnabled"] == false);
+    CHECK(reparsed["settings"]["doNotDisturb"] == true);
+
+    nc.SetDoNotDisturb(true);
+    CHECK(nc.IsDoNotDisturb());
+    nc.SetDoNotDisturb(false);
+    CHECK(!nc.IsDoNotDisturb());
+
+    std::cout << "[PASS] TestNotificationCenterLogic" << std::endl;
+}
+
+void TestNotificationAppCatalog() {
+    const auto tempDir = std::filesystem::temp_directory_path() / L"dg_notif_catalog_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    // 1. 96x96 premultiplied BGRA PNG save/load round-trip
+    constexpr int kSz = dg::NotificationAppCatalog::kIconSize;
+    std::vector<uint8_t> sample(static_cast<size_t>(kSz) * kSz * 4, 0);
+    for (int y = 8; y < kSz - 8; ++y) {
+        for (int x = 8; x < kSz - 8; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kSz + x) * 4;
+            sample[idx + 0] = 255; // B
+            sample[idx + 1] = 122; // G
+            sample[idx + 2] = 0;   // R
+            sample[idx + 3] = 255; // A
+        }
+    }
+    const auto pngPath = tempDir / L"roundtrip.png";
+    CHECK(dg::NotificationAppCatalog::SaveIconPng(pngPath, sample, kSz, kSz));
+    std::vector<uint8_t> loaded;
+    int lw = 0, lh = 0;
+    CHECK(dg::NotificationAppCatalog::LoadIconPng(pngPath, loaded, lw, lh));
+    CHECK(lw == kSz && lh == kSz && loaded.size() == sample.size());
+    CHECK(loaded[(static_cast<size_t>(kSz / 2) * kSz + kSz / 2) * 4 + 3] == 255);
+
+    // 2. First-learn persistence -> fresh catalog reload -> 2nd notification cache hit
+    auto& cat = dg::NotificationAppCatalog::Instance();
+    cat.ResetForTest(tempDir);
+    cat.RegisterLearnedEntryForTest(L"com.test.unknownapp", L"未知测试软件", sample, kSz, kSz);
+    CHECK(std::filesystem::exists(tempDir / L"catalog.json"));
+
+    cat.ResetForTest(tempDir);
+    CHECK(cat.EntryCount() == 0);
+    CHECK(cat.LoadCatalogFromDir(tempDir));
+    dg::NotifAppEntry hit;
+    CHECK(cat.Lookup(L"com.test.unknownapp", L"", hit));
+    CHECK(hit.displayName == L"未知测试软件");
+    std::vector<uint8_t> hitPx;
+    int hw = 0, hh = 0;
+    std::wstring resolvedName;
+    CHECK(cat.ResolveAndCacheIconPixels(L"com.test.unknownapp", L"", L"", hitPx, hw, hh, resolvedName));
+    CHECK(hw == kSz && hh == kSz && !hitPx.empty());
+    CHECK(resolvedName == L"未知测试软件");
+
+    // 3. Real Windows shell:AppsFolder universal resolution test (zero hardcoded exe paths)
+    const wchar_t* probes[] = {L"FTNN_x64", L"Chrome", L"MSEdge", L"QQ", L"ai.memoh.desktop"};
+    bool anyRealResolved = false;
+    for (const wchar_t* aumid : probes) {
+        std::vector<uint8_t> px;
+        int rw = 0, rh = 0;
+        std::wstring rn;
+        if (cat.ResolveAndCacheIconPixels(aumid, L"", L"", px, rw, rh, rn) && rw == kSz && !px.empty()) {
+            anyRealResolved = true;
+            std::cout << "  [CATALOG-LIVE] resolved AUMID OK" << std::endl;
+            break;
+        }
+    }
+    CHECK(anyRealResolved);
+
+    // Win11 safety checks: null/invalid HWND must never match as Toast window.
+    CHECK(!dg::NotificationCenter::IsNativeToastWindow(nullptr));
+    CHECK(!dg::NotificationCenter::IsNativeToastWindow(GetDesktopWindow()));
+
+    // Win11 NotifyIconSettings ExecutablePath resolution & self-tray registration checks.
+    const std::wstring guidResolved = dg::SystemStatus::ResolveNotifyIconExePath(
+        L"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\SecurityHealthSystray.exe");
+    CHECK(guidResolved.find(L'{') == std::wstring::npos);
+    CHECK(guidResolved.size() >= 25);
+    std::wstring guidLow = guidResolved;
+    std::transform(guidLow.begin(), guidLow.end(), guidLow.begin(), ::towlower);
+    CHECK(guidLow.find(L"securityhealthsystray.exe") != std::wstring::npos);
+
+    const std::wstring envResolved = dg::SystemStatus::ResolveNotifyIconExePath(L"%SystemRoot%\\explorer.exe");
+    CHECK(envResolved.find(L'%') == std::wstring::npos);
+    CHECK(std::filesystem::exists(envResolved));
+
+    dg::SystemStatus::Instance().SetSelfTrayIcon(nullptr, 1, 0x8001, L"DeskGrid");
+    dg::SystemStatus::Instance().ClearSelfTrayIcon();
+
+    cat.ResetForTest({});
+    std::filesystem::remove_all(tempDir, ec);
+    std::cout << "[PASS] TestNotificationAppCatalog" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -465,6 +708,8 @@ int main() {
     TestWidgetRelocationAfterDesktopRestore();
     TestLayeredSurfaceTransientRelease();
     TestCompactFileIndexSearchAndMemory();
+    TestNotificationCenterLogic();
+    TestNotificationAppCatalog();
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();
