@@ -29,6 +29,7 @@
 #include "sys/notification_center.h"
 #include "sys/system_status.h"
 #include "sys/taskbar_shield.h"
+#include "sys/update_checker.h"
 #include "ui/dock_window.h"
 #include "ui/desktop_widgets.h"
 #include "ui/folder_stack_popup.h"
@@ -360,8 +361,28 @@ void PerformCleanUninstallArtifacts(const std::string& organizeStorageDir, bool 
 constexpr int kHotkeyOpenSettings = 1;
 constexpr int kHotkeyDockReveal = 2;
 constexpr int kHotkeySpotlight = 3;
+constexpr UINT kMsgUpdateCheckDone = WM_APP + 61;
+constexpr UINT_PTR kTimerStartupUpdate = 9101;
+
+struct NotifyHostContext {
+    std::function<void(bool userInitiated)> onUpdateCheckDone;
+    std::function<void()> onStartupUpdateTimer;
+};
 
 LRESULT CALLBACK NotifyHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == kMsgUpdateCheckDone) {
+        if (auto* ctx = reinterpret_cast<NotifyHostContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+            if (ctx->onUpdateCheckDone) ctx->onUpdateCheckDone(wParam != 0);
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == kTimerStartupUpdate) {
+        KillTimer(hwnd, kTimerStartupUpdate);
+        if (auto* ctx = reinterpret_cast<NotifyHostContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+            if (ctx->onStartupUpdateTimer) ctx->onStartupUpdateTimer();
+        }
+        return 0;
+    }
     if (dg::NotificationCenter::Instance().HandleHostMessage(msg, wParam, lParam)) {
         return 0;
     }
@@ -882,6 +903,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         WS_POPUP, 0, 0, 0, 0,
         nullptr, nullptr, hInstance, nullptr);
 
+    NotifyHostContext notifyHostCtx;
+    notifyHostCtx.onUpdateCheckDone = [&](bool userInitiated) {
+        const auto res = dg::UpdateChecker::Instance().LatestResult();
+        settingsWin.RefreshIfVisible();
+        if (userInitiated) {
+            if (res.state == dg::UpdateState::UpdateAvailable && !res.latestVersion.empty()) {
+                const std::wstring latestW = dg::AppLauncher::Utf8ToWide(res.latestVersion);
+                settingsWin.ShowToast(
+                    true,
+                    L"发现新版本 v" + latestW,
+                    res.changelog.empty() ? L"点击右上角「立即下载」获取最新版" : res.changelog);
+            } else if (res.state == dg::UpdateState::UpToDate) {
+                settingsWin.ShowToast(
+                    true,
+                    L"当前已是最新版本",
+                    L"DeskGrid v" + std::wstring(dg::UpdateChecker::kCurrentVersionW) + L" 无需更新");
+            } else if (res.state == dg::UpdateState::Error) {
+                settingsWin.ShowToast(
+                    false,
+                    L"检查更新失败",
+                    L"请检查网络后重试，或访问 www.rainyfun.com");
+            }
+        } else if (res.state == dg::UpdateState::UpdateAvailable && !res.latestVersion.empty()) {
+            const std::wstring latestW = dg::AppLauncher::Utf8ToWide(res.latestVersion);
+            const std::wstring targetUrl = !res.pageUrl.empty() ? res.pageUrl : res.downloadUrl;
+            dg::NotificationCenter::Instance().PushSyntheticNotification(
+                L"deskgrid",
+                L"DeskGrid",
+                L"发现新版本 v" + latestW,
+                res.changelog.empty() ? L"前往 www.rainyfun.com 下载新版，原有配置会自动保留" : res.changelog,
+                L"deskgrid",
+                false,
+                0,
+                L"",
+                targetUrl);
+        }
+    };
+    notifyHostCtx.onStartupUpdateTimer = [&]() {
+        dg::UpdateChecker::Instance().CheckAsync(notifyHostHwnd, kMsgUpdateCheckDone, /*userInitiated=*/false);
+    };
+    if (notifyHostHwnd) {
+        SetWindowLongPtrW(notifyHostHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&notifyHostCtx));
+    }
+
     dg::MenuBarCallbacks menuCbs;
     auto applyGlobalHotkeys = [&]() {
         UnregisterHotKey(nullptr, kHotkeyOpenSettings);
@@ -1281,6 +1346,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
             return static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
         };
+        sc.onCheckUpdate = [&]() {
+            dg::UpdateChecker::Instance().CheckAsync(notifyHostHwnd, kMsgUpdateCheckDone, /*userInitiated=*/true);
+        };
+        sc.onOpenUpdateDownload = []() {
+            dg::UpdateChecker::Instance().OpenDownloadPage();
+        };
+        sc.onOpenWebsite = []() {
+            ShellExecuteW(nullptr, L"open", dg::UpdateChecker::kOfficialWebsiteUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        };
         settingsWin.ShowOrFocus(hInstance, cfg.settings, dock.IsDarkTheme(), std::move(sc));
     };
 
@@ -1435,6 +1509,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         });
     if (notifyHostHwnd) {
         dg::NotificationCenter::Instance().Start(notifyHostHwnd);
+        SetTimer(notifyHostHwnd, kTimerStartupUpdate, 10000, nullptr);
     }
 
     applyGlobalHotkeys();
@@ -1589,9 +1664,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     // Strict shutdown teardown order: destroy notification banner & restore native Toast window FIRST.
+    dg::UpdateChecker::Instance().Stop();
     notifBanner.Destroy();
     dg::NotificationCenter::Instance().Stop();
     if (notifyHostHwnd) {
+        KillTimer(notifyHostHwnd, kTimerStartupUpdate);
+        SetWindowLongPtrW(notifyHostHwnd, GWLP_USERDATA, 0);
         DestroyWindow(notifyHostHwnd);
         notifyHostHwnd = nullptr;
     }

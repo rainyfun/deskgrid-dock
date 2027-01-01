@@ -20,6 +20,7 @@
 #include "sys/notification_app_catalog.h"
 #include "sys/notification_center.h"
 #include "sys/system_status.h"
+#include "sys/update_checker.h"
 #include "ui/desktop_widgets.h"
 #include "ui/dock_magnify.h"
 #include "ui/dock_window.h"
@@ -690,6 +691,78 @@ void TestNotificationAppCatalog() {
     std::cout << "[PASS] TestNotificationAppCatalog" << std::endl;
 }
 
+void TestUpdateChecker() {
+    using dg::UpdateChecker;
+    using dg::UpdateCheckResult;
+    using dg::UpdateState;
+
+    // 1. Semver comparison
+    CHECK(UpdateChecker::CompareSemver("1.0.1", "1.0.1") == 0);
+    CHECK(UpdateChecker::CompareSemver("v1.0.1", "1.0.1") == 0);
+    CHECK(UpdateChecker::CompareSemver("1.0.1", "1.0.2") < 0);
+    CHECK(UpdateChecker::CompareSemver("1.0.2", "1.0.1") > 0);
+    CHECK(UpdateChecker::CompareSemver("1.2.0", "1.10.0") < 0);
+    CHECK(UpdateChecker::CompareSemver("1.0.1-beta.1", "1.0.1") == 0);
+
+    // 2. HTTPS URL safety
+    CHECK(UpdateChecker::IsSafeHttpsUrl(L"https://www.rainyfun.com/apps/deskgrid"));
+    CHECK(UpdateChecker::IsSafeHttpsUrl(L"https://www.rainyfun.com/download/12"));
+    CHECK(!UpdateChecker::IsSafeHttpsUrl(L"http://www.rainyfun.com/apps/deskgrid"));
+    CHECK(!UpdateChecker::IsSafeHttpsUrl(L"file:///C:/evil.exe"));
+    CHECK(!UpdateChecker::IsSafeHttpsUrl(L"javascript:alert(1)"));
+    CHECK(!UpdateChecker::IsSafeHttpsUrl(L"https://www.rainyfun.com/bad path"));
+
+    // 3. RainyFun multi-app API JSON parsing
+    UpdateCheckResult res;
+    const std::string rfNew = R"json({
+        "slug": "deskgrid",
+        "name": "DeskGrid",
+        "version": "1.0.2",
+        "changelog": "- 修复托盘图标\n- 优化 Win11 体验",
+        "downloadUrl": "https://www.rainyfun.com/download/12",
+        "pageUrl": "https://www.rainyfun.com/apps/deskgrid",
+        "fileSize": 2581504
+    })json";
+    CHECK(UpdateChecker::ParseRainyFunJson(rfNew, "1.0.1", res));
+    CHECK(res.state == UpdateState::UpdateAvailable);
+    CHECK(res.latestVersion == "1.0.2");
+    CHECK(res.source == L"rainyfun.com");
+    CHECK(res.downloadUrl == L"https://www.rainyfun.com/download/12");
+    CHECK(res.pageUrl == L"https://www.rainyfun.com/apps/deskgrid");
+    CHECK(res.fileSize == 2581504);
+
+    const std::string rfSame = R"json({
+        "version": "1.0.1",
+        "downloadUrl": "http://insecure.example/a.exe"
+    })json";
+    CHECK(UpdateChecker::ParseRainyFunJson(rfSame, "1.0.1", res));
+    CHECK(res.state == UpdateState::UpToDate);
+    CHECK(res.downloadUrl.empty());
+
+    // 4. GitHub Releases fallback JSON parsing
+    const std::string ghNew = R"json({
+        "tag_name": "v1.0.2",
+        "html_url": "https://github.com/rainyfun/deskgrid-dock/releases/tag/v1.0.2",
+        "body": "## 更新\n- 增强检查更新",
+        "assets": [
+            { "browser_download_url": "https://github.com/rainyfun/deskgrid-dock/releases/download/v1.0.2/DeskGrid-v1.0.2-win64.zip", "size": 1200000 },
+            { "browser_download_url": "https://github.com/rainyfun/deskgrid-dock/releases/download/v1.0.2/DeskGrid-v1.0.2.exe", "size": 2600000 }
+        ]
+    })json";
+    CHECK(UpdateChecker::ParseGitHubReleaseJson(ghNew, "1.0.1", res));
+    CHECK(res.state == UpdateState::UpdateAvailable);
+    CHECK(res.latestVersion == "1.0.2");
+    CHECK(res.source == L"GitHub");
+    CHECK(res.downloadUrl.find(L"DeskGrid-v1.0.2.exe") != std::wstring::npos);
+    CHECK(res.fileSize == 2600000);
+
+    const std::string ghSame = R"json({"tag_name": "v1.0.1", "html_url": "https://github.com/rainyfun/deskgrid-dock/releases/tag/v1.0.1", "assets": []})json";
+    CHECK(UpdateChecker::ParseGitHubReleaseJson(ghSame, "1.0.1", res));
+    CHECK(res.state == UpdateState::UpToDate);
+
+    std::cout << "[PASS] TestUpdateChecker" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -710,6 +783,7 @@ int main() {
     TestCompactFileIndexSearchAndMemory();
     TestNotificationCenterLogic();
     TestNotificationAppCatalog();
+    TestUpdateChecker();
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();

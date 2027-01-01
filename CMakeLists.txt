@@ -25,6 +25,7 @@ add_library(deskgrid_core STATIC
     src/sys/icon_loader.cpp
     src/sys/app_launcher.cpp
     src/sys/taskbar_shield.cpp
+    src/sys/update_checker.cpp
     src/sys/system_status.cpp
     src/sys/calendar_weather.cpp
     src/sys/desktop_organizer.cpp

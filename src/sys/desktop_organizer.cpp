@@ -261,6 +261,45 @@ std::wstring ShellItemFullPath(IShellFolder* sf, PCUITEMID_CHILD pidl) {
     return buf;
 }
 
+std::filesystem::path UserProfileDir() {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &p)) && p) {
+        std::filesystem::path out(p);
+        CoTaskMemFree(p);
+        return out;
+    }
+    return {};
+}
+
+std::vector<SystemIconPosBackup> SnapshotSystemVirtualIconPositions() {
+    std::vector<SystemIconPosBackup> out;
+    ComPtr<IFolderView> fv;
+    ComPtr<IShellFolder> sf;
+    if (!GetDesktopFolderView(fv, sf)) return out;
+
+    const std::wstring profileDir = UserProfileDir().wstring();
+    int count = 0;
+    if (FAILED(fv->ItemCount(SVGIO_ALLVIEW, &count)) || count <= 0) return out;
+
+    for (int i = 0; i < count; ++i) {
+        PITEMID_CHILD pidl = nullptr;
+        if (FAILED(fv->Item(i, &pidl)) || !pidl) continue;
+        POINT pt{};
+        const HRESULT posHr = fv->GetItemPosition(pidl, &pt);
+        const std::wstring fullPath = ShellItemFullPath(sf.Get(), pidl);
+        CoTaskMemFree(pidl);
+        if (FAILED(posHr) || fullPath.empty()) continue;
+
+        const bool isVirtual = (fullPath.rfind(L"::{", 0) == 0);
+        const bool isUserProfile = (!profileDir.empty() &&
+                                    _wcsicmp(fullPath.c_str(), profileDir.c_str()) == 0);
+        if (isVirtual || isUserProfile) {
+            out.push_back({fullPath, pt.x, pt.y});
+        }
+    }
+    return out;
+}
+
 std::wstring LowerNameKey(const std::wstring& s) {
     std::wstring out = s;
     std::transform(out.begin(), out.end(), out.begin(), [](wchar_t ch) {
@@ -1059,6 +1098,7 @@ void DesktopOrganizer::LoadManifest() {
     restoreOrganizedOnStartup_ = false;
     systemIconsHidden_ = false;
     systemIconBackups_.clear();
+    systemIconPositions_.clear();
     lastSession_.clear();
     entries_.clear();
     customGroups_.clear();
@@ -1083,6 +1123,16 @@ void DesktopOrganizer::LoadManifest() {
                 rec.existed = b.value("existed", false);
                 rec.originalValue = b.value("originalValue", 0u);
                 if (!rec.clsid.empty()) systemIconBackups_.push_back(std::move(rec));
+            }
+        }
+        if (root.contains("systemIconPositions") && root["systemIconPositions"].is_array()) {
+            for (const auto& p : root["systemIconPositions"]) {
+                if (!p.is_object()) continue;
+                SystemIconPosBackup pos;
+                pos.parsingName = AppLauncher::Utf8ToWide(p.value("parsingName", ""));
+                pos.x = p.value("x", 0);
+                pos.y = p.value("y", 0);
+                if (!pos.parsingName.empty()) systemIconPositions_.push_back(std::move(pos));
             }
         }
         if (root.contains("customGroups") && root["customGroups"].is_array()) {
@@ -1185,11 +1235,20 @@ bool DesktopOrganizer::SaveManifest() const {
                 {"originalValue", b.originalValue},
             });
         }
+        json sysPosArr = json::array();
+        for (const auto& p : systemIconPositions_) {
+            sysPosArr.push_back({
+                {"parsingName", AppLauncher::WideToUtf8(p.parsingName)},
+                {"x", p.x},
+                {"y", p.y},
+            });
+        }
         json root = {
             {"version", 2},
             {"restoreOrganizedOnStartup", restoreOrganizedOnStartup_},
             {"systemIconsHidden", systemIconsHidden_},
             {"systemIconBackups", std::move(sysBackupsArr)},
+            {"systemIconPositions", std::move(sysPosArr)},
             {"lastSession", std::move(sessionArr)},
             {"customGroups", std::move(groupsArr)},
             {"dockPinnedGroups", std::move(pinnedArr)},
@@ -1463,6 +1522,9 @@ int DesktopOrganizer::OrganizeDesktopAll(const std::string& configuredStorageDir
 
     const std::wstring selfExe = CurrentProcessExePath();
     const auto desktopPositions = SnapshotDesktopIconPositions();
+    if (!systemIconsHidden_ && systemIconPositions_.empty()) {
+        systemIconPositions_ = SnapshotSystemVirtualIconPositions();
+    }
     DesktopRedrawGuard redrawGuard(FindDesktopSysListView());
     std::error_code ec;
     int moved = 0;
@@ -1944,6 +2006,9 @@ bool DesktopOrganizer::HideSystemDesktopIcons() {
         return false;
     }
 
+    if (!systemIconsHidden_ && systemIconPositions_.empty()) {
+        systemIconPositions_ = SnapshotSystemVirtualIconPositions();
+    }
     if (!systemIconsHidden_ && systemIconBackups_.empty()) {
         for (const wchar_t* clsid : kSystemDesktopIconClsids) {
             DWORD type = 0;
@@ -1973,10 +2038,11 @@ bool DesktopOrganizer::HideSystemDesktopIcons() {
     return true;
 }
 
-bool DesktopOrganizer::RestoreSystemDesktopIcons() {
-    if (!systemIconsHidden_ && systemIconBackups_.empty()) {
+bool DesktopOrganizer::RestoreSystemDesktopIcons(bool applyPositionsNow) {
+    if (!systemIconsHidden_ && systemIconBackups_.empty() && systemIconPositions_.empty()) {
         return false;
     }
+    const auto savedSysPos = systemIconPositions_;
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kHideDesktopIconsSubkey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS && hKey) {
         for (const auto& b : systemIconBackups_) {
@@ -1995,9 +2061,41 @@ bool DesktopOrganizer::RestoreSystemDesktopIcons() {
     }
 
     systemIconBackups_.clear();
+    systemIconPositions_.clear();
     systemIconsHidden_ = false;
     SaveManifest();
     RefreshDesktopViewF5();
+
+    if (applyPositionsNow && !savedSysPos.empty()) {
+        std::vector<std::pair<std::wstring, POINT>> sysTargets;
+        sysTargets.reserve(savedSysPos.size());
+        for (const auto& p : savedSysPos) {
+            sysTargets.emplace_back(p.parsingName, POINT{p.x, p.y});
+        }
+        size_t lastFound = 0;
+        int stableTicks = 0;
+        for (int attempt = 0; attempt < 35; ++attempt) {
+            const auto snap = SnapshotDesktopIconPositions();
+            size_t found = 0;
+            for (const auto& [fullP, pt] : sysTargets) {
+                (void)pt;
+                const std::wstring fname = std::filesystem::path(fullP).filename().wstring();
+                if (snap.find(LowerNameKey(fullP)) != snap.end() ||
+                    (!fname.empty() && snap.find(LowerNameKey(fname)) != snap.end())) {
+                    ++found;
+                }
+            }
+            if (found >= sysTargets.size()) break;
+            if (found > 0 && found == lastFound) {
+                if (++stableTicks >= 6) break;
+            } else {
+                lastFound = found;
+                stableTicks = 0;
+            }
+            Sleep(35);
+        }
+        RestoreDesktopIconPositions(sysTargets, /*alreadyClientCoords=*/true);
+    }
     return true;
 }
 
@@ -2102,6 +2200,15 @@ int DesktopOrganizer::RestoreAllToDesktop(bool allowElevation) {
 
         entries_ = std::move(remaining);
         SaveManifest();
+
+        // Unhide system virtual icons BEFORE polling so files & system icons restore positions atomically.
+        bool restoredSysInline = false;
+        if (systemIconsHidden_ || !systemIconPositions_.empty()) {
+            for (const auto& sp : systemIconPositions_) {
+                posTargets.emplace_back(sp.parsingName, POINT{sp.x, sp.y});
+            }
+            restoredSysInline = RestoreSystemDesktopIcons(/*applyPositionsNow=*/false);
+        }
         NotifyAllDesktopsUpdated();
 
         if (!posTargets.empty()) {
@@ -2115,8 +2222,8 @@ int DesktopOrganizer::RestoreAllToDesktop(bool allowElevation) {
                     (void)pt;
                     const std::wstring fname = std::filesystem::path(fullP).filename().wstring();
                     if (snap.find(LowerNameKey(fullP)) != snap.end() ||
-                        snap.find(LowerNameKey(fname)) != snap.end() ||
-                        snap.find(LowerStemOf(fname)) != snap.end()) {
+                        (!fname.empty() && snap.find(LowerNameKey(fname)) != snap.end()) ||
+                        (!fname.empty() && snap.find(LowerStemOf(fname)) != snap.end())) {
                         ++found;
                     }
                 }
@@ -2140,11 +2247,14 @@ int DesktopOrganizer::RestoreAllToDesktop(bool allowElevation) {
         if (!userDesk.empty()) {
             SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, userDesk.wstring().c_str(), nullptr);
         }
+        const int totalRestored = (restored > 0) ? restored : (restoredSysInline ? 1 : 0);
+        restoreScope.count = totalRestored;
+        return totalRestored;
     } else {
         entries_.clear();
         SaveManifest();
     }
-    const bool restoredSys = RestoreSystemDesktopIcons();
+    const bool restoredSys = RestoreSystemDesktopIcons(/*applyPositionsNow=*/true);
     const int totalRestored = (restored > 0) ? restored : (restoredSys ? 1 : 0);
     restoreScope.count = totalRestored;
     return totalRestored;

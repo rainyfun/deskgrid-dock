@@ -45,6 +45,12 @@ struct HiddenSystemIconBackup {
     uint32_t originalValue = 0;
 };
 
+struct SystemIconPosBackup {
+    std::wstring parsingName;
+    int x = 0;
+    int y = 0;
+};
+
 class DesktopOrganizer {
 public:
     static DesktopOrganizer& Instance();
@@ -133,7 +139,7 @@ public:
 
     int RestoreAllToDesktop(bool allowElevation = true);
     bool HideSystemDesktopIcons();
-    bool RestoreSystemDesktopIcons();
+    bool RestoreSystemDesktopIcons(bool applyPositionsNow = true);
     bool HasHiddenSystemIcons() const { return systemIconsHidden_; }
     // Ids of entries re-pinned from the last-session snapshot; caller adds them to the Dock.
     std::vector<std::string> TakeSnapshotPinnedIds();
@@ -163,6 +169,7 @@ private:
     bool restoreOrganizedOnStartup_ = false;
     bool systemIconsHidden_ = false;
     std::vector<HiddenSystemIconBackup> systemIconBackups_;
+    std::vector<SystemIconPosBackup> systemIconPositions_;
     std::vector<SessionRecord> lastSession_;
     std::vector<std::string> snapshotPinnedIds_;
     std::function<void()> onBeforeRestore_;

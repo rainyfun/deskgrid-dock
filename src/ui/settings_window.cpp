@@ -8,6 +8,7 @@
 #include "app/config_store.h"
 #include "sys/app_launcher.h"
 #include "sys/file_index.h"
+#include "sys/update_checker.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -681,6 +682,16 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case HitKind::BtnRemoveExcludeDir:
                         if (callbacks_.onRemoveIndexExcludeDir) callbacks_.onRemoveIndexExcludeDir(it->index);
                         SetTimer(hwnd, kTimerIndexRefresh, 400, nullptr);
+                        return 0;
+                    case HitKind::BtnCheckUpdate:
+                        if (callbacks_.onCheckUpdate) callbacks_.onCheckUpdate();
+                        Render(true);
+                        return 0;
+                    case HitKind::BtnDownloadUpdate:
+                        if (callbacks_.onOpenUpdateDownload) callbacks_.onOpenUpdateDownload();
+                        return 0;
+                    case HitKind::BtnOpenWebsite:
+                        if (callbacks_.onOpenWebsite) callbacks_.onOpenWebsite();
                         return 0;
                     case HitKind::SliderIconSize:
                     case HitKind::SliderMagnify:
@@ -1546,12 +1557,14 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     const D2D1_COLOR_F fg = isDark_ ? Rgba(248, 250, 252, 0.96f) : Rgba(15, 23, 42, 0.96f);
     const D2D1_COLOR_F muted = isDark_ ? Rgba(148, 163, 184, 0.92f) : Rgba(100, 116, 139, 0.92f);
 
-    const D2D1_RECT_F hero = D2D1::RectF(body.left, body.top + 4.0f, body.right, body.top + 104.0f);
+    const UpdateCheckResult upd = UpdateChecker::Instance().LatestResult();
+
+    const D2D1_RECT_F hero = D2D1::RectF(body.left, body.top + 4.0f, body.right, body.top + 102.0f);
     FillGradRect(rt, hero, kCardRadius, Rgba(0, 122, 255, isDark_ ? 0.22f : 0.12f), Rgba(88, 86, 214, isDark_ ? 0.20f : 0.10f), true);
     brush_->SetColor(Rgba(0, 122, 255, isDark_ ? 0.30f : 0.18f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(hero, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
 
-    const D2D1_RECT_F hIc = D2D1::RectF(hero.left + 16.0f, hero.top + 24.0f, hero.left + 68.0f, hero.top + 76.0f);
+    const D2D1_RECT_F hIc = D2D1::RectF(hero.left + 16.0f, hero.top + 23.0f, hero.left + 68.0f, hero.top + 75.0f);
     FillGradRect(rt, hIc, 12.0f, Rgba(56, 189, 248), Rgba(59, 79, 216), true);
     brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hIc.left + 0.5f, hIc.top + 0.5f, hIc.right - 0.5f, hIc.bottom - 0.5f), 11.5f, 11.5f), brush_.Get(), 1.0f);
@@ -1579,31 +1592,65 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     const wchar_t* heroTitle = L"DeskGrid";
     brush_->SetColor(fg);
     rt->DrawTextW(heroTitle, static_cast<UINT32>(wcslen(heroTitle)), fontHeroTitle_.Get(),
-                  D2D1::RectF(hero.left + 84.0f, hero.top + 16.0f, hero.right - 16.0f, hero.top + 40.0f), brush_.Get());
+                  D2D1::RectF(hero.left + 84.0f, hero.top + 15.0f, hero.right - 116.0f, hero.top + 39.0f), brush_.Get());
     const wchar_t* heroSub = L"版本 v1.0.1 · 纯原生 Win32 + Direct2D";
     brush_->SetColor(muted);
     rt->DrawTextW(heroSub, static_cast<UINT32>(wcslen(heroSub)), fontRowSub_.Get(),
-                  D2D1::RectF(hero.left + 84.0f, hero.top + 40.0f, hero.right - 16.0f, hero.top + 58.0f), brush_.Get());
+                  D2D1::RectF(hero.left + 84.0f, hero.top + 39.0f, hero.right - 116.0f, hero.top + 57.0f), brush_.Get());
 
     const wchar_t* pills[3] = {L"C++20 零 Electron", L"~20 MB 内存", L"200Hz 高刷同步"};
-    const float pw[3] = {112.0f, 84.0f, 96.0f};
+    const float pw[3] = {104.0f, 80.0f, 92.0f};
     float px = hero.left + 84.0f;
     for (int i = 0; i < 3; ++i) {
-        const D2D1_RECT_F pRc = D2D1::RectF(px, hero.top + 64.0f, px + pw[i], hero.top + 86.0f);
+        const D2D1_RECT_F pRc = D2D1::RectF(px, hero.top + 63.0f, px + pw[i], hero.top + 85.0f);
         brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(255, 255, 255, 0.78f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(pRc, 11.0f, 11.0f), brush_.Get());
         brush_->SetColor(isDark_ ? Rgba(226, 232, 240) : Rgba(30, 41, 59));
         rt->DrawTextW(pills[i], static_cast<UINT32>(wcslen(pills[i])), fontBadge_.Get(), pRc, brush_.Get());
-        px += pw[i] + 6.0f;
+        px += pw[i] + 5.0f;
+    }
+
+    // Update action button on right side of hero card
+    const D2D1_RECT_F updBtn = D2D1::RectF(hero.right - 104.0f, hero.top + 33.0f, hero.right - 14.0f, hero.top + 65.0f);
+    if (upd.state == UpdateState::UpdateAvailable) {
+        const bool hov = (hoverKind_ == HitKind::BtnDownloadUpdate);
+        brush_->SetColor(hov ? Rgba(0, 102, 224) : Rgba(0, 122, 255));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(updBtn, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
+        const wchar_t* txt = L"立即下载";
+        rt->DrawTextW(txt, static_cast<UINT32>(wcslen(txt)), fontCenterBold_.Get(), updBtn, brush_.Get());
+        hits_.push_back({HitKind::BtnDownloadUpdate, updBtn, 0});
+    } else if (upd.state == UpdateState::Checking) {
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.08f) : Rgba(255, 255, 255, 0.65f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(updBtn, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.14f) : Rgba(15, 23, 42, 0.10f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(updBtn, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(muted);
+        const wchar_t* txt = L"检查中…";
+        rt->DrawTextW(txt, static_cast<UINT32>(wcslen(txt)), fontCenterBold_.Get(), updBtn, brush_.Get());
+    } else {
+        const bool hov = (hoverKind_ == HitKind::BtnCheckUpdate);
+        brush_->SetColor(hov
+            ? Rgba(0, 122, 255, isDark_ ? 0.24f : 0.12f)
+            : (isDark_ ? Rgba(255, 255, 255, 0.12f) : Rgba(255, 255, 255, 0.92f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(updBtn, 8.0f, 8.0f), brush_.Get());
+        brush_->SetColor(hov
+            ? Rgba(0, 122, 255, 0.85f)
+            : (isDark_ ? Rgba(255, 255, 255, 0.18f) : Rgba(15, 23, 42, 0.12f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(updBtn, 8.0f, 8.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(hov ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 102, 220)) : fg);
+        const wchar_t* txt = L"检查更新";
+        rt->DrawTextW(txt, static_cast<UINT32>(wcslen(txt)), fontCenterBold_.Get(), updBtn, brush_.Get());
+        hits_.push_back({HitKind::BtnCheckUpdate, updBtn, 0});
     }
 
     // Section 1: 应用简介
-    const float s1y = hero.bottom + 18.0f;
+    const float s1y = hero.bottom + 14.0f;
     const wchar_t* s1Label = L"应用简介";
     brush_->SetColor(muted);
     rt->DrawTextW(s1Label, static_cast<UINT32>(wcslen(s1Label)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s1y, body.right, s1y + 18.0f), brush_.Get());
-    const D2D1_RECT_F introCard = D2D1::RectF(body.left, s1y + 24.0f, body.right, s1y + 24.0f + 78.0f);
+    const D2D1_RECT_F introCard = D2D1::RectF(body.left, s1y + 22.0f, body.right, s1y + 22.0f + 68.0f);
     DrawInsetCard(rt, introCard);
     const wchar_t* introText =
         L"DeskGrid 是一款为 Windows 打造的轻量级 macOS 风格桌面 Dock 与顶部状态栏工具，"
@@ -1615,12 +1662,12 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
                   brush_.Get());
 
     // Section 2: 版本与运行环境
-    const float s2y = introCard.bottom + 18.0f;
+    const float s2y = introCard.bottom + 14.0f;
     const wchar_t* s2Label = L"版本与运行环境";
     brush_->SetColor(muted);
     rt->DrawTextW(s2Label, static_cast<UINT32>(wcslen(s2Label)), fontSection_.Get(),
                   D2D1::RectF(body.left + 4.0f, s2y, body.right, s2y + 18.0f), brush_.Get());
-    const D2D1_RECT_F envCard = D2D1::RectF(body.left, s2y + 24.0f, body.right, s2y + 24.0f + 132.0f);
+    const D2D1_RECT_F envCard = D2D1::RectF(body.left, s2y + 22.0f, body.right, s2y + 22.0f + 168.0f);
     DrawInsetCard(rt, envCard);
 
     const double hz = callbacks_.getDisplayHz ? callbacks_.getDisplayHz() : 200.0;
@@ -1628,20 +1675,52 @@ void SettingsWindow::DrawTabAbout(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& bo
     wchar_t runtimeBuf[64]{};
     swprintf_s(runtimeBuf, L"%.0fHz · %.1f MB", hz > 0.0 ? hz : 200.0, mb);
 
-    const wchar_t* envTitles[3] = {L"当前版本", L"核心架构", L"实时运行状态"};
-    const wchar_t* envVals[3]   = {L"v1.0.1", L"C++20 · Win32 · Direct2D（零 Electron）", runtimeBuf};
-    for (int i = 0; i < 3; ++i) {
-        const float y0 = envCard.top + i * 44.0f;
+    std::wstring verVal = L"v1.0.1";
+    D2D1_COLOR_F verColor = muted;
+    if (upd.state == UpdateState::UpdateAvailable && !upd.latestVersion.empty()) {
+        verVal = L"v1.0.1 → 发现新版本 v" + AppLauncher::Utf8ToWide(upd.latestVersion);
+        verColor = isDark_ ? Rgba(96, 165, 250) : Rgba(0, 102, 220);
+    } else if (upd.state == UpdateState::Checking) {
+        verVal = L"v1.0.1 · 正在检查更新…";
+        verColor = isDark_ ? Rgba(251, 191, 36) : Rgba(180, 83, 9);
+    } else if (upd.state == UpdateState::UpToDate) {
+        verVal = L"v1.0.1 · 已是最新版本";
+        verColor = isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87);
+    } else if (upd.state == UpdateState::Error) {
+        verVal = L"v1.0.1 · 检查失败，可重试";
+    }
+
+    const wchar_t* envTitles[4] = {L"当前版本", L"官方网站", L"核心架构", L"实时运行状态"};
+    const std::wstring envVals[4] = {
+        verVal,
+        L"www.rainyfun.com",
+        L"C++20 · Win32 · Direct2D（零 Electron）",
+        runtimeBuf,
+    };
+    const D2D1_COLOR_F envColors[4] = {
+        verColor,
+        (hoverKind_ == HitKind::BtnOpenWebsite)
+            ? (isDark_ ? Rgba(147, 197, 253) : Rgba(0, 85, 200))
+            : (isDark_ ? Rgba(96, 165, 250) : Rgba(0, 122, 255)),
+        muted,
+        isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87),
+    };
+    for (int i = 0; i < 4; ++i) {
+        const float y0 = envCard.top + i * 42.0f;
         if (i > 0) {
             brush_->SetColor(isDark_ ? Rgba(255, 255, 255, 0.07f) : Rgba(15, 23, 42, 0.06f));
             rt->DrawLine(D2D1::Point2F(envCard.left + 14.0f, y0 + 0.5f), D2D1::Point2F(envCard.right - 14.0f, y0 + 0.5f), brush_.Get(), 1.0f);
         }
         brush_->SetColor(fg);
         rt->DrawTextW(envTitles[i], static_cast<UINT32>(wcslen(envTitles[i])), fontRowTitle_.Get(),
-                      D2D1::RectF(envCard.left + 14.0f, y0, envCard.left + 150.0f, y0 + 44.0f), brush_.Get());
-        brush_->SetColor(i == 2 ? (isDark_ ? Rgba(110, 231, 183) : Rgba(4, 120, 87)) : muted);
-        rt->DrawTextW(envVals[i], static_cast<UINT32>(wcslen(envVals[i])), fontValueRight_.Get(),
-                      D2D1::RectF(envCard.left + 155.0f, y0, envCard.right - 14.0f, y0 + 44.0f), brush_.Get());
+                      D2D1::RectF(envCard.left + 14.0f, y0, envCard.left + 150.0f, y0 + 42.0f), brush_.Get());
+        brush_->SetColor(envColors[i]);
+        const D2D1_RECT_F valRc = D2D1::RectF(envCard.left + 155.0f, y0, envCard.right - 14.0f, y0 + 42.0f);
+        rt->DrawTextW(envVals[i].c_str(), static_cast<UINT32>(envVals[i].size()), fontValueRight_.Get(),
+                      valRc, brush_.Get());
+        if (i == 1) {
+            hits_.push_back({HitKind::BtnOpenWebsite, D2D1::RectF(envCard.right - 160.0f, y0, envCard.right - 10.0f, y0 + 42.0f), 0});
+        }
     }
 }
 

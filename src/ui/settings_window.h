@@ -44,6 +44,9 @@ struct SettingsCallbacks {
     std::function<double()> getDisplayHz;
     std::function<double()> getEffectiveIconSize;
     std::function<double()> getPrivateMemMB;
+    std::function<void()> onCheckUpdate;
+    std::function<void()> onOpenUpdateDownload;
+    std::function<void()> onOpenWebsite;
 };
 
 class SettingsWindow {
@@ -117,6 +120,9 @@ private:
         DriveChip,
         BtnAddExcludeDir,
         BtnRemoveExcludeDir,
+        BtnCheckUpdate,
+        BtnDownloadUpdate,
+        BtnOpenWebsite,
         ToastCard,
     };
 
