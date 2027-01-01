@@ -14,7 +14,7 @@
 [![Tech](https://img.shields.io/badge/C%2B%2B20-Win32%20%C2%B7%20Direct2D-5C2D91?style=flat-square)](#从源码构建与打包)
 [![License](https://img.shields.io/badge/license-MIT-34C759?style=flat-square)](LICENSE)
 
-[官网直接下载](https://www.rainyfun.com) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [默认快捷键](#默认快捷键) · [命令行参数](#命令行参数与故障恢复) · [源码构建](#从源码构建与打包) · [参与贡献](CONTRIBUTING.md)
+[官网直接下载](https://www.rainyfun.com) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [快捷键自定义](#快捷键自定义) · [命令行参数](#命令行参数与故障恢复) · [源码构建](#从源码构建与打包) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -146,16 +146,9 @@
 
 ---
 
-## 默认快捷键
+## 快捷键自定义
 
-以下默认快捷键均可在 **设置中心** 中修改：
-
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Alt + Space` | 呼出 / 关闭 Spotlight 全局搜索 |
-| `Alt + D` | 呼出 / 显示 Dock 栏 |
-| `Alt + ,` | 打开 / 关闭设置中心窗口 |
-| `Ctrl + F` | 收纳中心 / Hub 快捷键 |
+DeskGrid 不在文档中对全局快捷键作固定默认定义。为避免与常用软件按键冲突，请打开 **设置中心 → 快捷操作**，按个人使用习惯自主配置所需组合键（支持呼出 Spotlight 全局搜索、显示 / 隐藏 Dock 栏、打开设置中心等操作）。
 
 ---
 
